@@ -1,9 +1,60 @@
 //! 独立 `case` 表达式：分支复杂时展开，函数实参与窗口内的 `case` 不展开。
 
+use crate::span::Span;
 use crate::sql::core::spans::{case_spans, function_paren_spans, outermost, over_paren_spans};
-use crate::sql::postgresql::dql::checker::Violation;
+use crate::sql::postgresql::dql::checker::{ClausePlan, QueryEdit, Violation};
 use crate::sql::postgresql::dql::clause::Mode;
 use crate::sql::postgresql::dql::util::line_indent;
+
+struct CaseContext<'a> {
+    text: &'a str,
+    in_window: bool,
+}
+
+#[oh_my_lint_macros::clause_rules(
+    input(context: CaseContext<'_>),
+    output = Mode,
+    applies_to = "CASE expressions in queries"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaseStrategy {
+    #[rule(
+        code = "inline-window-case",
+        when = context.in_window,
+        output = Mode::Inline,
+        description = "Keep CASE expressions inside OVER inline",
+        trigger = "A CASE expression inside an OVER clause, regardless of branch complexity or whether it is inside a function call.",
+        layout = "Keep the CASE keywords and branches together on one line within the window specification.",
+        rationale = "An inline CASE leaves the window's partitioning and ordering visible together.",
+        before = "select rank() over(partition by (case\n    when grouping(s_state) = 0\n    then s_state\nend) order by sum(x) desc) as r from t;",
+        after = "select rank() over(partition by (case when grouping(s_state) = 0 then s_state end) order by sum(x) desc) as r from t;",
+    )]
+    Window,
+    #[rule(
+        code = "break-complex-case",
+        when = crate::sql::decision::branches_complex(context.text),
+        output = Mode::Break,
+        description = "Break a standalone CASE with complex branches",
+        trigger = "A CASE outside window specifications and function arguments contains a subquery, complex function call, oversized IN list, or Boolean group.",
+        layout = "Start each WHEN, THEN, and ELSE on a separate line indented by four spaces; align END with the line containing CASE.",
+        rationale = "Separate lines distinguish each condition from its result.",
+        before = "select (case when x > 0 then abs(y) else null end) as v\nfrom t;",
+        after = "select (case\n    when x > 0\n    then abs(y)\n    else null\nend) as v\nfrom t;",
+    )]
+    Complex,
+    #[rule(
+        code = "inline-simple-case",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep a standalone CASE with simple branches inline",
+        trigger = "A CASE outside window specifications and function arguments has no complex branches.",
+        layout = "Keep CASE, its branch keywords and expressions, and END on the same line.",
+        rationale = "Simple branches are short enough to read as a single expression.",
+        before = "select (case\n    when active\n    then 1\n    else 0\nend) as status\nfrom t;",
+        after = "select (case when active then 1 else 0 end) as status\nfrom t;",
+    )]
+    Simple,
+}
 
 /// 独立 `case`：分支复杂则展开；函数实参或窗口内的 `case` 不展开。
 pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usize, body: &str, found: &mut Vec<Violation>) {
@@ -16,38 +67,23 @@ pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usi
             continue;
         }
         let text = &body[case.start..case.end];
-        if windows.iter().any(|span| span.start <= case.start && case.end <= span.end) {
-            if crate::sql::splitter::has_top_level_newline(text) {
-                found.push(Violation {
-                    kind: "case",
-                    element_count: 0,
-                    expected: Mode::Inline,
-                    span: crate::span::Span::new(statement_start + body_base + case.start, statement_start + body_base + case.end),
-                    indent: line_indent(statement_text, body_base + case.start),
-                    next_indent: None,
-                    message: "window case should stay inline".to_owned(),
-                    condition: None,
-                });
-            }
+        let in_window = windows.iter().any(|span| span.start <= case.start && case.end <= span.end);
+        if !in_window && functions.iter().any(|span| span.start <= case.start && case.end <= span.end) {
             continue;
         }
-        if functions.iter().any(|span| span.start <= case.start && case.end <= span.end) {
-            continue;
-        }
-        let expected = if crate::sql::decision::branches_complex(text) { Mode::Break } else { Mode::Inline };
+        let strategy = CaseStrategy::select(CaseContext { text, in_window });
+        let expected = strategy.mode();
         let actual = crate::sql::splitter::has_top_level_newline(text);
         if (expected == Mode::Break) == actual {
             continue;
         }
+        let start = statement_start + body_base + case.start;
         found.push(Violation {
-            kind: "case",
-            element_count: 0,
             expected,
-            span: crate::span::Span::new(statement_start + body_base + case.start, statement_start + body_base + case.end),
+            span: Span::new(start, statement_start + body_base + case.end),
             indent: line_indent(statement_text, body_base + case.start),
             next_indent: None,
-            message: format!("case expected={}", expected.as_str()),
-            condition: None,
+            layout: ClausePlan::Local { doc: strategy.doc(), anchor: Span::new(start, start + "case".len()), edit: QueryEdit::Case },
         });
     }
 }

@@ -1,40 +1,52 @@
-//! DML 版式：`DELETE`（M1）与 `EXPLAIN`（M2）。
+//! DML 版式与共享子句：`DELETE`、`EXPLAIN`、`INSERT`、`UPDATE`。
 
 use sqlparser::ast::{SetExpr, Statement};
 
+use crate::model::RuleDoc;
+use crate::span::Span;
 use crate::sql::decision;
 use crate::sql::lexer::{self, Kind};
 use crate::sql::parse::{self, Dialect};
+use crate::sql::postgresql::dql::with::WithStrategy;
+use crate::sql::postgresql::dql::{Mode, r#where};
+use crate::sql::rules::{Changes, TokenMap};
 use crate::sql::splitter::{self, Element};
 use crate::sql::token;
 
-mod delete;
-mod explain;
-mod insert;
+pub(crate) mod delete;
+pub(crate) mod explain;
+pub(crate) mod insert;
 pub(crate) mod on_conflict;
-mod update;
+pub(crate) mod update;
 
-/// 渲染 `DELETE`、`EXPLAIN`；无法渲染时返回 `None`。
+#[cfg(test)]
 pub(crate) fn layout(sql: &str, dialect: Dialect) -> Option<String> {
-    lexer::with_dialect(dialect, || layout_inner(sql, dialect))
+    layout_traced(sql, dialect, &mut Changes::new(false))
 }
 
-fn layout_inner(sql: &str, dialect: Dialect) -> Option<String> {
-    let normalized = token::normalize(sql.trim());
+/// 渲染 DML；解析或重解析失败时不保留任何布局归因。
+pub(crate) fn layout_traced(sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
+    lexer::with_dialect(dialect, || layout_inner(sql, dialect, changes))
+}
+
+fn layout_inner(sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
+    let source = sql.trim();
+    let normalized = token::normalize(source);
     let normalized = normalized.trim_end_matches(';').trim_end();
     if normalized.is_empty() {
         return None;
     }
     let statements = parse::parse(normalized, dialect).ok()?;
+    let mut local = Changes::new(changes.enabled());
     let output = match statements.as_slice() {
-        [Statement::Delete(delete)] => delete::layout_delete(normalized, delete)?,
-        [Statement::Update(_)] => update::layout_update(normalized, dialect)?,
-        [Statement::Insert(_)] => insert::layout_insert(normalized, dialect)?,
-        [Statement::Explain { statement, .. }] => explain::layout_explain(normalized, statement, dialect)?,
+        [Statement::Delete(delete)] => delete::layout_delete(normalized, delete, &mut local)?,
+        [Statement::Update(_)] => update::layout_update(normalized, source, dialect, &mut local)?,
+        [Statement::Insert(_)] => insert::layout_insert(normalized, dialect, &mut local)?,
+        [Statement::Explain { statement, .. }] => explain::layout_explain(normalized, statement, dialect, &mut local)?,
         [Statement::Query(query)] => match query.body.as_ref() {
-            SetExpr::Delete(Statement::Delete(delete)) => delete::layout_delete(normalized, delete)?,
-            SetExpr::Update(_) => update::layout_update(normalized, dialect)?,
-            SetExpr::Insert(_) => insert::layout_insert(normalized, dialect)?,
+            SetExpr::Delete(Statement::Delete(delete)) => delete::layout_delete(normalized, delete, &mut local)?,
+            SetExpr::Update(_) => update::layout_update(normalized, source, dialect, &mut local)?,
+            SetExpr::Insert(_) => insert::layout_insert(normalized, dialect, &mut local)?,
             _ => return None,
         },
         _ => return None,
@@ -42,52 +54,244 @@ fn layout_inner(sql: &str, dialect: Dialect) -> Option<String> {
     if parse::parse(&output, dialect).is_err() {
         return None;
     }
+    local.remap(normalized, source);
+    changes.extend(local, sql.len() - sql.trim_start().len());
     Some(output)
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "WITH before INSERT, UPDATE, or DELETE")]
+pub(crate) enum DmlCteEdit {
+    #[rule(
+        code = "break-main-dml-after-cte",
+        description = "Start the main DML statement on a new line after its CTEs",
+        trigger = "A separately rendered WITH prefix and its main INSERT, UPDATE, or DELETE are not separated by a single newline.",
+        layout = "Start the main statement at column one on the line after the WITH definitions.",
+        rationale = "The line break separates the mutation from the named queries it uses.",
+        before = "with x as (select 1) update t\nset a = 1;",
+        after = "with x as (select 1)\nupdate t\nset a = 1;"
+    )]
+    MainStatement,
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "UPDATE and DELETE headers")]
+pub(crate) enum DmlHeaderEdit {
+    #[rule(
+        code = "inline-dml-target",
+        description = "Keep the UPDATE or DELETE FROM target inline",
+        trigger = "Rendering the UPDATE or DELETE FROM header changes the target or the whitespace joining it to the keyword.",
+        layout = "Keep the target on the keyword line and collapse extra whitespace within the header.",
+        rationale = "The action and its target read as a single unit.",
+        before = "update  t set a = 1;",
+        after = "update t set a = 1;"
+    )]
+    InlineTarget,
+    #[rule(
+        code = "inline-delete-cte-prefix",
+        description = "Keep a simple DELETE's WITH definitions inline",
+        trigger = "A DELETE is eligible for inline CTE rendering and the WITH prefix itself changes.",
+        layout = "Keep the WITH definitions on the WITH line, independently of the boundary before DELETE.",
+        rationale = "Simple CTE definitions can be read without line breaks.",
+        before = "with\nx as (select 1) delete from t;",
+        after = "with x as (select 1) delete from t;"
+    )]
+    InlineDeleteCte,
 }
 
 /// `with` 框架单独排版后拼回 DML：借用 `select 1` 让 DQL 只处理 CTE 部分。
 ///
 /// DQL 无法稳定渲染的 CTE（例如递归 `values` 体）保留原正文，
 /// 但至少把 `with` 与它引领的 CTE 定义分到两行。
-pub(super) fn format_cte_prefix(prefix: &str, dialect: Dialect) -> Option<String> {
-    let synthetic = format!("{}\nselect 1", prefix.trim_end());
-    if let Ok(formatted) = crate::sql::fix::format_with(&synthetic, dialect) {
-        let trimmed = formatted.trim_end();
-        if let Some(cut) = trimmed.rfind("\nselect 1") {
-            let cte = trimmed[..cut].trim_end();
-            if !cte.is_empty() && parse::parse(&format!("{cte}\nselect 1"), dialect).is_ok() {
-                return Some(cte.to_owned());
+pub(super) fn format_cte_prefix(prefix: &str, statement: Span, dialect: Dialect, changes: &mut Changes) -> Option<String> {
+    let body = prefix.trim_end();
+    let synthetic = format!("{body}\nselect 1");
+    let mut nested = Changes::new(changes.enabled());
+    let formatted = crate::sql::fix::format_with_trace(&synthetic, dialect, &mut nested).ok();
+    let output = if let Some(cte) = formatted.as_deref().and_then(|text| text.trim_end().rsplit_once("\nselect 1")).map(|(cte, _)| cte.trim_end())
+        && !cte.is_empty()
+        && parse::parse(&format!("{cte}\nselect 1"), dialect).is_ok()
+    {
+        nested.retain(|span, _| span.end <= body.len());
+        changes.extend(nested, 0);
+        cte.to_owned()
+    } else {
+        let trimmed = prefix.trim();
+        let rest = trimmed.strip_prefix("with").or_else(|| trimmed.strip_prefix("WITH"))?.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let rendered = format!("with\n{rest}");
+        if changes.enabled() && body != rendered {
+            let start = prefix.len() - prefix.trim_start().len();
+            changes.record(Span::new(start, start + "with".len()), WithStrategy::Expanded.doc());
+        }
+        rendered
+    };
+    if changes.enabled() && &prefix[body.len()..] != "\n" {
+        changes.record(statement, DmlCteEdit::MainStatement.doc());
+    }
+    Some(output)
+}
+
+/// 已切出的子句；正文包含关键字后的间隔，不包含下一个关键字。
+#[derive(Clone, Copy)]
+pub(super) struct Clause<'a> {
+    pub(super) keyword: Span,
+    pub(super) body: &'a str,
+}
+
+impl Clause<'_> {
+    fn record_body(self, rendered: &str, doc: &'static RuleDoc, changes: &mut Changes) {
+        if changes.enabled() && self.body.trim_end() != rendered {
+            changes.record(self.keyword, doc);
+        }
+    }
+}
+
+pub(super) fn leading_gap(text: &str, start: usize) -> &str {
+    let prefix = &text[..start];
+    &prefix[prefix.trim_end().len()..]
+}
+
+/// Check whether a later VALUES pass restored the source's original layout.
+pub(crate) fn inline_source_is_unchanged(original: &str, rendered: &str, anchor: Span, map: &TokenMap<'_>) -> bool {
+    let Some(mapped) = map.span(anchor) else {
+        return false;
+    };
+    source_body(&original[anchor.end..]) == source_body(&rendered[mapped.end..])
+}
+
+fn source_body(tail: &str) -> &str {
+    let mut depth = 0i32;
+    for token in lexer::tokens(tail) {
+        match token.kind {
+            Kind::Punct if token.text == "(" => depth += 1,
+            Kind::Punct if token.text == ")" => depth -= 1,
+            Kind::Punct if depth == 0 && token.text == ";" => return tail[..token.start].trim_end(),
+            Kind::Word if depth == 0 && ["where", "returning"].iter().any(|word| token.text.eq_ignore_ascii_case(word)) => return tail[..token.start].trim_end(),
+            _ => {}
+        }
+    }
+    tail.trim_end()
+}
+
+pub(super) fn separator(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Inline => " ",
+        Mode::Break => "\n",
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SourceMode {
+    JoinLines,
+    DerivedTable,
+    Inline,
+}
+
+#[oh_my_lint_macros::clause_rules(input(source: SourceShape), output = SourceMode, applies_to = "UPDATE FROM and DELETE USING sources")]
+#[derive(Clone, Copy)]
+pub(crate) enum SourceStrategy {
+    #[rule(
+        code = "break-dml-source-joins",
+        when = source.has_join,
+        output = SourceMode::JoinLines,
+        description = "Put explicit joins on separate lines in UPDATE FROM or DELETE USING",
+        trigger = "A FROM or USING source contains at least one explicit join at the top level.",
+        layout = "Keep the first source with FROM or USING. Start each join at the same indentation on its own line.",
+        rationale = "Each join and its condition read as a single unit.",
+        before = "update t\nset a = s.a\nfrom s left join u on s.id = u.id;",
+        after = "update t\nset a = s.a\nfrom s\nleft join u on s.id = u.id;",
+    )]
+    Joins,
+    #[rule(
+        code = "break-dml-derived-source",
+        when = source.expanded_derived,
+        output = SourceMode::DerivedTable,
+        description = "Expand a lone derived source with a non-simple query",
+        trigger = "There are no top-level joins, and the only source is a parenthesized non-simple SELECT or WITH query that can be formatted.",
+        layout = "Keep the opening parenthesis with FROM or USING, indent the query by four spaces, and align the closing parenthesis with the source keyword.",
+        rationale = "The parentheses mark the query as one source even when its body needs several lines.",
+        before = "update t set a = s.a from (\n    select a\n    from u\n    where x = 1 and y = 2) s;",
+        after = "update t set a = s.a from (\n    select a\n    from u\n    where x = 1 and y = 2\n) s;",
+    )]
+    Derived,
+    #[rule(
+        code = "inline-dml-sources",
+        otherwise,
+        output = SourceMode::Inline,
+        description = "Keep the remaining UPDATE FROM or DELETE USING sources inline",
+        trigger = "There are no top-level joins and no eligible lone derived query to expand.",
+        layout = "Keep the source or comma-separated sources on the keyword line.",
+        rationale = "Separate lines are reserved for explicit joins and the bodies of non-simple derived queries.",
+        before = "delete from t\nusing\n    u, v;",
+        after = "delete from t\nusing u, v;",
+    )]
+    Inline,
+}
+
+struct SourceShape {
+    has_join: bool,
+    expanded_derived: bool,
+}
+
+pub(super) struct Sources<'a> {
+    pub(super) clause: Clause<'a>,
+    joins: Vec<usize>,
+    elements: Vec<Element>,
+}
+
+impl<'a> Sources<'a> {
+    pub(super) fn parse(clause: Clause<'a>) -> Self {
+        let joins = join_starts(clause.body);
+        let elements = if joins.is_empty() { splitter::split_elements("from", clause.body) } else { Vec::new() };
+        Self { clause, joins, elements }
+    }
+
+    pub(super) fn is_single(&self) -> bool {
+        self.joins.is_empty() && self.elements.len() <= 1
+    }
+
+    pub(super) fn render(self, keyword: &str, output: &mut String, changes: &mut Changes) {
+        let Self { clause, joins, elements } = self;
+        let derived = match elements.as_slice() {
+            [element] => render_derived_source(clause, &element.text, changes),
+            _ => None,
+        };
+        let strategy = SourceStrategy::select(SourceShape { has_join: !joins.is_empty(), expanded_derived: derived.is_some() });
+        output.push_str(keyword);
+        let start = output.len();
+        match strategy.mode() {
+            SourceMode::JoinLines => {
+                let first = collapse(&clause.body[..joins[0]]);
+                if !first.is_empty() {
+                    output.push(' ');
+                    output.push_str(&first);
+                }
+                for (index, &join) in joins.iter().enumerate() {
+                    let end = joins.get(index + 1).copied().unwrap_or(clause.body.len());
+                    output.push('\n');
+                    output.push_str(&collapse(&clause.body[join..end]));
+                }
+                clause.record_body(&output[start..], strategy.doc(), changes);
+            }
+            SourceMode::DerivedTable => {
+                let (body, frame_changed) = derived.expect("selected a rendered derived source");
+                output.push_str(&body);
+                if frame_changed {
+                    changes.record(clause.keyword, strategy.doc());
+                }
+            }
+            SourceMode::Inline => {
+                output.push(' ');
+                output.push_str(&collapse(clause.body));
+                clause.record_body(&output[start..], strategy.doc(), changes);
             }
         }
     }
-    let trimmed = prefix.trim();
-    let rest = trimmed.strip_prefix("with").or_else(|| trimmed.strip_prefix("WITH"))?.trim_start();
-    (!rest.is_empty()).then(|| format!("with\n{rest}"))
-}
-
-/// `from`/`using` 的表列表；join 独行，首表留在关键字行。
-pub(super) fn table_lines(body: &str, keyword: &str) -> Vec<String> {
-    let starts = join_starts(body);
-    if starts.is_empty() {
-        let elements = splitter::split_elements("from", body);
-        if elements.len() == 1
-            && let Some(line) = render_derived_table(&elements[0].text, keyword)
-        {
-            return vec![line];
-        }
-        return vec![format!("{keyword} {}", collapse(body))];
-    }
-    let first = collapse(&body[..starts[0]]);
-    let mut lines = vec![if first.is_empty() { keyword.to_owned() } else { format!("{keyword} {first}") }];
-    for (index, start) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(body.len());
-        lines.push(collapse(&body[*start..end]));
-    }
-    lines
 }
 
 /// 单元素派生表且子查询非简单时按 DQL 子查询版式展开。
-fn render_derived_table(element: &str, keyword: &str) -> Option<String> {
+fn render_derived_source(clause: Clause<'_>, element: &str, changes: &mut Changes) -> Option<(String, bool)> {
     let tokens = lexer::tokens(element);
     let open = tokens.iter().find(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment))?;
     if open.kind != Kind::Punct || open.text != "(" {
@@ -116,17 +320,27 @@ fn render_derived_table(element: &str, keyword: &str) -> Option<String> {
     if first.kind != Kind::Word || !(first.text.eq_ignore_ascii_case("select") || first.text.eq_ignore_ascii_case("with")) {
         return None;
     }
-    let inner = &element[open.start + 1..close.start];
+    let inner_start = open.start + 1;
+    let inner = &element[inner_start..close.start];
     if decision::is_simple(inner) {
         return None;
     }
     let alias = element[close.start + 1..].trim();
-    let nested = crate::sql::postgresql::dql::subquery::format_nested(inner, 0, lexer::current_dialect())?;
-    Some(if alias.is_empty() {
-        format!("{keyword} ({nested})")
+    let mut local = Changes::new(changes.enabled());
+    let nested = crate::sql::postgresql::dql::subquery::format_nested_traced(inner, 0, lexer::current_dialect(), &mut local)?;
+    let frame_changed = if changes.enabled() {
+        let start = clause.body.len() - clause.body.trim_start().len();
+        changes.extend(local, clause.keyword.end + start + inner_start);
+        let alias_gap = if alias.is_empty() { "" } else { " " };
+        &clause.body[..start + open.start] != " "
+            || leading_gap(inner, inner.len()) != "\n"
+            || &inner[..inner.len() - inner.trim_start().len()] != "\n    "
+            || leading_gap(&element[close.start..], element.len() - close.start - alias.len()) != alias_gap
     } else {
-        format!("{keyword} ({nested}) {alias}")
-    })
+        false
+    };
+    let rendered = if alias.is_empty() { format!(" ({nested})") } else { format!(" ({nested}) {alias}") };
+    Some((rendered, frame_changed))
 }
 
 /// 一个深度 0 的单词。
@@ -136,29 +350,48 @@ pub(super) struct Word {
     pub(super) text: String,
 }
 
-/// `where`：与 DQL 共用条件块；内联不包，断行时整块加括号。
-pub(super) fn where_lines(body: &str) -> Vec<String> {
-    let condition = crate::sql::postgresql::dql::r#where::parse(body);
-    let inner = condition.inner;
-    let elements: Vec<Element> = condition
-        .elements
-        .iter()
-        .map(|element| Element { text: collapse(&element.text), connector: element.connector })
-        .collect();
-    if elements.len() <= 1 || is_current_of(inner) {
-        return vec![format!("where {}", collapse(inner))];
+impl Word {
+    pub(super) fn span(&self) -> Span {
+        Span::new(self.start, self.end)
     }
-    match crate::sql::postgresql::dql::r#where::mode(&elements) {
-        crate::sql::postgresql::dql::Mode::Inline => vec![format!("where {}", crate::sql::postgresql::dql::r#where::inline_text(&elements))],
-        crate::sql::postgresql::dql::Mode::Break => {
-            let mut lines = vec!["where (".to_owned()];
-            for line in crate::sql::postgresql::dql::r#where::block_lines(&elements) {
-                lines.push(format!("    {line}"));
-            }
-            lines.push(")".to_owned());
-            lines
+}
+
+/// `where`：与 DQL 共用条件块；内联不包，断行时整块加括号。
+pub(super) fn render_where(clause: Clause<'_>, mut condition: r#where::ConditionBody<'_>, output: &mut String, changes: &mut Changes) {
+    output.push_str("where");
+    let start = output.len();
+    let inner = condition.inner;
+    if is_current_of(inner) {
+        output.push(' ');
+        output.push_str(&collapse(inner));
+        return;
+    }
+    if condition.elements.len() > 1 {
+        for element in &mut condition.elements {
+            element.text = collapse(&element.text);
         }
     }
+    let strategy = condition.strategy();
+    if condition.elements.len() <= 1 {
+        output.push(' ');
+        output.push_str(&collapse(inner));
+    } else {
+        match strategy.mode() {
+            Mode::Inline => {
+                output.push(' ');
+                output.push_str(&r#where::inline_text(&condition.elements));
+            }
+            Mode::Break => {
+                output.push_str(" (");
+                for line in r#where::block_lines(&condition.elements) {
+                    output.push_str("\n    ");
+                    output.push_str(&line);
+                }
+                output.push_str("\n)");
+            }
+        }
+    }
+    clause.record_body(&output[start..], strategy.doc(), changes);
 }
 
 fn is_current_of(body: &str) -> bool {
@@ -166,59 +399,160 @@ fn is_current_of(body: &str) -> bool {
     words.next().as_deref() == Some("current") && words.next().as_deref() == Some("of")
 }
 
-/// `returning` 按 R7；别名必须写 `as`。
-pub(super) fn returning_lines(body: &str) -> Vec<String> {
-    let elements = returning_elements(body);
-    if elements.is_empty() {
-        return vec![format!("returning {}", collapse(body))];
-    }
-    let broken = elements.len() >= 4
-        || elements.iter().any(|element| decision::is_complex(&element.text, "select"))
-        || (elements.len() == 3 && elements.iter().all(|element| decision::has_alias(&element.text)));
-    if !broken {
-        let joined = elements.iter().map(|element| element.text.as_str()).collect::<Vec<_>>().join(", ");
-        return vec![format!("returning {joined}")];
-    }
-    let mut lines = vec!["returning".to_owned()];
-    for (index, element) in elements.iter().enumerate() {
-        let comma = if index + 1 < elements.len() { "," } else { "" };
-        lines.push(format!("    {}{comma}", element.text));
-    }
-    lines
+#[oh_my_lint_macros::clause_rules(input(elements: &[Element]), output = Mode, applies_to = "UPDATE and DELETE RETURNING lists")]
+#[derive(Clone, Copy)]
+pub(crate) enum ReturningStrategy {
+    #[rule(
+        code = "break-many-returning-items",
+        when = elements.len() >= 4,
+        output = Mode::Break,
+        description = "Put four or more RETURNING items on separate lines",
+        trigger = "At least four top-level RETURNING items, regardless of complexity or aliases.",
+        layout = "Start each item on its own line indented by four spaces, with commas between items.",
+        rationale = "One item per line makes a long result list easier to scan.",
+        before = "delete from t\nreturning a, b, c, d;",
+        after = "delete from t\nreturning\n    a,\n    b,\n    c,\n    d;",
+    )]
+    Many,
+    #[rule(
+        code = "break-complex-returning-items",
+        when = elements.iter().any(|element| decision::is_complex(&element.text, "select")),
+        output = Mode::Break,
+        description = "Expand a short RETURNING list that contains a complex expression",
+        trigger = "One to three items, with at least one complex expression such as a subquery or CASE expression.",
+        layout = "Indent the items by four spaces and keep each item separate from its neighbors.",
+        rationale = "A complex return expression is easier to find when it does not run into the rest of the list.",
+        before = "delete from t\nreturning (select 1) as n;",
+        after = "delete from t\nreturning\n    (select 1) as n;",
+    )]
+    Complex,
+    #[rule(
+        code = "break-three-aliased-returning-items",
+        when = elements.len() == 3 && elements.iter().all(|element| decision::has_alias(&element.text)),
+        output = Mode::Break,
+        description = "Put three aliased RETURNING items on separate lines",
+        trigger = "Exactly three simple items, all with AS aliases after alias normalization.",
+        layout = "Put each expression and its alias on a line indented by four spaces.",
+        rationale = "It is easier to match each output name to its expression on a separate line.",
+        before = "delete from t\nreturning a as x, b as y, c as z;",
+        after = "delete from t\nreturning\n    a as x,\n    b as y,\n    c as z;",
+    )]
+    ThreeAliased,
+    #[rule(
+        code = "inline-simple-returning-items",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep other short RETURNING lists inline",
+        trigger = "At most three simple items, and not exactly three items that all have aliases.",
+        layout = "Keep the items with RETURNING, separated by commas and spaces.",
+        rationale = "A short list does not need separate lines.",
+        before = "delete from t\nwhere x = 1 and y = 2\nreturning\n    a,\n    b;",
+        after = "delete from t\nwhere x = 1 and y = 2\nreturning a, b;",
+    )]
+    Inline,
 }
 
-pub(super) fn returning_elements(body: &str) -> Vec<Element> {
-    splitter::split_elements("select", body)
-        .into_iter()
-        .map(|element| Element { text: alias_as(&element.text), connector: element.connector })
-        .collect()
+#[oh_my_lint_macros::clause_rules(applies_to = "UPDATE and DELETE RETURNING aliases")]
+pub(crate) enum ReturningEdit {
+    #[rule(
+        code = "explicit-returning-alias",
+        description = "Write AS before an implicit RETURNING alias",
+        trigger = "A RETURNING item ends in a recognized implicit alias.",
+        layout = "Insert AS before the alias, leaving explicit aliases unchanged.",
+        rationale = "AS distinguishes an output name from the expression that precedes it.",
+        before = "delete from t returning a b;",
+        after = "delete from t returning a as b;"
+    )]
+    Alias,
 }
 
-/// 补上 `returning` 的隐式别名；已有 `as` 的保持原样。
-fn alias_as(text: &str) -> String {
+pub(super) struct Returning<'a> {
+    pub(super) clause: Clause<'a>,
+    pub(super) elements: Vec<Element>,
+    pub(super) strategy: ReturningStrategy,
+    /// 新增 AS 的元素序号与渲染偏移；补别名不算列表断行。
+    aliases: Vec<(usize, usize)>,
+}
+
+impl<'a> Returning<'a> {
+    pub(super) fn parse(clause: Clause<'a>, changes: &mut Changes) -> Self {
+        let mut elements = splitter::split_elements("select", clause.body);
+        let mut aliases = Vec::new();
+        let mut tail = clause.body;
+        for (index, element) in elements.iter_mut().enumerate() {
+            let source_start = changes.enabled().then(|| {
+                let start = clause.body.len() - tail.len() + tail.find(element.text.as_str()).expect("split item belongs to the RETURNING body");
+                tail = &clause.body[start + element.text.len()..];
+                clause.keyword.end + start
+            });
+            element.text = if let Some(alias) = implicit_alias(&element.text) {
+                let prefix = collapse(&element.text[..alias.start]);
+                if let Some(start) = source_start {
+                    changes.record(alias.shift(start), ReturningEdit::Alias.doc());
+                    aliases.push((index, prefix.len() + 1));
+                }
+                format!("{prefix} as {}", &element.text[alias.start..alias.end])
+            } else {
+                collapse(&element.text)
+            };
+        }
+        let strategy = ReturningStrategy::select(&elements);
+        Self { clause, elements, strategy, aliases }
+    }
+
+    pub(super) fn render(self, separator: &str, output: &mut String, changes: &mut Changes) {
+        output.push_str("returning");
+        if self.elements.is_empty() {
+            output.push(' ');
+            output.push_str(&collapse(self.clause.body));
+            return;
+        }
+        let mode = self.strategy.mode();
+        let mut before = changes.enabled().then(|| self.clause.body.trim_end());
+        let mut aliases = self.aliases.into_iter().peekable();
+        for (index, element) in self.elements.into_iter().enumerate() {
+            let start = output.len();
+            if index > 0 {
+                output.push(',');
+            }
+            match mode {
+                Mode::Inline => output.push(' '),
+                Mode::Break => {
+                    output.push_str(separator);
+                    output.push_str("    ");
+                }
+            }
+            before = before.and_then(|tail| {
+                let tail = tail.strip_prefix(&output[start..])?;
+                if let Some((_, alias)) = aliases.next_if(|(item, _)| *item == index) {
+                    tail.strip_prefix(&element.text[..alias])?.strip_prefix(&element.text[alias + "as ".len()..])
+                } else {
+                    tail.strip_prefix(element.text.as_str())
+                }
+            });
+            output.push_str(&element.text);
+        }
+        if changes.enabled() && before != Some("") {
+            changes.record(self.clause.keyword, self.strategy.doc());
+        }
+    }
+}
+
+/// 已有 AS 的别名不参与改写。
+fn implicit_alias(text: &str) -> Option<Span> {
     let tokens = lexer::tokens(text);
-    let significant: Vec<&lexer::Token<'_>> = tokens.iter().filter(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment)).collect();
-    if significant.len() < 2 {
-        return collapse(text);
+    let mut significant = tokens.iter().filter(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment));
+    let last = significant.next_back()?;
+    let previous = significant.next_back()?;
+    if !matches!(last.kind, Kind::Word | Kind::QuotedIdent) || (previous.kind == Kind::Word && previous.text.eq_ignore_ascii_case("as")) {
+        return None;
     }
-    let last = significant[significant.len() - 1];
-    if !matches!(last.kind, Kind::Word | Kind::QuotedIdent) {
-        return collapse(text);
-    }
-    let previous = significant[significant.len() - 2];
-    if previous.kind == Kind::Word && previous.text.eq_ignore_ascii_case("as") {
-        return collapse(text);
-    }
-    let bare_pair = significant.len() == 2 && matches!(significant[0].kind, Kind::Word | Kind::QuotedIdent);
+    let bare_pair = significant.next().is_none() && matches!(previous.kind, Kind::Word | Kind::QuotedIdent);
     let ends_expression = matches!(previous.kind, Kind::String | Kind::Number) || (previous.kind == Kind::Punct && previous.text == ")");
-    if !(bare_pair || ends_expression) {
-        return collapse(text);
+    if !(bare_pair || ends_expression) || (last.kind == Kind::Word && is_alias_stopword(last.text)) {
+        return None;
     }
-    if last.kind == Kind::Word && is_alias_stopword(last.text) {
-        return collapse(text);
-    }
-    let prefix = collapse(&text[..last.start]);
-    format!("{prefix} as {}", &text[last.start..last.start + last.text.len()])
+    Some(Span::new(last.start, last.start + last.text.len()))
 }
 
 fn is_alias_stopword(word: &str) -> bool {

@@ -74,7 +74,7 @@ pub struct Block {
 }
 
 /// 一个稳定规则代码的公开说明。
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct RuleDoc {
     pub code: &'static str,
     pub description: &'static str,

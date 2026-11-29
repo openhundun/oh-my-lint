@@ -1,12 +1,38 @@
 //! `INSERT ... SELECT` 与 `INSERT ... VALUES` 的 DML 骨架；values 由 DQL values 模块收尾。
 
+use super::on_conflict::OnConflictRule;
+use super::{collapse, format_cte_prefix, leading_gap, top_words};
 use crate::sql::lexer::{self, Kind};
 use crate::sql::parse::{self, Dialect};
-use crate::sql::postgresql::dml::{collapse, format_cte_prefix, top_words};
+use crate::sql::rules::Changes;
 use crate::sql::token;
 
+#[oh_my_lint_macros::clause_rules(applies_to = "INSERT with a SELECT or WITH data source")]
+pub(crate) enum InsertEdit {
+    #[rule(
+        code = "break-insert-query",
+        description = "Start the source query of INSERT on the line after its header",
+        trigger = "An INSERT source begins with SELECT or WITH and is not separated from the INSERT header by a single newline.",
+        layout = "Start the source query at column one on its own line. Format the query itself independently.",
+        rationale = "The line break separates the destination table and columns from the source of their values.",
+        before = "insert into t (a) select a from s;",
+        after = "insert into t (a)\nselect a from s;"
+    )]
+    Query,
+    #[rule(
+        code = "inline-insert-query-header",
+        description = "Keep an INSERT query's destination header on one line",
+        trigger = "The destination header before a SELECT or WITH query contains redundant whitespace or line breaks.",
+        layout = "Keep the destination table and column list on a single line.",
+        rationale = "The destination stays separate from the query being inserted.",
+        before = "insert into t (a,\n    b)\nselect a, b from s;",
+        after = "insert into t (a, b)\nselect a, b from s;"
+    )]
+    Header,
+}
+
 /// `INSERT ... SELECT`：保留 insert 头，把查询体交给 DQL 版式。
-pub(super) fn layout_insert(text: &str, dialect: Dialect) -> Option<String> {
+pub(super) fn layout_insert(text: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     let words = top_words(text);
     let insert = words.iter().find(|word| word.text == "insert")?;
     let select = words
@@ -15,8 +41,10 @@ pub(super) fn layout_insert(text: &str, dialect: Dialect) -> Option<String> {
         .skip_while(|(_, word)| word.start <= insert.start)
         .find(|(_, word)| word.text == "select" || word.text == "with")
         .map(|(index, _)| index)?;
-    let header = collapse(&text[insert.start..words[select].start]);
-    let query = &text[words[select].start..];
+    let select = &words[select];
+    let original_header = &text[insert.start..select.start];
+    let header = collapse(original_header);
+    let query = &text[select.start..];
     if query.trim().is_empty() {
         return None;
     }
@@ -31,18 +59,38 @@ pub(super) fn layout_insert(text: &str, dialect: Dialect) -> Option<String> {
         (&query[..start], &query[start..])
     });
     let flat = flatten_query(query)?;
-    let formatted = crate::sql::fix::format_with(&flat, dialect).ok()?;
-    let body = if suffix.is_empty() {
-        format!("{header}\n{formatted}")
+    let mut nested = Changes::new(changes.enabled());
+    let formatted = crate::sql::fix::format_with_trace(&flat, dialect, &mut nested).ok()?;
+    nested.remap(&flat, query);
+    crate::sql::fix::confirm_trace(&mut nested, query, &formatted, dialect);
+    changes.extend(nested, select.start);
+    if changes.enabled() {
+        if original_header.trim_end() != header {
+            changes.record(insert.span(), InsertEdit::Header.doc());
+        }
+        if leading_gap(text, select.start) != "\n" {
+            changes.record(select.span(), InsertEdit::Query.doc());
+        }
+        if let Some(index) = conflict
+            && leading_gap(query, query.len()) != "\n"
+        {
+            changes.record(query_words[index].span().shift(select.start), OnConflictRule::ClauseLine.doc());
+        }
+    }
+    let mut output = if insert.start > 0 {
+        let mut cte = format_cte_prefix(&text[..insert.start], insert.span(), dialect, changes)?;
+        cte.push('\n');
+        cte
     } else {
-        format!("{header}\n{formatted}\n{}", suffix.trim())
+        String::with_capacity(text.len())
     };
-    let output = if insert.start > 0 {
-        let cte = format_cte_prefix(&text[..insert.start], dialect)?;
-        format!("{cte}\n{body}")
-    } else {
-        body
-    };
+    output.push_str(&header);
+    output.push('\n');
+    output.push_str(&formatted);
+    if !suffix.is_empty() {
+        output.push('\n');
+        output.push_str(suffix.trim());
+    }
     parse::parse(&output, dialect).ok()?;
     Some(output)
 }

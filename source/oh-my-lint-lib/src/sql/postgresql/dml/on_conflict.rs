@@ -1,12 +1,42 @@
-//! `insert ... on conflict`：子句另起一行并与语句同缩进。
+//! Layout for INSERT conflict clauses and their update actions.
 
 use crate::span::Span;
 use crate::sql::lexer::{self, Kind, Token};
 use crate::sql::parse::Dialect;
+use crate::sql::rules::Changes;
 use crate::sql::splitter;
 
-/// 把 `on conflict` 移到新行；不可解析语句不动。
+#[oh_my_lint_macros::clause_rules(applies_to = "INSERT statements with ON CONFLICT")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnConflictRule {
+    #[rule(
+        code = "break-on-conflict",
+        description = "Start ON CONFLICT on its own line",
+        trigger = "An INSERT has a top-level ON CONFLICT clause.",
+        layout = "Start ON CONFLICT on a new line at the statement indentation.",
+        rationale = "Separate the conflict action from the source rows or query.",
+        before = "insert into accounts (id) values (1) on conflict (id) do nothing;",
+        after = "insert into accounts (id) values (1)\non conflict (id) do nothing;"
+    )]
+    ClauseLine,
+    #[rule(
+        code = "layout-on-conflict-update-set",
+        description = "Lay out ON CONFLICT update assignments",
+        trigger = "An ON CONFLICT clause has a DO UPDATE SET action.",
+        layout = "Keep SET beside DO UPDATE, indent each assignment by four spaces, and return WHERE or RETURNING to the statement indentation.",
+        rationale = "Give each update assignment a line without obscuring the start of the action.",
+        before = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set balance = excluded.balance;",
+        after = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set\n    balance = excluded.balance;"
+    )]
+    UpdateSet,
+}
+
+#[cfg(test)]
 pub(crate) fn format(text: &str, dialect: Dialect) -> String {
+    format_traced(text, dialect, &mut Changes::new(false))
+}
+
+pub(crate) fn format_traced(text: &str, dialect: Dialect, changes: &mut Changes) -> String {
     let protected = protected_ranges(text, dialect);
     let spans = splitter::statements(text);
     let mut output = text.to_owned();
@@ -16,15 +46,17 @@ pub(crate) fn format(text: &str, dialect: Dialect) -> String {
         }
         let statement = &text[span.start..span.end];
         let indent = line_indent_of(text, span.start);
-        let formatted = format_statement(statement, &indent);
+        let mut statement_changes = Changes::new(changes.enabled());
+        let formatted = format_statement(statement, &indent, &mut statement_changes);
         if formatted != statement {
             output.replace_range(span.start..span.end, &formatted);
+            changes.extend(statement_changes, span.start);
         }
     }
     output
 }
 
-fn format_statement(text: &str, base_indent: &str) -> String {
+fn format_statement(text: &str, base_indent: &str, changes: &mut Changes) -> String {
     let tokens = lexer::tokens(text);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut depth = 0usize;
@@ -52,14 +84,18 @@ fn format_statement(text: &str, base_indent: &str) -> String {
         let replacement = format!("\n{base_indent}");
         if text[start..token.start] != replacement {
             edits.push((start, token.start, replacement));
+            changes.record(Span::new(token.start, token_end(token)), OnConflictRule::ClauseLine.doc());
         }
     }
     let formatted = apply(text, edits);
-    format_update_action(&formatted, base_indent)
+    let mut action_changes = Changes::new(changes.enabled());
+    let output = format_update_action(&formatted, base_indent, &mut action_changes);
+    changes.extend_mapped(action_changes, &formatted, text);
+    output
 }
 
-/// `on conflict ... do update set` 的 `set` 留在 `do update` 行，赋值逐行 +4。
-fn format_update_action(text: &str, base_indent: &str) -> String {
+/// Keep SET beside DO UPDATE and indent the assignments beneath it.
+fn format_update_action(text: &str, base_indent: &str, changes: &mut Changes) -> String {
     let tokens = lexer::tokens(text);
     let mut depth = 0usize;
     let mut set = None;
@@ -128,6 +164,9 @@ fn format_update_action(text: &str, base_indent: &str) -> String {
     let replacement = format!("\n{body}{separator}");
     if text[set_end..body_end] != replacement {
         edits.push((set_end, body_end, replacement));
+    }
+    if !edits.is_empty() {
+        changes.record(Span::new(set_start, set_end), OnConflictRule::UpdateSet.doc());
     }
     apply(text, edits)
 }
@@ -211,6 +250,23 @@ fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
 mod tests {
     fn format(sql: &str) -> String {
         crate::sql::format(sql).expect("format")
+    }
+
+    #[test]
+    fn stage_traces_conflict_line_and_update_set_independently() {
+        use super::{Changes, Dialect, OnConflictRule, format_traced};
+
+        let source = "insert into accounts (id, balance) values (1, 10) on conflict (id) do update\nset balance = excluded.balance;";
+        let expected = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set\n    balance = excluded.balance;";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), expected);
+        let records = changes.into_entries().map(|change| (&source[change.span.start..change.span.end], change.doc.code)).collect::<Vec<_>>();
+        assert_eq!(records, vec![("on", OnConflictRule::ClauseLine.code()), ("set", OnConflictRule::UpdateSet.code())]);
+
+        let mut changes = Changes::new(true);
+        assert_eq!(super::format(expected, Dialect::Postgres), expected);
+        assert_eq!(format_traced(expected, Dialect::Postgres, &mut changes), expected);
+        assert!(changes.is_empty());
     }
 
     #[test]

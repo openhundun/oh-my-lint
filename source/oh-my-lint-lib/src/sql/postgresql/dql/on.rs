@@ -64,6 +64,6 @@ pub(super) fn check(statement_start: usize, body_base: usize, from_indent: usize
             continue;
         }
         let keyword_span = Span::new(absolute_base + clause.keyword_start, absolute_base + clause.body_start);
-        found.extend(r#where::ConditionLayout::plan("on", raw, condition, keyword_span, from_indent, Some(from_indent)));
+        found.extend(r#where::ConditionLayout::plan(raw, condition, keyword_span, from_indent, Some(from_indent)));
     }
 }

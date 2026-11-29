@@ -1,11 +1,47 @@
 //! 集合运算：`union` / `intersect` / `except` 的运算符、分支与括号。
 
-use crate::sql::postgresql::dql::checker::Violation;
+use crate::span::Span;
+use crate::sql::postgresql::dql::checker::{ClausePlan, QueryEdit, Violation};
 use crate::sql::postgresql::dql::clause::Mode;
 use crate::sql::postgresql::dql::util::block_indent;
 
+#[oh_my_lint_macros::clause_rules(applies_to = "Set operations")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SetEdit {
+    #[rule(
+        code = "break-set-operator",
+        description = "Start each set operator on its own line",
+        trigger = "A set operator follows the preceding branch on the same line, is misaligned, or has an extra blank line before it.",
+        layout = "Start UNION, UNION ALL, INTERSECT, or EXCEPT at the statement indentation on the immediately following line.",
+        rationale = "A dedicated line makes the relation between neighboring branches visible.",
+        before = "select a from t union all\nselect b from u;",
+        after = "select a from t\nunion all\nselect b from u;"
+    )]
+    Operator,
+    #[rule(
+        code = "break-set-branch",
+        description = "Start the next branch on a new line after a set operator",
+        trigger = "A branch after a set operator starts on the operator's line or at a different indentation from the statement.",
+        layout = "Start the branch on a separate line at the statement indentation.",
+        rationale = "Each branch reads as an independent query block.",
+        before = "select a from t\nunion all select b from u;",
+        after = "select a from t\nunion all\nselect b from u;"
+    )]
+    Branch,
+    #[rule(
+        code = "strip-set-branch-parens",
+        description = "Remove surrounding parentheses from a set operation branch",
+        trigger = "An opening parenthesis and its matching closing parenthesis surround the entire branch.",
+        layout = "Write the branch directly without that outer pair of parentheses.",
+        rationale = "The set operator already separates the branches.",
+        before = "select a from t\nexcept\n(select a from u);",
+        after = "select a from t\nexcept\nselect a from u;"
+    )]
+    Parens,
+}
+
 /// 集合运算：运算符独占一行、分支按独立语句块判定、分支不加括号。
-pub(super) fn check(statement_start: usize, statement_text: &str, block: crate::span::Span, clauses: &[crate::sql::splitter::Clause], found: &mut Vec<Violation>) {
+pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, clauses: &[crate::sql::splitter::Clause], found: &mut Vec<Violation>) {
     let text = &statement_text[block.start..block.end];
     let block_indent = block_indent(statement_text, block.start);
     let operators: Vec<&crate::sql::splitter::Clause> = clauses.iter().filter(|clause| crate::sql::splitter::SET_OPERATORS.contains(&clause.kind)).collect();
@@ -13,9 +49,9 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: crate::
         let relative = block.start + operator.keyword_start;
         let line_start = statement_text[..relative].rfind('\n').map_or(0, |index| index + 1);
         let prefix = &statement_text[line_start..relative];
-        if prefix.chars().all(|character| character == ' ' || character == '\t') {
+        let bytes = statement_text.as_bytes();
+        let start = if prefix.chars().all(|character| character == ' ' || character == '\t') {
             let mut start = line_start;
-            let bytes = statement_text.as_bytes();
             while start > 0 && matches!(bytes[start - 1], b' ' | b'\t' | b'\r' | b'\n') {
                 start -= 1;
             }
@@ -23,33 +59,27 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: crate::
             if prefix.len() == block_indent && !blank {
                 continue;
             }
-            // 运算符已经在独立一行；把前导空白一起替换，既修正缩进也清掉多余空行。
-            found.push(Violation {
-                kind: "set-op",
-                element_count: 0,
-                expected: Mode::Break,
-                span: crate::span::Span::new(statement_start + start, statement_start + relative + operator.kind.len()),
-                indent: block_indent,
-                next_indent: None,
-                message: format!("{} should start a new line", operator.kind),
-                condition: None,
-            });
-            continue;
-        }
-        let mut start = relative;
-        let bytes = statement_text.as_bytes();
-        while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
-            start -= 1;
-        }
+            start
+        } else {
+            let mut start = relative;
+            while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+                start -= 1;
+            }
+            start
+        };
+        let anchor_start = statement_start + relative;
+        let keyword = operator.kind.split_once(' ').map_or(operator.kind, |(first, _)| first);
+        let edit = SetEdit::Operator;
         found.push(Violation {
-            kind: "set-op",
-            element_count: 0,
             expected: Mode::Break,
-            span: crate::span::Span::new(statement_start + start, statement_start + relative + operator.kind.len()),
+            span: Span::new(statement_start + start, anchor_start + operator.kind.len()),
             indent: block_indent,
             next_indent: None,
-            message: format!("{} should start a new line", operator.kind),
-            condition: None,
+            layout: ClausePlan::Local {
+                doc: edit.doc(),
+                anchor: Span::new(anchor_start, anchor_start + keyword.len()),
+                edit: QueryEdit::Set(edit),
+            },
         });
     }
     let mut bounds: Vec<(usize, usize)> = Vec::new();
@@ -77,28 +107,31 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: crate::
                 while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
                     start -= 1;
                 }
+                let edit = SetEdit::Branch;
+                let anchor_start = statement_start + absolute_start;
+                let anchor_len = if trimmed.starts_with('(') { 1 } else { crate::sql::lexer::tokens(trimmed)[0].text.len() };
                 found.push(Violation {
-                    kind: "set-op-branch",
-                    element_count: 0,
                     expected: Mode::Break,
-                    span: crate::span::Span::new(statement_start + start, statement_start + absolute_start),
+                    span: Span::new(statement_start + start, anchor_start),
                     indent: block_indent,
                     next_indent: None,
-                    message: "branch should start a new line".to_owned(),
-                    condition: None,
+                    layout: ClausePlan::Local {
+                        doc: edit.doc(),
+                        anchor: Span::new(anchor_start, anchor_start + anchor_len),
+                        edit: QueryEdit::Set(edit),
+                    },
                 });
             }
         }
         if trimmed.starts_with('(') && trimmed.ends_with(')') {
+            let edit = SetEdit::Parens;
+            let anchor_start = statement_start + absolute_start;
             found.push(Violation {
-                kind: "set-op-parens",
-                element_count: 0,
                 expected: Mode::Inline,
-                span: crate::span::Span::new(statement_start + absolute_start, statement_start + block.start + branch_start + trailing),
+                span: Span::new(anchor_start, statement_start + block.start + branch_start + trailing),
                 indent: block_indent,
                 next_indent: None,
-                message: "set operation branch should not be parenthesized".to_owned(),
-                condition: None,
+                layout: ClausePlan::Local { doc: edit.doc(), anchor: Span::new(anchor_start, anchor_start + 1), edit: QueryEdit::Set(edit) },
             });
             continue;
         }
@@ -106,35 +139,33 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: crate::
     }
 }
 
-/// 集合运算的三种渲染：运算符、分支起始、去分支括号。
-pub(super) fn render(text: &str, violation: &Violation) -> Option<String> {
-    if violation.kind == "set-op" {
-        let operator = text[violation.span.start..violation.span.end].trim();
-        return Some(format!("\n{}{operator}", " ".repeat(violation.indent)));
-    }
-    if violation.kind == "set-op-branch" {
-        return Some(format!("\n{}", " ".repeat(violation.indent)));
-    }
-    if violation.kind == "set-op-parens" {
-        let branch = text[violation.span.start..violation.span.end].trim();
-        let masked = crate::sql::lexer::mask(branch);
-        let mut depth = 0;
-        let mut close = None;
-        for (index, character) in masked.char_indices() {
-            if character == '(' {
-                depth += 1;
-            } else if character == ')' {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(index);
-                    break;
+pub(super) fn render(text: &str, violation: &Violation, edit: SetEdit) -> Option<String> {
+    match edit {
+        SetEdit::Operator => {
+            let operator = text[violation.span.start..violation.span.end].trim();
+            Some(format!("\n{}{operator}", " ".repeat(violation.indent)))
+        }
+        SetEdit::Branch => Some(format!("\n{}", " ".repeat(violation.indent))),
+        SetEdit::Parens => {
+            let branch = text[violation.span.start..violation.span.end].trim();
+            let masked = crate::sql::lexer::mask(branch);
+            let mut depth = 0;
+            let mut close = None;
+            for (index, character) in masked.char_indices() {
+                if character == '(' {
+                    depth += 1;
+                } else if character == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(index);
+                        break;
+                    }
                 }
             }
+            if close != Some(branch.len() - 1) {
+                return None;
+            }
+            Some(branch[1..branch.len() - 1].trim().to_owned())
         }
-        if close != Some(branch.len() - 1) {
-            return None;
-        }
-        return Some(branch[1..branch.len() - 1].trim().to_owned());
     }
-    None
 }

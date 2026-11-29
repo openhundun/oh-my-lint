@@ -297,19 +297,19 @@ fn fix_paths(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_l
     let documents = load_paths(&args.paths)?;
     let mut outcomes = Vec::new();
     for document in &documents {
-        let fixes = engine.apply(document, None, args.unsafe_fixes);
-        if fixes.is_empty() {
-            if args.write {
-                let text = oh_my_lint_lib::engine::normalize_file_end(&document.text);
-                if text != document.text {
-                    write_atomic(&document.path, &text)?;
-                }
-            }
-            continue;
-        }
+        let mut fixes = engine.apply(document, None, args.unsafe_fixes);
         if args.write {
-            let text = oh_my_lint_lib::engine::splice(&document.text, &fixes);
-            write_atomic(&document.path, &text)?;
+            if fixes.is_empty() {
+                let (text, code) = oh_my_lint_lib::engine::splice_with_file_end(&document.text, &[]);
+                if let Some(code) = code {
+                    write_atomic(&document.path, &text)?;
+                    if is_sql_file(document) {
+                        outcomes.push(file_end_output(document, &text, code));
+                    }
+                }
+            } else {
+                write_block_fixes(document, &mut fixes, true)?;
+            }
         }
         outcomes.extend(outputs(document, fixes, args.write));
     }
@@ -322,10 +322,9 @@ fn fix_paths(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_l
     if args.write { Ok(0) } else { Ok(if changed { 1 } else { 0 }) }
 }
 
-fn emit_fixes(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint_lib::engine::FileFix>, args: &FixArgs, write: bool, snippet: bool) -> oh_my_lint_lib::error::Result<u8> {
+fn emit_fixes(document: &oh_my_lint_lib::source::Document, mut fixes: Vec<oh_my_lint_lib::engine::FileFix>, args: &FixArgs, write: bool, snippet: bool) -> oh_my_lint_lib::error::Result<u8> {
     if write && !fixes.is_empty() {
-        let text = oh_my_lint_lib::engine::splice(&document.text, &fixes);
-        write_atomic(&document.path, &text)?;
+        write_block_fixes(document, &mut fixes, !snippet)?;
     }
     let outputs = outputs(document, fixes, write);
     if args.json {
@@ -342,6 +341,43 @@ fn emit_fixes(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint
     let remaining: usize = outputs.iter().map(|outcome| outcome.remaining.len()).sum();
     let failed = remaining > 0 || (changed && !write);
     Ok(if failed { 1 } else { 0 })
+}
+
+fn write_block_fixes(document: &oh_my_lint_lib::source::Document, fixes: &mut [oh_my_lint_lib::engine::FileFix], report_file_end: bool) -> oh_my_lint_lib::error::Result<()> {
+    let (text, code) = oh_my_lint_lib::engine::splice_with_file_end(&document.text, fixes);
+    write_atomic(&document.path, &text)?;
+    if report_file_end
+        && let Some(code) = code
+        && is_sql_file(document)
+        && let Some(fix) = fixes.last_mut()
+        && let Err(index) = fix.applied_codes.binary_search_by(|known| known.as_str().cmp(code))
+    {
+        fix.applied_codes.insert(index, code.to_owned());
+    }
+    Ok(())
+}
+
+fn is_sql_file(document: &oh_my_lint_lib::source::Document) -> bool {
+    document.path.extension().is_some_and(|extension| extension == "sql")
+}
+
+fn file_end_output(document: &oh_my_lint_lib::source::Document, text: &str, code: &str) -> FixOut {
+    let file = display_path(&document.path);
+    let patch = oh_my_lint_lib::diff::unified(&file, &document.text, text);
+    let (start_line, start_column) = document.line_col(text.len() - 1);
+    let (end_line, end_column) = document.line_col(document.text.len());
+    let rule = oh_my_lint_lib::model::Rule::id(&oh_my_lint_lib::sql::SqlRule::default());
+    FixOut {
+        file,
+        block_range: format!("{start_line}:{start_column}-{end_line}:{end_column}"),
+        fixed_text: "\n".to_owned(),
+        patch,
+        applied: vec![rule.to_owned()],
+        applied_codes: vec![code.to_owned()],
+        skipped: Vec::new(),
+        remaining: Vec::new(),
+        written: true,
+    }
 }
 
 fn outputs(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint_lib::engine::FileFix>, written: bool) -> Vec<FixOut> {
@@ -396,7 +432,7 @@ fn print_outcomes(outcomes: &[FixOut], args: &FixArgs) {
         return;
     }
     for outcome in outcomes {
-        let action = if outcome.applied.is_empty() {
+        let action = if outcome.applied.is_empty() && outcome.applied_codes.is_empty() {
             "skipped"
         } else if outcome.written {
             "wrote"

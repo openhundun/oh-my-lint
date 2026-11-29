@@ -1,117 +1,181 @@
 //! `from` 的 join 版式与隐式 cross join 改写。
 
-use crate::sql::postgresql::dql::checker::Violation;
+use crate::span::Span;
+use crate::sql::lexer::{self, Kind, Token};
+use crate::sql::postgresql::dql::checker::{ClausePlan, Violation};
 use crate::sql::postgresql::dql::clause::Mode;
-use crate::sql::postgresql::dql::util::line_indent;
 
-/// `from` 含 join：首表留在关键字行、每个 join 独占一行、显式 join 后不写逗号。
-pub(super) fn check(statement_start: usize, statement_text: &str, base: usize, clause: &crate::sql::splitter::Clause, body: &str, found: &mut Vec<Violation>) {
-    if !crate::sql::decision::has_join(body) {
-        return;
+#[oh_my_lint_macros::clause_rules(
+    input(boundary: Option<Token<'_>>),
+    output = JoinLayout,
+    applies_to = "FROM clauses with explicit joins"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JoinStrategy {
+    #[rule(
+        code = "inline-first-joined-source",
+        when = boundary.is_none(),
+        output = JoinLayout::FirstSourceInline,
+        description = "Keep the first joined source on the FROM line",
+        trigger = "The leading source in a FROM clause with a top-level JOIN.",
+        layout = "Start the first source on the same line as FROM.",
+        rationale = "Keeping the leading source beside FROM makes it easy to distinguish from the joins that follow.",
+        before = "select orders.id\nfrom\n    orders\njoin items on orders.id = items.order_id;",
+        after = "select orders.id\nfrom orders\njoin items on orders.id = items.order_id;",
+    )]
+    FirstSource,
+    #[rule(
+        code = "align-join-clause",
+        when = matches!(boundary, Some(Token { kind: Kind::Word, .. })),
+        output = JoinLayout::JoinLine,
+        description = "Start each explicit JOIN on its own line",
+        trigger = "A top-level JOIN keyword in a FROM clause.",
+        layout = "Start the JOIN, including any modifiers on its line, on a new line at the same indentation as FROM.",
+        rationale = "Aligning joins makes each added source easy to scan.",
+        before = "select orders.id\nfrom orders left join items on orders.id = items.order_id;",
+        after = "select orders.id\nfrom orders\nleft join items on orders.id = items.order_id;",
+    )]
+    ExplicitJoin,
+    #[rule(
+        code = "explicit-cross-join",
+        otherwise,
+        output = JoinLayout::ExplicitCrossJoin,
+        description = "Replace an implicit cross join with CROSS JOIN",
+        trigger = "A top-level comma in a FROM clause that also has an explicit JOIN.",
+        layout = "Replace the comma with CROSS JOIN on a new line aligned with FROM.",
+        rationale = "Spelling out the cross join makes the relationship between the sources explicit.",
+        before = "select orders.id\nfrom orders\nleft join items on orders.id = items.order_id, regions;",
+        after = "select orders.id\nfrom orders\nleft join items on orders.id = items.order_id\ncross join regions;",
+    )]
+    ImplicitCrossJoin,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JoinLayout {
+    FirstSourceInline,
+    JoinLine,
+    ExplicitCrossJoin,
+}
+
+impl JoinLayout {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::FirstSourceInline => "from should keep the first table on the keyword line",
+            Self::JoinLine => "join should start a new line",
+            Self::ExplicitCrossJoin => "implicit cross join should be written as cross join",
+        }
     }
-    let from_indent = line_indent(statement_text, base + clause.keyword_start);
-    let body_base = base + clause.body_start;
-    if body.trim_start_matches([' ', '\t']).starts_with('\n') {
-        found.push(Violation {
-            kind: "from-join",
-            element_count: 0,
-            expected: Mode::Break,
-            span: crate::span::Span::new(statement_start + body_base, statement_start + body_base + body.len()),
-            indent: from_indent,
-            next_indent: None,
-            message: "from should keep the first table on the keyword line".to_owned(),
-            condition: None,
-        });
+
+    pub(super) fn owns(self, boundary: Option<Token<'_>>) -> bool {
+        matches!(
+            (self, boundary),
+            (Self::FirstSourceInline, None) | (Self::JoinLine, Some(Token { kind: Kind::Word, .. })) | (Self::ExplicitCrossJoin, Some(Token { kind: Kind::Punct, text: ",", .. }))
+        )
     }
-    let tokens = crate::sql::lexer::tokens(body);
-    let mut depth = 0;
-    for token in &tokens {
-        match token.kind {
-            crate::sql::lexer::Kind::Punct if token.text == "(" => depth += 1,
-            crate::sql::lexer::Kind::Punct if token.text == ")" => depth -= 1,
-            crate::sql::lexer::Kind::Punct if token.text == "," && depth == 0 => {
-                found.push(Violation {
-                    kind: "cross-join",
-                    element_count: 0,
-                    expected: Mode::Break,
-                    span: crate::span::Span::new(statement_start + body_base + token.start, statement_start + body_base + token.start + 1),
-                    indent: from_indent,
-                    next_indent: None,
-                    message: "implicit cross join should be written as cross join".to_owned(),
-                    condition: None,
-                });
+
+    pub(super) fn matches(self, text: &str, body: Span, indent: usize, boundary: Option<Token<'_>>) -> bool {
+        match self {
+            Self::FirstSourceInline | Self::JoinLine => self.owns(boundary) && self.violation_span(text, body, indent, boundary).is_none(),
+            Self::ExplicitCrossJoin => boundary.is_some_and(|token| {
+                token.kind == Kind::Word
+                    && lexer::tokens(&text[body.start..body.start + token.start])
+                        .into_iter()
+                        .rev()
+                        .find(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment))
+                        .is_some_and(|modifier| modifier.kind == Kind::Word && modifier.text.eq_ignore_ascii_case("cross"))
+            }),
+        }
+    }
+
+    fn violation_span(self, text: &str, body: Span, indent: usize, boundary: Option<Token<'_>>) -> Option<Span> {
+        match self {
+            Self::FirstSourceInline => text[body.start..body.end].trim_start_matches([' ', '\t']).starts_with('\n').then_some(body),
+            Self::JoinLine => {
+                let token = boundary?;
+                let join_start = body.start + token.start;
+                let start = join_line_fix_start(text, join_start, indent)?;
+                Some(Span::new(start, join_start + token.text.len()))
             }
-            crate::sql::lexer::Kind::Word if depth == 0 && token.text.eq_ignore_ascii_case("join") => {
-                let absolute = body_base + token.start;
-                let line_start = statement_text[..absolute].rfind('\n').map_or(0, |index| index + 1);
-                let prefix = &statement_text[line_start..absolute];
-                let leading = prefix.len() - prefix.trim_start().len();
-                let mut clause_start = absolute;
-                for (offset, word) in prefix_words(prefix) {
-                    if crate::sql::splitter::is_join_modifier(word) {
-                        clause_start = line_start + offset;
-                    } else {
-                        break;
-                    }
-                }
-                let at_line_start = prefix[..clause_start - line_start].trim().is_empty();
-                if at_line_start {
-                    if leading == from_indent {
-                        continue;
-                    }
-                    clause_start = line_start;
-                }
-                found.push(Violation {
-                    kind: "from-join",
-                    element_count: 0,
-                    expected: Mode::Break,
-                    span: crate::span::Span::new(statement_start + clause_start, statement_start + absolute + token.text.len()),
-                    indent: from_indent,
-                    next_indent: None,
-                    message: "join should start a new line".to_owned(),
-                    condition: None,
-                });
+            Self::ExplicitCrossJoin => {
+                let token = boundary?;
+                let start = body.start + token.start;
+                Some(Span::new(start, start + token.text.len()))
             }
-            _ => {}
         }
     }
 }
 
-/// 前缀中的词及字节偏移；从右往左用于识别 join 修饰词。
-fn prefix_words(prefix: &str) -> Vec<(usize, &str)> {
-    let mut words = Vec::new();
-    let mut start = 0usize;
-    for (index, ch) in prefix.char_indices() {
-        if ch.is_whitespace() {
-            if start < index {
-                words.push((start, &prefix[start..index]));
-            }
-            start = index + ch.len_utf8();
+impl JoinStrategy {
+    /// `from` 含显式 join 时，先检查首表，再依次检查一级 join 和逗号。
+    pub(super) fn check(statement_start: usize, statement_text: &str, body: &str, from_span: Span, from_indent: usize, found: &mut Vec<Violation>) {
+        let body_start = from_span.end - statement_start;
+        let body_span = Span::new(body_start, body_start + body.len());
+        for boundary in std::iter::once(None).chain(boundaries(body).enumerate().map(Some)) {
+            let token = boundary.map(|(_, token)| token);
+            let strategy = Self::select(token);
+            let layout = strategy.mode();
+            let Some(span) = layout.violation_span(statement_text, body_span, from_indent, token) else {
+                continue;
+            };
+            found.push(Violation {
+                expected: Mode::Break,
+                span: span.shift(statement_start),
+                indent: from_indent,
+                next_indent: None,
+                layout: ClausePlan::Join { strategy, from_span, boundary: boundary.map(|(index, _)| index) },
+            });
         }
     }
-    if start < prefix.len() {
-        words.push((start, &prefix[start..]));
+
+    pub(super) fn render(self, text: &str, violation: &Violation) -> Option<String> {
+        let width = violation.indent;
+        match self.mode() {
+            JoinLayout::FirstSourceInline => render_from_body(&text[violation.span.start..violation.span.end], width),
+            JoinLayout::JoinLine => {
+                let clause = text[violation.span.start..violation.span.end].trim();
+                let newline = if violation.span.start == 0 || text[..violation.span.start].ends_with('\n') { "" } else { "\n" };
+                Some(format!("{newline}{:width$}{clause}", ""))
+            }
+            JoinLayout::ExplicitCrossJoin => Some(format!("\n{:width$}cross join", "")),
+        }
     }
-    words.reverse();
-    words
 }
 
-/// 显式 join 后的逗号表改写为 `cross join`。
-pub(super) fn render_cross_join(violation: &Violation) -> Option<String> {
-    let pad = " ".repeat(violation.indent);
-    Some(format!("\n{pad}cross join"))
+/// 深度 0 的 join 关键字和逗号；偏移相对于 `from` 正文。
+pub(super) fn boundaries(body: &str) -> impl Iterator<Item = Token<'_>> {
+    let mut depth = 0i32;
+    lexer::tokens(body).into_iter().filter(move |token| match token.kind {
+        Kind::Punct if token.text == "(" => {
+            depth += 1;
+            false
+        }
+        Kind::Punct if token.text == ")" => {
+            depth -= 1;
+            false
+        }
+        Kind::Punct => depth == 0 && token.text == ",",
+        Kind::Word => depth == 0 && token.text.eq_ignore_ascii_case("join"),
+        _ => false,
+    })
 }
 
-/// `from` 的 join 版式：首表留在 `from` 行，join 行回到 `from` 缩进。
-pub(super) fn render_from_join(text: &str, violation: &Violation) -> Option<String> {
-    let body = &text[violation.span.start..violation.span.end];
-    if body.trim_start_matches([' ', '\t']).starts_with('\n') {
-        return render_from_body(body, violation.indent);
+/// 违规 join 的替换起点；同一行的修饰词一起移动，行首缩进不合规时一起替换。
+fn join_line_fix_start(text: &str, join_start: usize, indent: usize) -> Option<usize> {
+    let line_start = text[..join_start].rfind('\n').map_or(0, |index| index + 1);
+    let prefix = &text[line_start..join_start];
+    let mut clause_start = prefix.len();
+    for word in prefix.split_whitespace().rev() {
+        if !crate::sql::splitter::is_join_modifier(word) {
+            break;
+        }
+        clause_start = prefix[..clause_start].trim_end().len() - word.len();
     }
-    let clause = body.trim();
-    let pad = " ".repeat(violation.indent);
-    let at_line_start = violation.span.start == 0 || text[..violation.span.start].ends_with('\n');
-    Some(format!("{}{pad}{clause}", if at_line_start { "" } else { "\n" }))
+    if prefix[..clause_start].trim().is_empty() {
+        let leading = prefix.len() - prefix.trim_start().len();
+        (leading != indent).then_some(line_start)
+    } else {
+        Some(line_start + clause_start)
+    }
 }
 
 /// 深度 0 的 join 起点；包含 `left`/`outer` 等修饰词。

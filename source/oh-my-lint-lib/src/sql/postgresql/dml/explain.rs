@@ -2,44 +2,79 @@
 
 use sqlparser::ast::{SetExpr, Spanned as _, Statement};
 
+use super::delete::layout_delete;
+use super::{collapse, leading_gap};
+use crate::span::Span;
 use crate::sql::lexer;
 use crate::sql::parse::Dialect;
-use crate::sql::postgresql::dml::collapse;
-use crate::sql::postgresql::dml::delete::layout_delete;
+use crate::sql::rules::Changes;
 use crate::sql::token;
+
+#[oh_my_lint_macros::clause_rules(applies_to = "EXPLAIN headers and options")]
+pub(crate) enum ExplainEdit {
+    #[rule(
+        code = "break-explain-statement",
+        description = "Start the explained statement on a new line",
+        trigger = "The EXPLAIN header and explained statement are not separated by a single newline.",
+        layout = "Start the explained statement at column one on the line after the header.",
+        rationale = "The line break separates planning options from the statement they apply to.",
+        before = "explain (analyze true) select 1;",
+        after = "explain (analyze true)\nselect 1;"
+    )]
+    Statement,
+    #[rule(
+        code = "normalize-explain-options",
+        description = "Keep the EXPLAIN header and its options on one line",
+        trigger = "The header spans several lines, its whitespace differs, or a Boolean option uses ON, OFF, 1, or 0.",
+        layout = "Separate options by a comma and a space. Write Boolean values as true or false; leave bare options and other values unchanged.",
+        rationale = "A one-line header keeps the option list separate from the explained statement.",
+        before = "explain (analyze on, verbose off, format json)\nselect 1;",
+        after = "explain (analyze true, verbose false, format json)\nselect 1;"
+    )]
+    Options,
+}
 
 /// `EXPLAIN` 里只接受布尔值的选项；其余选项原样保留。
 const BOOLEAN_OPTIONS: [&str; 11] = ["analyze", "analyse", "verbose", "costs", "settings", "buffers", "wal", "timing", "summary", "generic_plan", "memory"];
 
-pub(super) fn layout_explain(text: &str, statement: &Statement, dialect: Dialect) -> Option<String> {
+pub(super) fn layout_explain(text: &str, statement: &Statement, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     let index = lexer::LineIndex::new(text);
     let span = index.span(text, statement.span())?;
-    let header = explain_header(&text[..span.start])?;
-    let query_text = text[span.start..].trim();
+    let original_header = &text[..span.start];
+    let header = explain_header(original_header)?;
+    let query_slice = &text[span.start..];
+    let query_text = query_slice.trim();
+    let query_start = span.start + query_slice.len() - query_slice.trim_start().len();
     if query_text.is_empty() {
         return None;
     }
+    let normalized = token::normalize(query_text);
+    let mut nested = Changes::new(changes.enabled());
     let rendered = match statement {
         Statement::Query(query) => match query.body.as_ref() {
-            SetExpr::Delete(Statement::Delete(delete)) => {
-                let normalized = token::normalize(query_text);
-                layout_delete(&normalized, delete).unwrap_or(normalized)
-            }
-            _ if starts_with_word(query_text, "select") || starts_with_word(query_text, "with") => {
-                let normalized = token::normalize(query_text);
-                match crate::sql::fix::format_with(&normalized, dialect) {
-                    Ok(formatted) => formatted,
-                    Err(_) => normalized,
-                }
-            }
-            _ => token::normalize(query_text),
+            SetExpr::Delete(Statement::Delete(delete)) => layout_delete(&normalized, delete, &mut nested),
+            _ if starts_with_word(query_text, "select") || starts_with_word(query_text, "with") => crate::sql::fix::format_with_trace(&normalized, dialect, &mut nested).ok(),
+            _ => None,
         },
-        Statement::Delete(delete) => {
-            let normalized = token::normalize(query_text);
-            layout_delete(&normalized, delete).unwrap_or(normalized)
-        }
-        _ => token::normalize(query_text),
+        Statement::Delete(delete) => layout_delete(&normalized, delete, &mut nested),
+        _ => None,
     };
+    let rendered = if let Some(rendered) = rendered {
+        nested.remap(&normalized, query_text);
+        changes.extend(nested, query_start);
+        rendered
+    } else {
+        normalized
+    };
+    if changes.enabled() {
+        let anchor = Span::new(0, "explain".len());
+        if original_header.trim_end() != header {
+            changes.record(anchor, ExplainEdit::Options.doc());
+        }
+        if leading_gap(text, query_start) != "\n" {
+            changes.record(anchor, ExplainEdit::Statement.doc());
+        }
+    }
     Some(format!("{header}\n{rendered}"))
 }
 

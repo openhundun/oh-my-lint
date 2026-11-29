@@ -1,12 +1,248 @@
 //! `CREATE TABLE` 版式（D1–D5）；CTAS 交给 `ddl_misc`。
 
+use crate::model::RuleDoc;
+use crate::span::Span;
 use crate::sql::lexer::{Kind, Token, tokens};
 use crate::sql::parse::Dialect;
-use crate::sql::token;
+use crate::sql::postgresql::dql::{Mode, r#where};
+use crate::sql::rules::Changes;
+use crate::sql::splitter::{Connector, Element as ConditionElement};
+use crate::sql::token::{self, TokenRule};
 
-/// 渲染普通 `CREATE TABLE`；CTAS、无法渲染或输出不合法时返回 `None`。
-pub(crate) fn layout(sql: &str, dialect: Dialect) -> Option<String> {
-    let _ = dialect;
+#[oh_my_lint_macros::clause_rules(input(body: &Body<'_>), output = Mode, applies_to = "CREATE TABLE bodies")]
+#[derive(Clone, Copy)]
+pub(crate) enum TableBodyStrategy {
+    #[rule(
+        code = "break-table-body-with-constraints",
+        when = !body.constraints.is_empty() || !body.promoted.is_empty(),
+        output = Mode::Break,
+        description = "Break a table body containing table constraints",
+        trigger = "The body has a table-level constraint or a column primary key promoted to the table level.",
+        layout = "Keep the opening parenthesis on the header line, indent each element four spaces, and put the closing parenthesis on its own line.",
+        rationale = "Table constraints are easier to distinguish from column declarations on separate lines.",
+        before = "create table t (a int, constraint uq unique (a));",
+        after = "create table t (\n    a int,\n    constraint uq unique (a)\n);",
+    )]
+    Constraints,
+    #[rule(
+        code = "break-table-body-with-extra-modifiers",
+        when = body.columns.len() >= 3 && body.extra,
+        output = Mode::Break,
+        description = "Break three or more column declarations with extra modifiers",
+        trigger = "There are at least three columns and no table constraints, and a column has an extra modifier, such as DEFAULT or a named constraint. An unnamed NOT NULL alone is not extra.",
+        layout = "Put each column on its own line, indented four spaces inside the table parentheses.",
+        rationale = "Extra modifiers make adjacent declarations harder to read on a single line.",
+        before = "create table t (a int default 1, b int default 2, c int default 3);",
+        after = "create table t (\n    a int default 1,\n    b int default 2,\n    c int default 3\n);",
+    )]
+    ModifiedColumns,
+    #[rule(
+        code = "break-table-body-with-many-columns",
+        when = body.columns.len() >= 4,
+        output = Mode::Break,
+        description = "Break four or more plain column declarations",
+        trigger = "There are at least four columns without extra modifiers or table constraints.",
+        layout = "Put each column on its own line, indented four spaces inside the table parentheses.",
+        rationale = "A column per line makes a long table declaration easier to scan.",
+        before = "create table t (a int, b int, c int, d int);",
+        after = "create table t (\n    a int,\n    b int,\n    c int,\n    d int\n);",
+    )]
+    PlainColumns,
+    #[rule(
+        code = "inline-short-table-body",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep a short table body inline",
+        trigger = "There are no table constraints and at most three plain columns or two columns with extra modifiers, including an empty body.",
+        layout = "Keep the column declarations within one pair of parentheses on the header line, separated by a comma and a space, without alignment padding.",
+        rationale = "A short body can be read without taking up several lines.",
+        before = "create table t (\n    a int,\n    b text,\n    c boolean\n);",
+        after = "create table t (a int, b text, c boolean);",
+    )]
+    ShortBody,
+}
+
+#[oh_my_lint_macros::clause_rules(input(properties: PropertyLayout), output = Mode, applies_to = "CREATE TABLE properties")]
+#[derive(Clone, Copy)]
+pub(crate) enum TablePropertyStrategy {
+    #[rule(
+        code = "break-properties-of-multiline-table",
+        when = properties.body_mode == Mode::Break,
+        output = Mode::Break,
+        description = "Separate properties of a multiline table body",
+        trigger = "The table body uses the multiline layout.",
+        layout = "Put each property at the start of its own line. When PARTITION OF precedes the body, keep the opening parenthesis with it.",
+        rationale = "Each property remains distinct from the multiline body and from its neighbors.",
+        before = "create table t (\n    a int,\n    b int,\n    c int,\n    d int\n) partition by range (a);",
+        after = "create table t (\n    a int,\n    b int,\n    c int,\n    d int\n)\npartition by range (a);",
+    )]
+    MultilineBody,
+    #[rule(
+        code = "break-many-or-complex-table-properties",
+        when = properties.count > 2 || !properties.all_simple,
+        output = Mode::Break,
+        description = "Separate many or complex table properties",
+        trigger = "The body is inline, but there are more than two properties, a parameter list with more than three elements, or a property containing SELECT, CASE, AND, or OR.",
+        layout = "Put each property at the start of its own line while keeping the body inline.",
+        rationale = "Separating properties keeps a short column list from becoming a crowded statement.",
+        before = "create table t (a int) with (a=1, b=2, c=3, d=4);",
+        after = "create table t (a int)\nwith (a=1, b=2, c=3, d=4);"
+    )]
+    ManyOrComplex,
+    #[rule(
+        code = "inline-simple-table-properties",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep short and simple table properties inline",
+        trigger = "The body is inline and there are at most two simple properties, each with at most three parameters per list.",
+        layout = "Keep the properties and the table body on the same line.",
+        rationale = "Short properties do not need separate lines to stay readable.",
+        before = "create table t (a int)\npartition by range (a);",
+        after = "create table t (a int) partition by range (a);",
+    )]
+    SimpleProperties,
+}
+
+#[oh_my_lint_macros::clause_rules(input(elements: &[ConditionElement]), output = Mode, applies_to = "CREATE TABLE CHECK constraints")]
+#[derive(Clone, Copy)]
+pub(crate) enum TableCheckStrategy {
+    #[rule(
+        code = "break-table-check-condition",
+        when = r#where::strategy(elements).mode() == Mode::Break,
+        output = Mode::Break,
+        description = "Break a long or complex table CHECK condition",
+        trigger = "The condition list meets the WHERE rules for a multiline condition list.",
+        layout = "Keep CHECK and its opening parenthesis together, indent the anchor and conditions four spaces, and align the close with the constraint. Apply the same condition rules within nested Boolean groups.",
+        rationale = "The constraint's conditions can be scanned one at a time without changing the CHECK syntax.",
+        before = "create table t (\n    a int,\n    check (a > 0 and a < 10 and a != 3 and a != 5)\n);",
+        after = "create table t (\n    a int,\n    check (\n        1 = 1\n        and a > 0\n        and a < 10\n        and a != 3\n        and a != 5\n    )\n);",
+    )]
+    ComplexCondition,
+    #[rule(
+        code = "inline-table-check-condition",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep a short table CHECK condition inline",
+        trigger = "The condition list meets the WHERE rules for an inline condition list.",
+        layout = "Keep the condition on the constraint line, retaining its required parentheses.",
+        rationale = "A short condition fits next to CHECK without a multiline condition block.",
+        before = "create table t (\n    a int,\n    check (a >\n0)\n);",
+        after = "create table t (\n    a int,\n    check (a > 0)\n);",
+    )]
+    SimpleCondition,
+}
+
+#[oh_my_lint_macros::clause_rules(input(elements: &[&str]), output = Mode, applies_to = "CREATE TABLE EXCLUDE constraints")]
+#[derive(Clone, Copy)]
+pub(crate) enum TableExcludeStrategy {
+    #[rule(
+        code = "break-table-exclude-list",
+        when = elements.len() >= 4 || elements.iter().any(|element| !exclude_element_simple(element)),
+        output = Mode::Break,
+        description = "Break a long or complex EXCLUDE element list",
+        trigger = "The list has at least four elements or an element contains a nested expression, an arithmetic operator, SELECT, CASE, AND, or OR.",
+        layout = "Put each element on its own line, indented four spaces inside the list. Align the closing parenthesis with the constraint and give each following option its own line.",
+        rationale = "A multiline list separates the exclusion operators, expressions, and options.",
+        before = "create table t (\n    a text,\n    b text,\n    c text,\n    d text,\n    exclude using gist (a with =, b with =, c with =, d with =)\n);",
+        after = "create table t (\n    a text,\n    b text,\n    c text,\n    d text,\n    exclude using gist (\n        a with =,\n        b with =,\n        c with =,\n        d with =\n    )\n);",
+    )]
+    ManyOrComplexElements,
+    #[rule(
+        code = "inline-table-exclude-list",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep a short EXCLUDE element list inline",
+        trigger = "The list has at most three elements and none contains a complex expression.",
+        layout = "Keep the elements and options on the constraint line.",
+        rationale = "A few simple exclusions can be read together without extra lines.",
+        before = "create table t (\n    a text,\n    b text,\n    exclude using gist (a with =,\nb with =)\n);",
+        after = "create table t (\n    a text,\n    b text,\n    exclude using gist (a with =, b with =)\n);",
+    )]
+    SimpleElements,
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "CREATE TABLE declarations")]
+#[derive(Clone, Copy)]
+pub(crate) enum CreateTableEdit {
+    #[rule(
+        code = "order-table-column-modifiers",
+        description = "Put column modifiers in declaration order",
+        trigger = "Column modifiers are out of order, or a named modifier has a separated CONSTRAINT prefix.",
+        layout = "After the column name and type, write STORAGE, COMPRESSION, COLLATE, NOT NULL, DEFAULT, GENERATED, UNIQUE, CHECK, and REFERENCES in that order. Keep each CONSTRAINT name with its modifier.",
+        rationale = "A consistent slot for each modifier makes column declarations easier to compare.",
+        before = "create table t (a int default 1 unique not null);",
+        after = "create table t (a int not null default 1 unique);"
+    )]
+    ColumnOrder,
+    #[rule(
+        code = "promote-column-primary-key",
+        description = "Promote a column primary key to a table constraint",
+        trigger = "A PRIMARY KEY appears in a column declaration.",
+        layout = "Move PRIMARY KEY to a separate table constraint that names the column. Preserve its constraint name and options.",
+        rationale = "Keeping primary keys with other table constraints makes their scope visible.",
+        before = "create table t (\n    id int not null primary key\n);",
+        after = "create table t (\n    id int not null,\n    primary key (id)\n);"
+    )]
+    PrimaryKeyPromotion,
+    #[rule(
+        code = "declare-primary-key-not-null",
+        description = "Explicitly declare primary key columns NOT NULL",
+        trigger = "A column that participates in a primary key does not already specify NOT NULL.",
+        layout = "Insert NOT NULL in the column declaration, after the type and any STORAGE, COMPRESSION, or COLLATE modifiers.",
+        rationale = "Readers can see the column's nullability without having to look up the primary key.",
+        before = "create table t (\n    a int,\n    b int,\n    primary key (a, b)\n);",
+        after = "create table t (\n    a int not null,\n    b int not null,\n    primary key (a, b)\n);"
+    )]
+    PrimaryKeyNotNull,
+    #[rule(
+        code = "align-table-column-cells",
+        description = "Align column cells in a multiline table body",
+        trigger = "Column cell spacing differs from the adjacent-cell widths for the body.",
+        layout = "Align the name, type, STORAGE, COMPRESSION, COLLATE, NOT NULL, and remaining modifiers. A missing optional cell does not reserve space. Do not pad at line ends or in typed-table column overrides.",
+        rationale = "Alignment makes matching parts of neighboring declarations easy to compare.",
+        before = "create table t (\n    code int,\n    description text,\n    title text,\n    year int\n);",
+        after = "create table t (\n    code        int,\n    description text,\n    title       text,\n    year        int\n);"
+    )]
+    ColumnAlignment,
+    #[rule(
+        code = "order-table-constraints",
+        description = "Order table constraints after column declarations",
+        trigger = "A table constraint precedes a column or the table constraints do not follow the expected order by kind.",
+        layout = "Keep the column order and place table constraints after the columns: primary keys, unique constraints, checks, foreign keys, and exclusion constraints.",
+        rationale = "A stable ordering puts definitions of the same kind next to each other.",
+        before = "create table t (\n    a int not null,\n    unique (a),\n    primary key (a)\n);",
+        after = "create table t (\n    a int not null,\n    primary key (a),\n    unique (a)\n);"
+    )]
+    ConstraintOrder,
+    #[rule(
+        code = "align-table-constraints",
+        description = "Align table constraint names and foreign key heads",
+        trigger = "The CONSTRAINT prefixes or FOREIGN KEY heads of single-line constraints are not aligned, or the key constraint is split across lines.",
+        layout = "Align the space after each CONSTRAINT name and before REFERENCES in foreign keys. Keep primary, unique, and foreign key constraints on a single line.",
+        rationale = "Alignment distinguishes each constraint name and makes the referenced tables easier to compare.",
+        before = "create table t (\n    a int not null,\n    constraint pk primary key (a),\n    constraint uq_long unique (a)\n);",
+        after = "create table t (\n    a int not null,\n    constraint pk      primary key (a),\n    constraint uq_long unique (a)\n);"
+    )]
+    ConstraintAlignment,
+    #[rule(
+        code = "inline-table-without-body",
+        description = "Keep a table definition without a column body inline",
+        trigger = "The table definition has no parenthesized body, as in a default partition definition.",
+        layout = "Keep the table header and its properties on one line.",
+        rationale = "There is no column body that needs a separate layout.",
+        before = "create table cities_partdef\npartition of cities default;",
+        after = "create table cities_partdef partition of cities default;"
+    )]
+    NoBody,
+}
+
+#[cfg(test)]
+fn layout(sql: &str, dialect: Dialect) -> Option<String> {
+    layout_traced(sql, dialect, &mut Changes::new(false))
+}
+
+/// 渲染普通 `CREATE TABLE`；CTAS 与无法渲染的语句交给调用方。
+pub(crate) fn layout_traced(sql: &str, _dialect: Dialect, changes: &mut Changes) -> Option<String> {
     let normalized = token::normalize(sql);
     let text = normalized.trim();
     let text = text.strip_suffix(';').unwrap_or(text).trim_end();
@@ -15,22 +251,53 @@ pub(crate) fn layout(sql: &str, dialect: Dialect) -> Option<String> {
     }
     let toks = significant(text);
     let parsed = parse_statement(text, &toks)?;
-    let Some(body) = parsed.body else {
-        return Some(parsed.inline_header);
+    let mut trace = Trace { source: text, changes: Changes::new(changes.enabled()) };
+    let output = if let Some(source_body) = parsed.body {
+        let body = parse_body(source_body, parsed.typed, &mut trace)?;
+        let properties = parse_properties(parsed.tail, &mut trace)?;
+        render(parsed, body, &properties, &mut trace)
+    } else {
+        let output = collapse(text);
+        if trace.enabled() && output != text {
+            trace.record(parsed.keyword, CreateTableEdit::NoBody.doc());
+        }
+        output
     };
-    let body = parse_body(body, parsed.typed)?;
-    let properties = parse_properties(parsed.tail)?;
-    render(parsed, body, properties)
+    if output != text {
+        changes.extend_mapped(trace.changes, text, sql);
+    }
+    Some(output)
+}
+
+struct Trace<'a> {
+    source: &'a str,
+    changes: Changes,
+}
+
+impl Trace<'_> {
+    fn enabled(&self) -> bool {
+        self.changes.enabled()
+    }
+
+    fn record(&mut self, anchor: &str, rule: &'static RuleDoc) {
+        if self.enabled() {
+            let start = offset(self.source, anchor);
+            self.changes.record(Span::new(start, start + anchor.len()), rule);
+        }
+    }
+}
+
+// `part` is a subslice of `source`, not separately rendered text.
+fn offset(source: &str, part: &str) -> usize {
+    part.as_ptr() as usize - source.as_ptr() as usize
 }
 
 /// 一条语句的头部与尾部切片。
 struct Parsed<'a> {
-    /// `create table <name>`（typed table 含 `of <type>`）。
-    base_header: String,
-    /// 第一个 `(` 之前的完整头部，含 body 前的表属性和类型。
-    inline_header: String,
-    /// body 之前的表属性（`partition of ...`）。
-    pre_property: Option<String>,
+    keyword: &'a str,
+    base_header: &'a str,
+    inline_header: &'a str,
+    pre_property: Option<Property<'a>>,
     /// `create table ... of <type>` 的 typed table。
     typed: bool,
     /// 括号内的主体；没有括号时为 `None`。
@@ -39,22 +306,53 @@ struct Parsed<'a> {
     tail: &'a str,
 }
 
-/// 表主体的一个元素。
-enum Element {
-    Column(Box<Column>),
-    Constraint(String),
+struct Property<'a> {
+    source: &'a str,
+    keyword: &'a str,
+    leading: &'a str,
+    text: String,
+    inline_ok: bool,
 }
 
-/// 解析后的主体：按原顺序排列，列级主键单独提升。
-struct Body {
-    elements: Vec<Element>,
-    promoted: Vec<String>,
+struct PropertyLayout {
+    body_mode: Mode,
+    count: usize,
+    all_simple: bool,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ConstraintKind {
+    Primary,
+    Unique,
+    Check,
+    Foreign,
+    Exclude,
+}
+
+struct Constraint<'a> {
+    kind: ConstraintKind,
+    source: Option<(&'a str, &'a str)>,
+    prefix_end: Option<usize>,
+    foreign_head: Option<Span>,
+    text: String,
+}
+
+struct Body<'a> {
+    source: &'a str,
+    parts: Vec<&'a str>,
+    columns: Vec<Column<'a>>,
+    constraints: Vec<Constraint<'a>>,
+    promoted: Vec<Constraint<'a>>,
+    extra: bool,
 }
 
 #[derive(Default)]
-struct Column {
-    name: String,
+struct Column<'a> {
+    source: &'a str,
+    name: &'a str,
     ty: String,
+    original_fields: Option<Box<[Span; 11]>>,
+    pk_keyword: Option<&'a str>,
     typed_prefix: Option<String>,
     storage: Option<String>,
     compression: Option<String>,
@@ -69,14 +367,21 @@ struct Column {
     named: bool,
 }
 
-impl Column {
-    /// D2 的其余约束，按固定顺序拼接。
-    fn rest(&self) -> String {
-        let mut parts = Vec::new();
-        for value in [&self.default, &self.generated, &self.unique, &self.check, &self.references].into_iter().flatten() {
-            parts.push(value.as_str());
-        }
-        parts.join(" ")
+impl Column<'_> {
+    fn cells(&self) -> [&str; 11] {
+        [
+            self.name,
+            self.typed_prefix.as_deref().unwrap_or(&self.ty),
+            self.storage.as_deref().unwrap_or_default(),
+            self.compression.as_deref().unwrap_or_default(),
+            self.collate.as_deref().unwrap_or_default(),
+            self.not_null.as_deref().unwrap_or_default(),
+            self.default.as_deref().unwrap_or_default(),
+            self.generated.as_deref().unwrap_or_default(),
+            self.unique.as_deref().unwrap_or_default(),
+            self.check.as_deref().unwrap_or_default(),
+            self.references.as_deref().unwrap_or_default(),
+        ]
     }
 
     /// D1：除 `not null` 之外的额外修饰。
@@ -92,154 +397,153 @@ impl Column {
             || self.references.is_some()
             || self.named
     }
-
-    /// 内联列文本；不补对齐空格。
-    fn inline_text(&self) -> String {
-        let mut parts = vec![self.name.clone()];
-        if let Some(prefix) = &self.typed_prefix {
-            parts.push(prefix.clone());
-        }
-        if !self.ty.is_empty() {
-            parts.push(self.ty.clone());
-        }
-        for value in [&self.storage, &self.compression, &self.collate, &self.not_null].into_iter().flatten() {
-            parts.push(value.clone());
-        }
-        let rest = self.rest();
-        if !rest.is_empty() {
-            parts.push(rest);
-        }
-        parts.join(" ")
-    }
-
-    /// D3 的七个对齐单元格：name、type、storage、compression、collate、not null、rest。
-    fn cells(&self) -> [String; 7] {
-        [
-            self.name.clone(),
-            self.ty.clone(),
-            self.storage.clone().unwrap_or_default(),
-            self.compression.clone().unwrap_or_default(),
-            self.collate.clone().unwrap_or_default(),
-            self.not_null.clone().unwrap_or_default(),
-            self.rest(),
-        ]
-    }
 }
 
-fn render(parsed: Parsed<'_>, body: Body, tail_properties: Vec<String>) -> Option<String> {
-    let Body { elements, promoted } = body;
-    let broken = body_breaks(&elements, &promoted);
-    let mut all_properties = Vec::new();
-    if let Some(pre) = &parsed.pre_property {
-        all_properties.push(pre.clone());
-    }
-    all_properties.extend(tail_properties.iter().cloned());
-
-    if !broken {
-        let inline_body = inline_body(&elements);
-        if properties_inline(&all_properties) {
-            let mut output = format!("{} ({})", parsed.inline_header, inline_body);
-            for property in &tail_properties {
-                output.push(' ');
-                output.push_str(property);
-            }
-            return Some(output);
-        }
-
-        let mut lines = Vec::new();
-        if let Some(pre) = &parsed.pre_property {
-            lines.push(parsed.base_header.clone());
-            lines.push(format!("{pre} ({inline_body})"));
-        } else {
-            lines.push(format!("{} ({inline_body})", parsed.base_header));
-        }
-        lines.extend(tail_properties);
-        return Some(lines.join("\n"));
-    }
-
-    let mut lines = Vec::new();
-    if let Some(pre) = &parsed.pre_property {
-        lines.push(parsed.base_header.clone());
-        lines.push(format!("{pre} ("));
+fn render(parsed: Parsed<'_>, mut body: Body<'_>, properties: &[Property<'_>], trace: &mut Trace<'_>) -> String {
+    let body_strategy = TableBodyStrategy::select(&body);
+    let body_mode = body_strategy.mode();
+    let pre = parsed.pre_property.as_ref();
+    let property_strategy = TablePropertyStrategy::select(PropertyLayout {
+        body_mode,
+        count: properties.len() + usize::from(pre.is_some()),
+        all_simple: pre.is_none_or(|property| property.inline_ok) && properties.iter().all(|property| property.inline_ok),
+    });
+    let separator = if property_strategy.mode() == Mode::Inline { " " } else { "\n" };
+    let mut output = if let Some(pre) = pre {
+        let mut header = collapse(parsed.base_header);
+        append_property(&mut header, pre, separator, property_strategy, trace);
+        header
     } else {
-        lines.push(format!("{} (", parsed.base_header));
+        collapse(parsed.inline_header)
+    };
+    let header_gap = &parsed.inline_header[parsed.inline_header.trim_end().len()..];
+    output.push_str(" (");
+    let body_start = output.len();
+    if body_mode == Mode::Inline {
+        for (index, column) in body.columns.iter().enumerate() {
+            if index > 0 {
+                output.push_str(", ");
+            }
+            render_column(&mut output, column, None, trace);
+        }
+    } else {
+        broken_body(&mut output, &mut body, trace);
+        output.push('\n');
     }
-    lines.extend(broken_body(&elements, &promoted));
-    lines.push(")".to_owned());
-    lines.extend(tail_properties);
-    Some(lines.join("\n"))
+    if trace.enabled() && (header_gap != " " || body_layout_differs(&body, &output[body_start..], body_mode)) {
+        trace.record(parsed.keyword, body_strategy.doc());
+    }
+    output.push(')');
+    for property in properties {
+        append_property(&mut output, property, separator, property_strategy, trace);
+    }
+    output
 }
 
-fn body_breaks(elements: &[Element], promoted: &[String]) -> bool {
-    if !promoted.is_empty() || elements.iter().any(|element| matches!(element, Element::Constraint(_))) {
-        return true;
+fn record_property(property: &Property<'_>, separator: &str, strategy: TablePropertyStrategy, trace: &mut Trace<'_>) {
+    if trace.enabled() && (property.leading != separator || property.source != property.text) {
+        trace.record(property.keyword, strategy.doc());
     }
-    let columns: Vec<&Column> = elements
-        .iter()
-        .filter_map(|element| match element {
-            Element::Column(column) => Some(column.as_ref()),
-            Element::Constraint(_) => None,
-        })
-        .collect();
-    if columns.len() <= 1 {
+}
+
+fn append_property(output: &mut String, property: &Property<'_>, separator: &str, strategy: TablePropertyStrategy, trace: &mut Trace<'_>) {
+    record_property(property, separator, strategy, trace);
+    output.push_str(separator);
+    output.push_str(&property.text);
+}
+
+// Compare only the framing gaps; element edits have their own rules.
+fn body_layout_differs(body: &Body<'_>, rendered: &str, mode: Mode) -> bool {
+    if body.source == rendered {
         return false;
     }
-    if columns.iter().any(|column| column.extra()) {
-        return columns.len() > 2;
+    let (first, between, last) = match mode {
+        Mode::Inline => ("", ", ", ""),
+        Mode::Break => ("\n    ", ",\n    ", "\n"),
+    };
+    let mut end = 0;
+    let mut gap = first;
+    for part in &body.parts {
+        let start = offset(body.source, part);
+        if body.source[end..start] != *gap {
+            return true;
+        }
+        end = start + part.len();
+        gap = between;
     }
-    columns.len() > 3
+    body.source[end..] != *last
 }
 
-fn inline_body(elements: &[Element]) -> String {
-    elements
-        .iter()
-        .filter_map(|element| match element {
-            Element::Column(column) => Some(column.inline_text()),
-            Element::Constraint(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+fn broken_body(output: &mut String, body: &mut Body<'_>, trace: &mut Trace<'_>) {
+    body.constraints.sort_by_key(|constraint| constraint.kind);
+    let constraints = body.promoted.iter().chain(&body.constraints);
+    let (mut named_width, mut fk_width) = (0, 0);
+    for constraint in constraints.clone() {
+        if let Some(end) = constraint.prefix_end {
+            named_width = named_width.max(constraint.text[..end].chars().count());
+        }
+        if let Some(head) = constraint.foreign_head {
+            fk_width = fk_width.max(constraint.text[head.start..head.end].chars().count());
+        }
+    }
+
+    let alignment = Alignment::new(&body.columns);
+    let mut remaining = body.columns.len() + body.promoted.len() + body.constraints.len();
+    for column in &body.columns {
+        output.push_str("\n    ");
+        render_column(output, column, Some(&alignment), trace);
+        remaining -= 1;
+        if remaining > 0 {
+            output.push(',');
+        }
+    }
+    for constraint in constraints {
+        render_constraint(output, constraint, named_width, fk_width, trace);
+        remaining -= 1;
+        if remaining > 0 {
+            output.push(',');
+        }
+    }
 }
 
-fn broken_body(elements: &[Element], promoted: &[String]) -> Vec<String> {
-    let columns: Vec<&Column> = elements
-        .iter()
-        .filter_map(|element| match element {
-            Element::Column(column) => Some(column.as_ref()),
-            Element::Constraint(_) => None,
-        })
-        .collect();
-    let alignment = Alignment::new(&columns);
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    for column in &columns {
-        groups.push(vec![alignment.line(column)]);
-    }
-    let mut constraints: Vec<String> = elements
-        .iter()
-        .filter_map(|element| match element {
-            Element::Constraint(text) => Some(text.clone()),
-            Element::Column(_) => None,
-        })
-        .collect();
-    constraints.sort_by_key(|text| constraint_rank(text));
-    let mut table_constraints = promoted.to_vec();
-    table_constraints.extend(constraints);
-    groups.extend(constraint_groups(&table_constraints));
-    let last_group = groups.len().saturating_sub(1);
-    for (index, group) in groups.iter_mut().enumerate() {
-        if index < last_group
-            && let Some(last) = group.last_mut()
-        {
-            last.push(',');
+fn render_column(output: &mut String, column: &Column<'_>, alignment: Option<&Alignment>, trace: &mut Trace<'_>) {
+    let start = output.len();
+    let cells = column.cells();
+    let mut aligned_change = false;
+    let mut previous = None;
+    for (slot, cell) in cells.into_iter().enumerate().filter(|(_, cell)| !cell.is_empty()) {
+        if let Some(before) = previous {
+            let padding = alignment
+                .filter(|_| column.typed_prefix.is_none())
+                .map_or(1, |alignment| alignment.padding(before, slot, cells[before]));
+            let gap_start = output.len();
+            push_spaces(output, padding);
+            if let Some(fields) = &column.original_fields {
+                let left = fields[before];
+                let right = fields[slot];
+                if !aligned_change && !left.is_empty() && !right.is_empty() && left.end <= right.start {
+                    let original_gap = &column.source[left.end..right.start];
+                    if original_gap.trim().is_empty() && original_gap != &output[gap_start..] {
+                        aligned_change = true;
+                    }
+                }
+            }
         }
+        output.push_str(cell);
+        previous = Some(slot);
     }
-    let mut lines = Vec::new();
-    for group in groups {
-        for line in group {
-            lines.push(format!("    {line}"));
-        }
+    if aligned_change && column.source != &output[start..] {
+        let rule = if alignment.is_some() && column.typed_prefix.is_none() {
+            CreateTableEdit::ColumnAlignment
+        } else {
+            CreateTableEdit::ColumnOrder
+        };
+        trace.record(column.name, rule.doc());
     }
-    lines
+}
+
+fn push_spaces(output: &mut String, count: usize) {
+    output.extend(std::iter::repeat_n(' ', count));
 }
 
 /// D3：name、type、storage、compression、collate、not null 的宽度。
@@ -252,166 +556,104 @@ struct Alignment {
 }
 
 impl Alignment {
-    fn new(columns: &[&Column]) -> Self {
+    fn new(columns: &[Column<'_>]) -> Self {
         let mut widths = [[0usize; 7]; 7];
         for column in columns {
             let cells = column.cells();
-            let indices: Vec<usize> = (0..cells.len()).filter(|index| !cells[*index].is_empty()).collect();
-            for pair in indices.windows(2) {
-                let (current, next) = (pair[0], pair[1]);
-                widths[current][next] = widths[current][next].max(cells[current].chars().count());
+            let mut previous: Option<(usize, usize)> = None;
+            for (slot, cell) in cells.into_iter().enumerate().filter(|(_, cell)| !cell.is_empty()) {
+                let next = slot.min(6);
+                if let Some((current, width)) = previous {
+                    widths[current][next] = widths[current][next].max(width);
+                }
+                if next == 6 {
+                    break;
+                }
+                // Typed columns have an empty type cell when computing the widths.
+                if slot != 1 || column.typed_prefix.is_none() {
+                    previous = Some((slot, cell.chars().count()));
+                }
             }
         }
         Self { widths }
     }
 
-    fn line(&self, column: &Column) -> String {
-        // typed table 的列没有类型列，按 D2 的固定单空格写法渲染。
-        if column.typed_prefix.is_some() {
-            return column.inline_text();
+    fn padding(&self, current: usize, next: usize, cell: &str) -> usize {
+        if current >= 6 {
+            1
+        } else {
+            self.widths[current][next.min(6)].saturating_sub(cell.chars().count()) + 1
         }
-        let cells = column.cells();
-        // 只对齐本行实际出现的单元；缺失的可选列不占位，后续单元直接左靠。
-        let indices: Vec<usize> = (0..cells.len()).filter(|index| !cells[*index].is_empty()).collect();
-        let mut output = String::new();
-        for (position, index) in indices.iter().enumerate() {
-            let cell = &cells[*index];
-            output.push_str(cell);
-            if let Some(next) = indices.get(position + 1) {
-                let padding = self.widths[*index][*next].saturating_sub(cell.chars().count()) + 1;
-                for _ in 0..padding {
-                    output.push(' ');
-                }
-            }
-        }
-        output
     }
 }
 
-/// D4 的表级约束顺序：主键 → 唯一 → 检查 → 外键 → 排除。
-fn constraint_rank(text: &str) -> u8 {
-    let toks = significant(text);
-    let mut index = 0;
-    if word_at(&toks, index, "constraint") {
-        index += 2;
-    }
-    let Some(token) = toks.get(index) else {
-        return u8::MAX;
+fn render_constraint(output: &mut String, constraint: &Constraint<'_>, named_width: usize, fk_width: usize, trace: &mut Trace<'_>) {
+    let text = &constraint.text;
+    let (strategy, lines) = match constraint.kind {
+        ConstraintKind::Check => check_lines(text).map_or((None, None), |(strategy, lines)| (Some(strategy.doc()), lines)),
+        ConstraintKind::Exclude => exclude_lines(text).map_or((None, None), |(strategy, lines)| (Some(strategy.doc()), lines)),
+        _ => (None, None),
     };
-    if token.kind != Kind::Word {
-        return u8::MAX;
-    }
-    match token.text.to_ascii_lowercase().as_str() {
-        "primary" => 0,
-        "unique" => 1,
-        "check" => 2,
-        "foreign" => 3,
-        "exclude" => 4,
-        _ => u8::MAX,
-    }
-}
 
-/// 对齐约束名与 `foreign key (...)` 头部；复杂 `exclude` 不参与。
-fn constraint_groups(texts: &[String]) -> Vec<Vec<String>> {
-    let named_width = texts
-        .iter()
-        .filter_map(|text| {
-            let end = constraint_prefix_end(text)?;
-            Some(text[..end].trim_end().chars().count())
-        })
-        .max()
-        .unwrap_or(0);
-    let fk_width = texts.iter().filter_map(|text| foreign_key_head(text).map(|(head, _)| head.chars().count())).max().unwrap_or(0);
-    texts
-        .iter()
-        .map(|text| {
-            let lines = constraint_lines(text);
-            if lines.len() > 1 {
-                return lines;
+    if let Some(lines) = lines {
+        output.push_str("\n    ");
+        let start = output.len();
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                output.push_str("\n    ");
             }
-            vec![align_constraint(text, named_width, fk_width)]
-        })
-        .collect()
-}
+            output.push_str(line);
+        }
+        if let Some((source, keyword)) = constraint.source
+            && let Some(doc) = strategy
+            && trace.enabled()
+            && source != &output[start..]
+        {
+            trace.record(keyword, doc);
+        }
+        return;
+    }
 
-fn align_constraint(text: &str, named_width: usize, fk_width: usize) -> String {
-    let mut output = String::new();
-    let mut rest = text;
-    if let Some(end) = constraint_prefix_end(text) {
-        let prefix = text[..end].trim_end();
-        rest = text[end..].trim_start();
+    output.push_str("\n    ");
+    let start = output.len();
+    let mut rest = 0;
+    if let Some(end) = constraint.prefix_end {
+        let prefix = &text[..end];
         output.push_str(prefix);
-        output.push_str(&" ".repeat(named_width.saturating_sub(prefix.chars().count()) + 1));
+        push_spaces(output, named_width.saturating_sub(prefix.chars().count()) + 1);
+        rest = text.len() - text[end..].trim_start().len();
     }
-    if let Some((head, tail)) = foreign_key_head(rest) {
-        output.push_str(head);
-        output.push_str(&" ".repeat(fk_width.saturating_sub(head.chars().count()) + 1));
-        output.push_str(tail);
-    } else {
-        output.push_str(rest);
+    if let Some(head) = constraint.foreign_head {
+        let head_text = &text[head.start..head.end];
+        output.push_str(head_text);
+        push_spaces(output, fk_width.saturating_sub(head_text.chars().count()) + 1);
+        rest = text.len() - text[head.end..].trim_start().len();
     }
-    output
-}
-
-/// `constraint <name>` 的结束字节。
-fn constraint_prefix_end(text: &str) -> Option<usize> {
-    let toks = significant(text);
-    if !word_at(&toks, 0, "constraint") {
-        return None;
-    }
-    let name = toks.get(1)?;
-    is_ident(name).then(|| token_end(name))
-}
-
-/// `[constraint <name>] foreign key (...)` 的头部与 `references` 起始的尾部。
-fn foreign_key_head(text: &str) -> Option<(&str, &str)> {
-    let toks = significant(text);
-    let mut index = 0;
-    if word_at(&toks, index, "constraint") {
-        index += 2;
-    }
-    if !(word_at(&toks, index, "foreign") && word_at(&toks, index + 1, "key")) {
-        return None;
-    }
-    let start = toks[index].start;
-    index += 2;
-    if !punct_at(&toks, index, "(") {
-        return None;
-    }
-    let close = matching_paren(&toks, index)?;
-    if !word_at(&toks, close + 1, "references") {
-        return None;
-    }
-    let end = token_end(&toks[close]);
-    Some((text[start..end].trim_end(), text[end..].trim_start()))
-}
-
-fn constraint_lines(text: &str) -> Vec<String> {
-    if is_check(text)
-        && let Some(lines) = check_lines(text)
+    output.push_str(&text[rest..]);
+    if let Some((source, keyword)) = constraint.source
+        && trace.enabled()
+        && source != &output[start..]
     {
-        return lines;
+        // CHECK and EXCLUDE own the interior of the constraint, not the padding before its keyword.
+        let prefix = offset(source, keyword);
+        let rendered_prefix = if rest == 0 { 0 } else { output[start..].len() - text[rest..].len() };
+        let (source_prefix, source_body) = source.split_at(prefix);
+        let (rendered_prefix, rendered_body) = output[start..].split_at(rendered_prefix);
+        if let Some(doc) = strategy {
+            if source_body != rendered_body {
+                trace.record(keyword, doc);
+            }
+            if source_prefix != rendered_prefix {
+                trace.record(keyword, CreateTableEdit::ConstraintAlignment.doc());
+            }
+        } else {
+            trace.record(keyword, CreateTableEdit::ConstraintAlignment.doc());
+        }
     }
-    if !is_exclude(text) {
-        return vec![text.to_owned()];
-    }
-    let Some(lines) = exclude_lines(text) else {
-        return vec![text.to_owned()];
-    };
-    lines
-}
-
-fn is_check(text: &str) -> bool {
-    let toks = significant(text);
-    let mut index = 0;
-    if word_at(&toks, index, "constraint") {
-        index += 2;
-    }
-    word_at(&toks, index, "check") && punct_at(&toks, index + 1, "(")
 }
 
 /// 复杂 CHECK 正文按条件块渲染：`check (` 后换行，内容 +4，`)` 回约束缩进。
-fn check_lines(text: &str) -> Option<Vec<String>> {
+fn check_lines(text: &str) -> Option<(TableCheckStrategy, Option<Vec<String>>)> {
     let toks = significant(text);
     let depth = depths(&toks);
     let mut open = None;
@@ -424,35 +666,25 @@ fn check_lines(text: &str) -> Option<Vec<String>> {
     let open = open?;
     let close = matching_paren(&toks, open)?;
     let inner = &text[token_end(&toks[open])..toks[close].start];
-    let parsed = crate::sql::postgresql::dql::r#where::parse(inner);
-    if parsed.elements.is_empty() || crate::sql::postgresql::dql::r#where::mode(&parsed.elements) != crate::sql::postgresql::dql::Mode::Break {
-        return None;
+    let parsed = r#where::parse(inner);
+    let strategy = TableCheckStrategy::select(&parsed.elements);
+    if strategy.mode() == Mode::Inline {
+        return Some((strategy, None));
     }
     let mut lines = vec![text[..token_end(&toks[open])].trim_end().to_owned()];
-    lines.extend(condition_lines(inner, 4)?);
+    lines.extend(condition_lines(&parsed.elements, 4));
     let tail = text[token_end(&toks[close])..].trim();
     lines.push(if tail.is_empty() { ")".to_owned() } else { format!(") {tail}") });
-    Some(lines)
+    Some((strategy, Some(lines)))
 }
 
 /// 条件正文的递归渲染；返回的每一行都带相对约束的缩进。
-fn condition_lines(inner: &str, indent: usize) -> Option<Vec<String>> {
-    let parsed = crate::sql::postgresql::dql::r#where::parse(inner);
-    if parsed.elements.is_empty() {
-        return None;
-    }
+fn condition_lines(elements: &[ConditionElement], indent: usize) -> Vec<String> {
     let pad = " ".repeat(indent);
-    if crate::sql::postgresql::dql::r#where::mode(&parsed.elements) == crate::sql::postgresql::dql::Mode::Inline {
-        return Some(vec![format!("{pad}{}", crate::sql::postgresql::dql::r#where::inline_text(&parsed.elements))]);
-    }
-    let connective = parsed
-        .elements
-        .get(1)
-        .or_else(|| parsed.elements.first())
-        .map_or(crate::sql::splitter::Connector::And, |element| element.connector);
-    let anchor = if connective == crate::sql::splitter::Connector::Or { "1 = 0" } else { "1 = 1" };
+    let connective = elements.get(1).or_else(|| elements.first()).map_or(Connector::And, |element| element.connector);
+    let anchor = if connective == Connector::Or { "1 = 0" } else { "1 = 1" };
     let mut lines = vec![format!("{pad}{anchor}")];
-    for (index, element) in parsed.elements.iter().enumerate() {
+    for (index, element) in elements.iter().enumerate() {
         let connector = if index == 0 { connective } else { element.connector };
         let prefix = crate::sql::postgresql::dql::clause::connector_word(connector);
         let body = element.text.trim();
@@ -460,20 +692,20 @@ fn condition_lines(inner: &str, indent: usize) -> Option<Vec<String>> {
             lines.push(format!("{pad}{prefix} {}", collapse(body)));
             continue;
         };
-        let parsed = crate::sql::postgresql::dql::r#where::parse(group);
+        let parsed = r#where::parse(group);
         if parsed.elements.is_empty() {
             lines.push(format!("{pad}{prefix} {}", collapse(body)));
             continue;
         }
-        if crate::sql::postgresql::dql::r#where::mode(&parsed.elements) == crate::sql::postgresql::dql::Mode::Inline {
-            lines.push(format!("{pad}{prefix} ({})", crate::sql::postgresql::dql::r#where::inline_text(&parsed.elements)));
+        if TableCheckStrategy::select(&parsed.elements).mode() == Mode::Inline {
+            lines.push(format!("{pad}{prefix} ({})", r#where::inline_text(&parsed.elements)));
             continue;
         }
         lines.push(format!("{pad}{prefix} ("));
-        lines.extend(condition_lines(group, indent + 4)?);
+        lines.extend(condition_lines(&parsed.elements, indent + 4));
         lines.push(format!("{pad})"));
     }
-    Some(lines)
+    lines
 }
 
 /// 整段被一对括号包住的布尔组；函数调用、字符串内的括号不参与。
@@ -499,16 +731,7 @@ fn outer_group_inner(text: &str) -> Option<&str> {
     (depth == 0).then(|| &text[1..text.len() - 1])
 }
 
-fn is_exclude(text: &str) -> bool {
-    let toks = significant(text);
-    let mut index = 0;
-    if word_at(&toks, index, "constraint") {
-        index += 2;
-    }
-    word_at(&toks, index, "exclude")
-}
-
-fn exclude_lines(text: &str) -> Option<Vec<String>> {
+fn exclude_lines(text: &str) -> Option<(TableExcludeStrategy, Option<Vec<String>>)> {
     let toks = significant(text);
     if toks.is_empty() {
         return None;
@@ -528,9 +751,9 @@ fn exclude_lines(text: &str) -> Option<Vec<String>> {
     if elements.is_empty() {
         return None;
     }
-    let simple = elements.len() <= 3 && elements.iter().all(|element| exclude_element_simple(element));
-    if simple {
-        return Some(vec![text.to_owned()]);
+    let strategy = TableExcludeStrategy::select(&elements);
+    if strategy.mode() == Mode::Inline {
+        return Some((strategy, None));
     }
 
     let mut lines = Vec::new();
@@ -545,7 +768,7 @@ fn exclude_lines(text: &str) -> Option<Vec<String>> {
     lines.push(")".to_owned());
     let rest = &text[token_end(&toks[close])..];
     lines.extend(exclude_options(rest)?);
-    Some(lines)
+    Some((strategy, Some(lines)))
 }
 
 fn exclude_element_simple(element: &str) -> bool {
@@ -604,9 +827,19 @@ fn is_exclude_option_start(toks: &[Token<'_>], index: usize) -> bool {
     })
 }
 
-fn parse_body(body: &str, typed: bool) -> Option<Body> {
-    let mut elements = Vec::new();
-    for part in split_top_level(body) {
+fn parse_body<'a>(source: &'a str, typed: bool, trace: &mut Trace<'_>) -> Option<Body<'a>> {
+    let mut body = Body {
+        source,
+        parts: split_top_level(source),
+        columns: Vec::new(),
+        constraints: Vec::new(),
+        promoted: Vec::new(),
+        extra: false,
+    };
+    let mut primary_keys = Vec::new();
+    let mut highest_constraint = None;
+    let mut order_change = None;
+    for &part in &body.parts {
         let toks = significant(part);
         if toks.is_empty() {
             continue;
@@ -614,39 +847,66 @@ fn parse_body(body: &str, typed: bool) -> Option<Body> {
         if is_word(&toks[0], "like") {
             return None;
         }
-        if is_table_constraint(&toks) {
-            elements.push(Element::Constraint(collapse(part)));
+        if let Some((kind, at)) = table_constraint(&toks) {
+            let keyword = toks[at].text;
+            if trace.enabled() {
+                if highest_constraint.is_some_and(|(previous, _)| previous > kind) {
+                    order_change.get_or_insert(keyword);
+                } else {
+                    highest_constraint = Some((kind, keyword));
+                }
+            }
+            let text = collapse(part);
+            if kind == ConstraintKind::Primary
+                && let Some(names) = primary_key_columns(&text)
+            {
+                primary_keys.extend(names);
+            }
+            let prefix_end = if at == 2 { constraint_prefix_end(&text) } else { None };
+            let foreign_head = if kind == ConstraintKind::Foreign { foreign_key_head(&text) } else { None };
+            body.constraints.push(Constraint { kind, source: Some((part, keyword)), prefix_end, foreign_head, text });
         } else {
-            elements.push(Element::Column(Box::new(parse_column(part, typed)?)));
+            let mut column = parse_column(part, &toks, typed, trace)?;
+            if let Some((_, keyword)) = highest_constraint {
+                order_change.get_or_insert(keyword);
+            }
+            if let Some((prefix, suffix)) = column.pk.take() {
+                if let Some(keyword) = column.pk_keyword {
+                    trace.record(keyword, CreateTableEdit::PrimaryKeyPromotion.doc());
+                }
+                primary_keys.push(column.name.to_owned());
+                let prefix_end = prefix.as_ref().map(String::len);
+                let text = promoted_key(column.name, &prefix, &suffix);
+                body.promoted.push(Constraint { kind: ConstraintKind::Primary, source: None, prefix_end, foreign_head: None, text });
+            }
+            body.extra |= column.extra();
+            body.columns.push(column);
         }
     }
-
-    let mut primary_keys = Vec::new();
-    for element in &elements {
-        if let Element::Constraint(text) = element
-            && let Some(names) = primary_key_columns(text)
-        {
-            primary_keys.extend(names);
-        }
+    if let Some(anchor) = order_change {
+        trace.record(anchor, CreateTableEdit::ConstraintOrder.doc());
     }
-    let mut promoted = Vec::new();
-    for element in &elements {
-        if let Element::Column(column) = element
-            && let Some((prefix, suffix)) = &column.pk
-        {
-            primary_keys.push(column.name.clone());
-            promoted.push(promoted_key(&column.name, prefix, suffix));
-        }
-    }
-    for element in &mut elements {
-        if let Element::Column(column) = element
-            && primary_keys.iter().any(|name| name == &column.name)
-            && column.not_null.is_none()
-        {
+    for column in &mut body.columns {
+        if column.not_null.is_none() && primary_keys.iter().any(|name| name == column.name) {
             column.not_null = Some("not null".to_owned());
+            trace.record(column.name, CreateTableEdit::PrimaryKeyNotNull.doc());
         }
     }
-    Some(Body { elements, promoted })
+    Some(body)
+}
+
+fn constraint_prefix_end(text: &str) -> Option<usize> {
+    let toks = significant(text);
+    let name = toks.get(1)?;
+    (word_at(&toks, 0, "constraint") && is_ident(name)).then(|| token_end(name))
+}
+
+fn foreign_key_head(text: &str) -> Option<Span> {
+    let toks = significant(text);
+    let at = if word_at(&toks, 0, "constraint") { 2 } else { 0 };
+    let open = at + 2;
+    let end = consume_paren_group(&toks, open)?;
+    word_at(&toks, end, "references").then(|| Span::new(toks[at].start, token_end(&toks[end - 1])))
 }
 
 fn promoted_key(name: &str, prefix: &Option<String>, suffix: &str) -> String {
@@ -690,39 +950,38 @@ fn primary_key_columns(text: &str) -> Option<Vec<String>> {
     if names.is_empty() { None } else { Some(names) }
 }
 
-fn is_table_constraint(toks: &[Token<'_>]) -> bool {
-    let mut index = 0;
-    if word_at(toks, index, "constraint") {
-        index += 2;
-    }
-    let Some(token) = toks.get(index) else {
-        return false;
-    };
+fn table_constraint(toks: &[Token<'_>]) -> Option<(ConstraintKind, usize)> {
+    let index = if word_at(toks, 0, "constraint") { 2 } else { 0 };
+    let token = toks.get(index)?;
     if token.kind != Kind::Word {
-        return false;
+        return None;
     }
-    match token.text.to_ascii_lowercase().as_str() {
-        "primary" => word_at(toks, index + 1, "key"),
-        "foreign" => word_at(toks, index + 1, "key"),
-        "unique" => punct_at(toks, index + 1, "(") || word_at(toks, index + 1, "nulls"),
-        "check" => punct_at(toks, index + 1, "("),
-        "exclude" => punct_at(toks, index + 1, "(") || word_at(toks, index + 1, "using"),
-        _ => false,
-    }
+    let kind = match token.text.to_ascii_lowercase().as_str() {
+        "primary" if word_at(toks, index + 1, "key") => ConstraintKind::Primary,
+        "foreign" if word_at(toks, index + 1, "key") => ConstraintKind::Foreign,
+        "unique" if punct_at(toks, index + 1, "(") || word_at(toks, index + 1, "nulls") => ConstraintKind::Unique,
+        "check" if punct_at(toks, index + 1, "(") => ConstraintKind::Check,
+        "exclude" if punct_at(toks, index + 1, "(") || word_at(toks, index + 1, "using") => ConstraintKind::Exclude,
+        _ => return None,
+    };
+    Some((kind, index))
 }
 
-fn parse_column(element: &str, typed: bool) -> Option<Column> {
-    let toks = significant(element);
+fn parse_column<'a>(element: &'a str, toks: &[Token<'a>], typed: bool, trace: &mut Trace<'_>) -> Option<Column<'a>> {
     let name = toks.first()?;
     if !is_ident(name) {
         return None;
     }
-    let depth = depths(&toks);
-    let mut column = Column { name: name.text.to_owned(), ..Column::default() };
+    let depth = depths(toks);
+    let mut column = Column { source: element, name: name.text, ..Column::default() };
+    let mut fields = trace.enabled().then(|| Box::new([Span::default(); 11]));
+    if let Some(fields) = &mut fields {
+        fields[0] = Span::new(name.start, token_end(name));
+    }
     let mut index = 1;
 
     if typed {
-        if !(word_at(&toks, index, "with") && word_at(&toks, index + 1, "options")) {
+        if !(word_at(toks, index, "with") && word_at(toks, index + 1, "options")) {
             return None;
         }
         column.typed_prefix = Some("with options".to_owned());
@@ -730,7 +989,7 @@ fn parse_column(element: &str, typed: bool) -> Option<Column> {
     } else {
         let start = index;
         while index < toks.len() {
-            if depth[index] == 0 && is_type_boundary(&toks, index) {
+            if depth[index] == 0 && is_type_boundary(toks, index) {
                 break;
             }
             index += 1;
@@ -738,30 +997,39 @@ fn parse_column(element: &str, typed: bool) -> Option<Column> {
         if index == start {
             return None;
         }
-        column.ty = canonical_type(slice(element, &toks, start, index));
+        column.ty = canonical_type(slice(element, toks, start, index), trace);
     }
+    if let Some(fields) = &mut fields {
+        fields[1] = Span::new(toks[1].start, token_end(&toks[index - 1]));
+    }
+    let mut high_slot = 1;
+    let mut order_change = None;
 
     while index < toks.len() {
         if depth[index] != 0 {
             return None;
         }
-        let (prefix, at) = parse_constraint_prefix(&toks, index)?;
+        let start = index;
+        let (prefix, at) = parse_constraint_prefix(toks, index)?;
         if at >= toks.len() {
             return None;
         }
         let lower = toks[at].text.to_ascii_lowercase();
-        match lower.as_str() {
-            "not" if word_at(&toks, at + 1, "null") => {
+        let slot = match lower.as_str() {
+            "not" if word_at(toks, at + 1, "null") => {
                 if column.not_null.is_some() {
                     return None;
                 }
                 column.not_null = Some(attach(&prefix, "not null"));
                 column.named |= prefix.is_some();
                 index = at + 2;
+                Some(5)
             }
             "null" => {
                 // R38：显式 null 省略。
                 index = at + 1;
+                trace.record(toks[at].text, TokenRule::RedundantDefault.doc());
+                None
             }
             "storage" | "compression" => {
                 let value = toks.get(at + 1)?;
@@ -771,66 +1039,73 @@ fn parse_column(element: &str, typed: bool) -> Option<Column> {
                 let omit = value.text.eq_ignore_ascii_case("default");
                 index = at + 2;
                 if !omit {
-                    let body = slice(element, &toks, at, index);
+                    let body = slice(element, toks, at, index);
                     let value = attach(&prefix, body);
-                    if lower == "storage" {
+                    column.named |= prefix.is_some();
+                    Some(if lower == "storage" {
                         if column.storage.is_some() {
                             return None;
                         }
                         column.storage = Some(value);
+                        2
                     } else {
                         if column.compression.is_some() {
                             return None;
                         }
                         column.compression = Some(value);
-                    }
-                    column.named |= prefix.is_some();
+                        3
+                    })
+                } else {
+                    trace.record(toks[at].text, TokenRule::RedundantDefault.doc());
+                    None
                 }
             }
             "collate" => {
                 let mut end = at + 1;
-                consume_qualified(&toks, &mut end)?;
+                consume_qualified(toks, &mut end)?;
                 index = end;
                 if column.collate.is_some() {
                     return None;
                 }
-                column.collate = Some(attach(&prefix, slice(element, &toks, at, index)));
+                column.collate = Some(attach(&prefix, slice(element, toks, at, index)));
                 column.named |= prefix.is_some();
+                Some(4)
             }
             "default" => {
                 let mut end = at + 1;
                 if end >= toks.len() {
                     return None;
                 }
-                while end < toks.len() && !(end > at + 1 && is_constraint_boundary(&toks, end)) {
+                while end < toks.len() && !(end > at + 1 && is_constraint_boundary(toks, end)) {
                     end += 1;
                 }
                 index = end;
                 if column.default.is_some() {
                     return None;
                 }
-                column.default = Some(attach(&prefix, slice(element, &toks, at, index)));
+                column.default = Some(attach(&prefix, slice(element, toks, at, index)));
                 column.named |= prefix.is_some();
+                Some(6)
             }
             "generated" => {
                 let start = at;
                 let mut end = at + 1;
-                if word_at(&toks, end, "always") {
+                if word_at(toks, end, "always") {
                     end += 1;
-                } else if word_at(&toks, end, "by") && word_at(&toks, end + 1, "default") {
+                } else if word_at(toks, end, "by") && word_at(toks, end + 1, "default") {
                     end += 2;
                 } else {
                     return None;
                 }
-                if !word_at(&toks, end, "as") {
+                if !word_at(toks, end, "as") {
                     return None;
                 }
                 end += 1;
-                if word_at(&toks, end, "identity") {
+                if word_at(toks, end, "identity") {
                     end += 1;
                 } else {
-                    end = consume_paren_group(&toks, end)?;
-                    if word_at(&toks, end, "stored") || word_at(&toks, end, "virtual") {
+                    end = consume_paren_group(toks, end)?;
+                    if word_at(toks, end, "stored") || word_at(toks, end, "virtual") {
                         end += 1;
                     }
                 }
@@ -838,44 +1113,47 @@ fn parse_column(element: &str, typed: bool) -> Option<Column> {
                 if column.generated.is_some() {
                     return None;
                 }
-                column.generated = Some(attach(&prefix, slice(element, &toks, start, index)));
+                column.generated = Some(attach(&prefix, slice(element, toks, start, index)));
                 column.named |= prefix.is_some();
+                Some(7)
             }
             "unique" => {
-                let start = at;
                 let mut end = at + 1;
                 let mut nulls_not_distinct = false;
-                if word_at(&toks, end, "nulls") {
+                if word_at(toks, end, "nulls") {
                     end += 1;
-                    let not = word_at(&toks, end, "not");
+                    let not = word_at(toks, end, "not");
                     if not {
                         end += 1;
                     }
-                    if !word_at(&toks, end, "distinct") {
+                    if !word_at(toks, end, "distinct") {
                         return None;
                     }
                     end += 1;
                     nulls_not_distinct = not;
+                    if !not {
+                        trace.record(toks[at + 1].text, TokenRule::RedundantDefault.doc());
+                    }
                 }
                 let mut extras = Vec::new();
-                if word_at(&toks, end, "with") {
+                if word_at(toks, end, "with") {
                     let extra_start = end;
                     end += 1;
-                    end = consume_paren_group(&toks, end)?;
-                    extras.push(collapse(slice(element, &toks, extra_start, end)));
+                    end = consume_paren_group(toks, end)?;
+                    extras.push(collapse(slice(element, toks, extra_start, end)));
                 }
-                if word_at(&toks, end, "using") {
+                if word_at(toks, end, "using") {
                     let extra_start = end;
                     end += 1;
-                    if !word_at(&toks, end, "index") {
+                    if !word_at(toks, end, "index") {
                         return None;
                     }
                     end += 1;
-                    if word_at(&toks, end, "tablespace") {
+                    if word_at(toks, end, "tablespace") {
                         end += 1;
-                        end = consume_ident(&toks, end)?;
+                        end = consume_ident(toks, end)?;
                     }
-                    extras.push(collapse(slice(element, &toks, extra_start, end)));
+                    extras.push(collapse(slice(element, toks, extra_start, end)));
                 }
                 index = end;
                 if column.unique.is_some() {
@@ -891,55 +1169,76 @@ fn parse_column(element: &str, typed: bool) -> Option<Column> {
                 }
                 column.unique = Some(attach(&prefix, &body));
                 column.named |= prefix.is_some();
-                let _ = start;
+                Some(8)
             }
             "check" => {
                 let start = at;
                 let mut end = at + 1;
-                end = consume_paren_group(&toks, end)?;
-                if word_at(&toks, end, "no") && word_at(&toks, end + 1, "inherit") {
+                end = consume_paren_group(toks, end)?;
+                if word_at(toks, end, "no") && word_at(toks, end + 1, "inherit") {
                     end += 2;
                 }
                 index = end;
                 if column.check.is_some() {
                     return None;
                 }
-                column.check = Some(attach(&prefix, slice(element, &toks, start, index)));
+                column.check = Some(attach(&prefix, slice(element, toks, start, index)));
                 column.named |= prefix.is_some();
+                Some(9)
             }
             "references" => {
                 let start = at;
                 let mut end = at + 1;
-                consume_qualified(&toks, &mut end)?;
-                while end < toks.len() && !is_reference_boundary(&toks, end) {
+                consume_qualified(toks, &mut end)?;
+                while end < toks.len() && !is_reference_boundary(toks, end) {
                     end += 1;
                 }
                 index = end;
                 if column.references.is_some() {
                     return None;
                 }
-                column.references = Some(attach(&prefix, slice(element, &toks, start, index)));
+                column.references = Some(attach(&prefix, slice(element, toks, start, index)));
                 column.named |= prefix.is_some();
+                Some(10)
             }
             "primary" => {
-                if !word_at(&toks, at + 1, "key") {
+                if !word_at(toks, at + 1, "key") {
                     return None;
                 }
                 if column.pk.is_some() {
                     return None;
                 }
                 let mut end = at + 2;
-                while end < toks.len() && !is_constraint_boundary(&toks, end) {
+                while end < toks.len() && !is_constraint_boundary(toks, end) {
                     end += 1;
                 }
-                let suffix = if end > at + 2 { collapse(slice(element, &toks, at + 2, end)) } else { String::new() };
+                let suffix = if end > at + 2 { collapse(slice(element, toks, at + 2, end)) } else { String::new() };
                 column.pk = Some((prefix, suffix));
                 index = end;
+                column.pk_keyword = trace.enabled().then_some(toks[at].text);
+                None
             }
             _ => return None,
+        };
+        if let Some(fields) = &mut fields
+            && let Some(slot) = slot
+        {
+            fields[slot] = Span::new(toks[start].start, token_end(&toks[index - 1]));
+            if slot < high_slot || (start != at && prefix_gap_changed(element, toks, start)) {
+                order_change.get_or_insert(toks[at].text);
+            }
+            high_slot = high_slot.max(slot);
         }
     }
+    if let Some(anchor) = order_change {
+        trace.record(anchor, CreateTableEdit::ColumnOrder.doc());
+    }
+    column.original_fields = fields;
     Some(column)
+}
+
+fn prefix_gap_changed(element: &str, toks: &[Token<'_>], start: usize) -> bool {
+    &element[token_end(&toks[start])..toks[start + 1].start] != " " || &element[token_end(&toks[start + 1])..toks[start + 2].start] != " "
 }
 
 fn parse_constraint_prefix(toks: &[Token<'_>], index: usize) -> Option<(Option<String>, usize)> {
@@ -994,7 +1293,7 @@ fn attach(prefix: &Option<String>, body: &str) -> String {
 }
 
 /// R36：类型位置的名字归一；`collate numeric` 不在类型位置，故不受影响。
-fn canonical_type(text: &str) -> String {
+fn canonical_type(text: &str, trace: &mut Trace<'_>) -> String {
     let toks = significant(text);
     if toks.is_empty() {
         return collapse(text);
@@ -1021,6 +1320,7 @@ fn canonical_type(text: &str) -> String {
             }
         }
         if let Some((with_index, with_zone)) = suffix {
+            trace.record(first.text, TokenRule::CanonicalType.doc());
             let replacement = match (lower.as_str(), with_zone) {
                 ("timestamp", true) => "timestamptz",
                 ("timestamp", false) => "timestamp",
@@ -1058,6 +1358,7 @@ fn canonical_type(text: &str) -> String {
     let Some((name, count)) = replacement else {
         return collapse(text);
     };
+    trace.record(first.text, TokenRule::CanonicalType.doc());
     let mut output = String::new();
     output.push_str(&text[..first.start]);
     output.push_str(name);
@@ -1077,8 +1378,10 @@ fn parse_statement<'a>(text: &'a str, toks: &[Token<'a>]) -> Option<Parsed<'a>> 
 
     let mut index = 1;
     let mut found_table = false;
+    let mut keyword = toks[0].text;
     while index < toks.len() {
         if is_word(&toks[index], "table") {
+            keyword = toks[index].text;
             found_table = true;
             index += 1;
             break;
@@ -1107,24 +1410,33 @@ fn parse_statement<'a>(text: &'a str, toks: &[Token<'a>]) -> Option<Parsed<'a>> 
         consume_qualified(toks, &mut index)?;
         base_end = token_end(&toks[index - 1]);
     } else if word_at(toks, index, "partition") && word_at(toks, index + 1, "of") {
-        let start = toks[index].start;
+        let at = index;
+        let start = toks[at].start;
+        let keyword = toks[at].text;
         index += 2;
         consume_qualified(toks, &mut index)?;
         let end = token_end(&toks[index - 1]);
-        pre_property = Some(collapse(&text[start..end]));
+        let source = &text[start..end];
+        pre_property = Some(Property {
+            source,
+            keyword,
+            leading: &text[base_end..start],
+            text: collapse(source),
+            inline_ok: property_inline(&toks[at..index], text),
+        });
     }
 
     if index >= toks.len() || !punct(&toks[index], "(") {
-        let inline = collapse(text);
-        return Some(Parsed { base_header: inline.clone(), inline_header: inline, pre_property: None, typed, body: None, tail: "" });
+        return Some(Parsed { keyword, base_header: text, inline_header: text, pre_property: None, typed, body: None, tail: "" });
     }
 
     let open = &toks[index];
     let close = matching_paren(toks, index)?;
     let close_token = &toks[close];
     Some(Parsed {
-        base_header: collapse(&text[..base_end]),
-        inline_header: collapse(&text[..open.start]),
+        keyword,
+        base_header: &text[..base_end],
+        inline_header: &text[..open.start],
         pre_property,
         typed,
         body: Some(&text[token_end(open)..close_token.start]),
@@ -1132,10 +1444,11 @@ fn parse_statement<'a>(text: &'a str, toks: &[Token<'a>]) -> Option<Parsed<'a>> 
     })
 }
 
-fn parse_properties(text: &str) -> Option<Vec<String>> {
+fn parse_properties<'a>(text: &'a str, trace: &mut Trace<'_>) -> Option<Vec<Property<'a>>> {
     let toks = significant(text);
     let mut properties = Vec::new();
     let mut index = 0;
+    let mut previous_end = 0;
     while index < toks.len() {
         let start = index;
         if toks[index].kind != Kind::Word {
@@ -1199,6 +1512,8 @@ fn parse_properties(text: &str) -> Option<Vec<String>> {
             "without" => {
                 if word_at(&toks, index + 1, "oids") {
                     index += 2;
+                    previous_end = token_end(&toks[index - 1]);
+                    trace.record(toks[start].text, TokenRule::RedundantDefault.doc());
                     continue;
                 }
                 return None;
@@ -1211,6 +1526,8 @@ fn parse_properties(text: &str) -> Option<Vec<String>> {
                 index += 1;
                 if word_at(&toks, index, "preserve") && word_at(&toks, index + 1, "rows") {
                     index += 2;
+                    previous_end = token_end(&toks[index - 1]);
+                    trace.record(toks[start].text, TokenRule::RedundantDefault.doc());
                     continue;
                 } else if word_at(&toks, index, "delete") && word_at(&toks, index + 1, "rows") {
                     index += 2;
@@ -1232,39 +1549,46 @@ fn parse_properties(text: &str) -> Option<Vec<String>> {
         if index <= start {
             return None;
         }
-        properties.push(collapse(&text[toks[start].start..token_end(&toks[index - 1])]));
+        let start_byte = toks[start].start;
+        let end = token_end(&toks[index - 1]);
+        let source = &text[start_byte..end];
+        let property_tokens = &toks[start..index];
+        properties.push(Property {
+            source,
+            keyword: toks[start].text,
+            leading: &text[previous_end..start_byte],
+            text: collapse(source),
+            inline_ok: property_inline(property_tokens, text),
+        });
+        previous_end = end;
     }
     Some(properties)
 }
 
-fn properties_inline(properties: &[String]) -> bool {
-    properties.len() <= 2 && properties.iter().all(|property| property_simple(property) && property_max_params(property) <= 3)
-}
-
-fn property_simple(text: &str) -> bool {
-    significant(text)
+fn property_inline(toks: &[Token<'_>], text: &str) -> bool {
+    if toks
         .iter()
-        .all(|token| token.kind != Kind::Word || !matches!(token.text.to_ascii_lowercase().as_str(), "select" | "case" | "and" | "or"))
-}
-
-fn property_max_params(text: &str) -> usize {
-    let toks = significant(text);
-    let depth = depths(&toks);
-    let mut maximum = 0usize;
+        .any(|token| token.kind == Kind::Word && ["select", "case", "and", "or"].iter().any(|word| is_word(token, word)))
+    {
+        return false;
+    }
+    let depth = depths(toks);
     let mut index = 0;
     while index < toks.len() {
         if depth[index] == 0
             && punct(&toks[index], "(")
-            && let Some(close) = matching_paren(&toks, index)
+            && let Some(close) = matching_paren(toks, index)
         {
             let inner = &text[token_end(&toks[index])..toks[close].start];
-            maximum = maximum.max(split_top_level(inner).len());
+            if split_top_level(inner).len() > 3 {
+                return false;
+            }
             index = close + 1;
             continue;
         }
         index += 1;
     }
-    maximum
+    true
 }
 
 fn split_top_level(text: &str) -> Vec<&str> {

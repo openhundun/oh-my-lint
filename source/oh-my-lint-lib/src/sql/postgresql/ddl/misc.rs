@@ -1,15 +1,150 @@
 //! 其余 DDL 版式：`CREATE INDEX`（D6）、`ALTER TABLE`（D7）、`CREATE TABLE AS`（D8）。
 
+use std::fmt::Write;
+
+use crate::span::Span;
 use crate::sql::decision;
 use crate::sql::lexer::{Kind, Token, tokens};
 use crate::sql::parse::Dialect;
+use crate::sql::postgresql::dql::Mode;
+use crate::sql::rules::Changes;
+use crate::sql::splitter::split_elements;
 
 /// `ddl_misc` 负责的三类语句。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LayoutKind {
-    CreateIndex,
+    CreateIndex(Span),
     AlterTable,
-    CreateTableAs,
+    CreateTableAs(usize),
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "CREATE INDEX statements")]
+pub(crate) enum CreateIndexRule {
+    #[rule(
+        code = "inline-create-index",
+        description = "Keep CREATE INDEX on one line",
+        trigger = "A CREATE INDEX statement is split across lines or has noncanonical inline spacing.",
+        layout = "Keep the index definition, options, and predicate on one line, with a space before structural parentheses.",
+        rationale = "A compact definition makes related indexes easy to scan together.",
+        before = "create index orders_customer_idx\n    on orders (customer_id);",
+        after = "create index orders_customer_idx on orders (customer_id);"
+    )]
+    Inline,
+}
+
+#[oh_my_lint_macros::clause_rules(input(count: usize), output = Mode, applies_to = "ALTER TABLE action lists")]
+#[derive(Clone, Copy)]
+pub(crate) enum AlterActionStrategy {
+    #[rule(
+        code = "break-alter-actions",
+        when = count >= 3,
+        output = Mode::Break,
+        description = "Break long ALTER TABLE action lists",
+        trigger = "The statement has at least three top-level actions.",
+        layout = "Keep the header on its own line and begin each action on a new line indented by four spaces.",
+        rationale = "Separate lines make several table changes easy to distinguish.",
+        before = "alter table t add column a int, drop column b, alter column c set default 0;",
+        after = "alter table t\n    add column a int,\n    drop column b,\n    alter column c set default 0;",
+    )]
+    BreakActions,
+    #[rule(
+        code = "inline-alter-actions",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep short ALTER TABLE action lists inline",
+        trigger = "The statement has fewer than three top-level actions.",
+        layout = "Begin the actions on the header line and separate them with a comma and a space; a complex EXCLUDE can still break internally.",
+        rationale = "A short list of actions does not need another level of indentation.",
+        before = "alter table items\n    add column note text,\n    drop column obsolete;",
+        after = "alter table items add column note text, drop column obsolete;",
+    )]
+    InlineActions,
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "Multiline ALTER TABLE ADD COLUMN lists")]
+pub(crate) enum AlterColumnRule {
+    #[rule(
+        code = "align-alter-add-columns",
+        description = "Align columns in a run of ADD COLUMN actions",
+        trigger = "Every action in a multiline ALTER TABLE defines an added column with the same ADD prefix.",
+        layout = "Align types beneath one another, and align the start of constraints in rows that have them.",
+        rationale = "Consistent columns make the new names, types, and constraints easier to compare.",
+        before = "alter table t\n    add column a int,\n    add column longer text,\n    add column b bigint;",
+        after = "alter table t\n    add column a      int,\n    add column longer text,\n    add column b      bigint;"
+    )]
+    Align,
+}
+
+#[oh_my_lint_macros::clause_rules(input(elements: &[String]), output = Mode, applies_to = "ALTER TABLE ADD EXCLUDE constraints")]
+#[derive(Clone, Copy)]
+pub(crate) enum AlterExcludeStrategy {
+    #[rule(
+        code = "break-alter-exclude-list",
+        when = elements.len() >= 4 || elements.iter().any(|element| decision::is_complex(element, "exclude")),
+        output = Mode::Break,
+        description = "Break long or complex ALTER TABLE exclusion lists",
+        trigger = "The EXCLUDE list has at least four elements or contains a complex expression.",
+        layout = "Put each element on its own line and place USING, when present, on a line beneath EXCLUDE.",
+        rationale = "Separate lines make the excluded expressions and their operators easy to pair.",
+        before = "alter table reservation add exclude using gist (a with =, b with =, c with =, d with =);",
+        after = "alter table reservation add exclude\n    using gist (\n        a with =,\n        b with =,\n        c with =,\n        d with =\n    );",
+    )]
+    BreakList,
+    #[rule(
+        code = "inline-alter-exclude-list",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep short, simple ALTER TABLE exclusion lists inline",
+        trigger = "The EXCLUDE list has one to three elements and none is complex.",
+        layout = "Keep the EXCLUDE action, access method, and elements together on one line.",
+        rationale = "A short list stays readable next to its access method.",
+        before = "alter table reservation add exclude\n    using gist (\n        during with &&\n    );",
+        after = "alter table reservation add exclude using gist (during with &&);",
+    )]
+    InlineList,
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "CREATE TABLE AS clauses")]
+pub(crate) enum CtasClauseRule {
+    #[rule(
+        code = "place-ctas-clause",
+        description = "Keep the CREATE TABLE AS header and query wrapper together",
+        trigger = "The header, AS keyword, query parentheses, or data option is not in its expected position.",
+        layout = "Keep the header through AS and the opening parenthesis on one line; put WITH NO DATA after the closing parenthesis on the same line.",
+        rationale = "The wrapper separates the table definition from the query and its data option.",
+        before = "create table snapshot as select id from source;",
+        after = "create table snapshot as (select id from source);"
+    )]
+    Place,
+}
+
+#[oh_my_lint_macros::clause_rules(input(body: &str), output = Mode, applies_to = "CREATE TABLE AS query bodies")]
+#[derive(Clone, Copy)]
+pub(crate) enum CtasBodyStrategy {
+    #[rule(
+        code = "inline-simple-ctas-body",
+        when = !starts_ctas_select(body) || decision::is_simple(body),
+        output = Mode::Inline,
+        description = "Keep simple CREATE TABLE AS query bodies inline",
+        trigger = "The body is a simple query or does not start with SELECT or WITH.",
+        layout = "Keep the body on one line between the parentheses.",
+        rationale = "A compact body reads naturally as part of the table definition.",
+        before = "create table snapshot as (select id\nfrom source);",
+        after = "create table snapshot as (select id from source);",
+    )]
+    InlineBody,
+    #[rule(
+        code = "break-ctas-query-body",
+        otherwise,
+        output = Mode::Break,
+        description = "Break complex CREATE TABLE AS query bodies",
+        trigger = "The body starts with SELECT or WITH and is not a simple query.",
+        layout = "Put the query on new lines indented by four spaces and put the closing parenthesis on its own unindented line.",
+        rationale = "A complex query needs room for its own clause layout without obscuring the table definition.",
+        before = "create table snapshot as (\n    select a, b, c\n    from source\n    group by 1, 2, 3);",
+        after = "create table snapshot as (\n    select a, b, c\n    from source\n    group by 1, 2, 3\n);",
+    )]
+    BreakBody,
 }
 
 /// 关键字后括号保留一个空格（R39 的关键字一侧）。
@@ -50,8 +185,13 @@ const KEYWORD_PARENS: [&str; 31] = [
 /// 关键字后跟限定名再跟括号时仍需留空格的引导词。
 const QUALIFIED_KEYWORDS: [&str; 5] = ["by", "on", "references", "table", "using"];
 
+#[cfg(test)]
+fn layout(sql: &str, dialect: Dialect) -> Option<String> {
+    layout_traced(sql, dialect, &mut Changes::new(false))
+}
+
 /// 渲染 `CREATE INDEX`、`ALTER TABLE`、CTAS；无法渲染时返回 `None`。
-pub(crate) fn layout(sql: &str, dialect: Dialect) -> Option<String> {
+pub(crate) fn layout_traced(sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     if crate::sql::lexer::has_comment(sql) {
         return None;
     }
@@ -61,29 +201,35 @@ pub(crate) fn layout(sql: &str, dialect: Dialect) -> Option<String> {
     if statement.is_empty() {
         return None;
     }
-    let output = match detect_kind(statement)? {
-        LayoutKind::CreateIndex => render_index(statement),
-        LayoutKind::AlterTable => render_alter(statement)?,
-        LayoutKind::CreateTableAs => render_ctas(statement, dialect)?,
+    let flat = significant(statement);
+    let mut local = Changes::new(changes.enabled());
+    let output = match detect_kind(&flat)? {
+        LayoutKind::CreateIndex(index) => render_index(statement, index, &mut local),
+        LayoutKind::AlterTable => render_alter(statement, &flat, &mut local)?,
+        LayoutKind::CreateTableAs(as_index) => render_ctas(statement, &flat, as_index, dialect, &mut local)?,
     };
-    let output = output.trim().to_owned();
-    if output.is_empty() { None } else { Some(output) }
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !local.is_empty() && trimmed != statement {
+        changes.extend_mapped(local, statement, sql);
+    }
+    Some(if trimmed.len() == output.len() { output } else { trimmed.to_owned() })
 }
 
 /// 只看语句开头：`create [unique|fulltext|spatial] index`、`alter table`、
 /// 带顶层 `as` 的 `create ... table`；其余返回 `None`。
-fn detect_kind(statement: &str) -> Option<LayoutKind> {
-    let all = tokens(statement);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+fn detect_kind(flat: &[Token]) -> Option<LayoutKind> {
     if word_is(flat.first(), "create") {
         let mut index = 1;
         if word_is(flat.get(index), "unique") || word_is(flat.get(index), "fulltext") || word_is(flat.get(index), "spatial") {
             index += 1;
         }
-        if word_is(flat.get(index), "index") {
-            return Some(LayoutKind::CreateIndex);
+        if let Some(token) = flat.get(index).filter(|token| word_is(Some(token), "index")) {
+            return Some(LayoutKind::CreateIndex(token_span(token)));
         }
-        return depth_zero_word(&flat, "as").map(|_| LayoutKind::CreateTableAs);
+        return depth_zero_word(flat, "as").map(LayoutKind::CreateTableAs);
     }
     if word_is(flat.first(), "alter") && word_is(flat.get(1), "table") {
         return Some(LayoutKind::AlterTable);
@@ -92,41 +238,75 @@ fn detect_kind(statement: &str) -> Option<LayoutKind> {
 }
 
 /// D6：整条语句压成一行，关键字括号与访问方法括号补空格。
-fn render_index(statement: &str) -> String {
-    space_parens(&inline(statement))
+fn render_index(statement: &str, index: Span, changes: &mut Changes) -> String {
+    let output = space_parens(&inline(statement));
+    if changes.enabled() && statement != output {
+        changes.record(index, CreateIndexRule::Inline.doc());
+    }
+    output
 }
 
 /// D7：`alter table <name>` 与顶层 action 分离；1–2 个 action 同行，3 个以上逐行。
-fn render_alter(statement: &str) -> Option<String> {
-    let all = tokens(statement);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
-    let header_end = alter_header_end(&flat)?;
-    let header = space_parens(&inline(statement[..header_end].trim()));
+fn render_alter(statement: &str, flat: &[Token], changes: &mut Changes) -> Option<String> {
+    let header_end = alter_header_end(flat)?;
+    let header = &statement[..header_end];
+    let mut output = space_parens(&inline(header.trim()));
     let rest = statement[header_end..].trim();
+    let mut action_layout_changed = changes.enabled() && header != output;
     if rest.is_empty() {
-        return Some(header);
+        if action_layout_changed {
+            changes.record(token_span(&flat[0]), AlterActionStrategy::select(0).doc());
+        }
+        return Some(output);
     }
-    let actions: Vec<String> = crate::sql::splitter::split_elements("alter", rest).into_iter().map(|element| element.text).collect();
+    let actions = split_elements("alter", rest);
     if actions.is_empty() {
         return None;
     }
-    let multiline = actions.len() >= 3;
+    let strategy = AlterActionStrategy::select(actions.len());
+    let multiline = strategy.mode() == Mode::Break;
     let base = if multiline { 4 } else { 0 };
-    let formatted: Vec<String> = actions.iter().map(|action| format_action(action, base)).collect();
-    let formatted = if multiline { align_add_columns(&formatted).unwrap_or(formatted) } else { formatted };
-    let mut output = header;
-    if multiline {
-        for (index, action) in formatted.iter().enumerate() {
-            output.push('\n');
-            output.push_str("    ");
-            output.push_str(action);
-            if index + 1 < formatted.len() {
-                output.push(',');
+    let mut rendered = actions.iter().map(|action| format_action(&action.text, base));
+    // Alignment needs all rows; short lists can go straight to the output.
+    let formatted: Vec<_> = if multiline { rendered.by_ref().collect() } else { Vec::new() };
+    let aligned = if multiline { align_add_columns(&formatted) } else { None };
+    let mut cursor = header_end;
+    for (index, (action, rendered)) in actions.iter().zip(formatted.into_iter().chain(rendered)).enumerate() {
+        let gap = match (multiline, index == 0) {
+            (true, true) => "\n    ",
+            (true, false) => ",\n    ",
+            (false, true) => " ",
+            (false, false) => ", ",
+        };
+        let aligned = aligned.as_ref().map(|columns| &columns[index]);
+        let text = aligned.map_or(rendered.text.as_str(), |column| column.text.as_str());
+        if changes.enabled()
+            && let Some(offset) = statement[cursor..].find(action.text.as_str())
+        {
+            let start = cursor + offset;
+            action_layout_changed |= &statement[cursor..start] != gap;
+            cursor = start + action.text.len();
+            if action.text != text {
+                let tokens = &flat[flat.partition_point(|token| token.start < start)..];
+                let tokens = &tokens[..tokens.partition_point(|token| token.start + token.text.len() <= cursor)];
+                if let Some(exclude) = rendered.exclude.filter(|_| text == rendered.text)
+                    && let Some(keyword) = depth_zero_word(tokens, "exclude")
+                {
+                    changes.record(token_span(&tokens[keyword]), exclude.doc());
+                } else if let Some(column) = aligned
+                    && let Some(cells) = add_column_cells(tokens)
+                {
+                    action_layout_changed |= trace_aligned_column(statement, Span::new(start, cursor), cells, column, changes);
+                } else {
+                    action_layout_changed = true;
+                }
             }
         }
-    } else {
-        output.push(' ');
-        output.push_str(&formatted.join(", "));
+        output.push_str(gap);
+        output.push_str(text);
+    }
+    if changes.enabled() && (action_layout_changed || cursor < statement.len()) {
+        changes.record(token_span(&flat[0]), strategy.doc());
     }
     Some(output)
 }
@@ -165,15 +345,24 @@ fn alter_header_end(tokens: &[Token]) -> Option<usize> {
 }
 
 /// 一个顶层 action：`exclude` 列表按 D4 断行，其余保持单行。
-fn format_action(action: &str, base: usize) -> String {
-    format_exclude(action, base).unwrap_or_else(|| space_parens(&inline(action)))
+fn format_action(action: &str, base: usize) -> RenderedAction {
+    let inline = inline(action);
+    match format_exclude(&inline, base) {
+        Some((text, strategy)) => RenderedAction { text, exclude: Some(strategy) },
+        None => RenderedAction { text: space_parens(&inline), exclude: None },
+    }
+}
+
+struct RenderedAction {
+    text: String,
+    exclude: Option<AlterExcludeStrategy>,
 }
 
 /// 多行 `add column` action：按列名、类型、其余约束对齐，同 CREATE TABLE 的字段列。
-fn align_add_columns(actions: &[String]) -> Option<Vec<String>> {
-    let parsed: Vec<AddColumn> = actions.iter().map(|action| parse_add_column(action)).collect::<Option<_>>()?;
-    let prefix = parsed.first()?.prefix.clone();
-    if parsed.iter().any(|column| column.prefix != prefix) {
+fn align_add_columns(actions: &[RenderedAction]) -> Option<Vec<AlignedColumn>> {
+    let parsed: Vec<_> = actions.iter().map(|action| parse_add_column(&action.text)).collect::<Option<_>>()?;
+    let prefix = &parsed.first()?.prefix;
+    if parsed.iter().any(|column| &column.prefix != prefix) {
         return None;
     }
     let name_width = parsed.iter().map(|column| column.name.chars().count()).max()?;
@@ -182,29 +371,69 @@ fn align_add_columns(actions: &[String]) -> Option<Vec<String>> {
         parsed
             .into_iter()
             .map(|column| {
-                let name = format!("{:<name_width$}", column.name);
-                if column.rest.is_empty() {
-                    format!("{} {name} {}", column.prefix, column.ty)
+                let mut text = format!("{} {:<name_width$}", column.prefix, column.name);
+                let name = Span::new(column.prefix.len() + 1, column.prefix.len() + 1 + column.name.len());
+                text.push(' ');
+                let ty = Span::new(text.len(), text.len() + column.ty.len());
+                let rest = if column.rest.is_empty() {
+                    text.push_str(&column.ty);
+                    None
                 } else {
-                    let ty = format!("{:<type_width$}", column.ty);
-                    format!("{} {name} {ty} {}", column.prefix, column.rest)
-                }
+                    write!(text, "{:<type_width$} ", column.ty).expect("writing to a String is infallible");
+                    let start = text.len();
+                    text.push_str(&column.rest);
+                    Some(start)
+                };
+                AlignedColumn { text, cells: ColumnCells { name, ty, rest } }
             })
             .collect(),
     )
 }
 
-struct AddColumn {
+struct AlignedColumn {
+    text: String,
+    cells: ColumnCells,
+}
+
+struct ColumnCells {
+    name: Span,
+    ty: Span,
+    rest: Option<usize>,
+}
+
+fn trace_aligned_column(statement: &str, action: Span, original: ColumnCells, column: &AlignedColumn, changes: &mut Changes) -> bool {
+    let rendered = &column.cells;
+    let text = &column.text;
+    let original_type_gap = original.rest.map(|rest| &statement[original.ty.end..rest]);
+    let rendered_type_gap = rendered.rest.map(|rest| &text[rendered.ty.end..rest]);
+    if statement[original.name.end..original.ty.start] != text[rendered.name.end..rendered.ty.start] || original_type_gap != rendered_type_gap {
+        changes.record(original.name, AlterColumnRule::Align.doc());
+    }
+    // Padding belongs to the alignment rule; other action text still belongs to action layout.
+    statement[action.start..original.name.end] != text[..rendered.name.end]
+        || statement[original.ty.start..original.ty.end] != text[rendered.ty.start..rendered.ty.end]
+        || original.rest.map(|rest| &statement[rest..action.end]) != rendered.rest.map(|rest| &text[rest..])
+}
+
+struct AddColumn<'a> {
     prefix: String,
-    name: String,
+    name: &'a str,
     ty: String,
     rest: String,
 }
 
 /// `add [column] [if not exists] <name> <type> [constraints]`。
-fn parse_add_column(action: &str) -> Option<AddColumn> {
-    let all = tokens(action);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+fn parse_add_column(action: &str) -> Option<AddColumn<'_>> {
+    let cells = add_column_cells(&significant(action))?;
+    let mut prefix = inline(&action[..cells.name.start]);
+    prefix.truncate(prefix.trim_end().len());
+    let name = &action[cells.name.start..cells.name.end];
+    let ty = inline(&action[cells.ty.start..cells.ty.end]);
+    let rest = cells.rest.map_or_else(String::new, |start| inline(&action[start..]));
+    (!prefix.is_empty() && !ty.is_empty()).then_some(AddColumn { prefix, name, ty, rest })
+}
+
+fn add_column_cells(flat: &[Token]) -> Option<ColumnCells> {
     if !word_is(flat.first(), "add") {
         return None;
     }
@@ -234,7 +463,7 @@ fn parse_add_column(action: &str) -> Option<AddColumn> {
             }
             continue;
         }
-        if depth == 0 && column_boundary(&flat, index) {
+        if depth == 0 && column_boundary(flat, index) {
             type_end = index;
             break;
         }
@@ -242,10 +471,8 @@ fn parse_add_column(action: &str) -> Option<AddColumn> {
     if type_end == type_start {
         return None;
     }
-    let prefix = inline(&action[..name.start]).trim_end().to_owned();
-    let ty = inline(&action[flat[type_start].start..flat[type_end - 1].start + flat[type_end - 1].text.len()]);
-    let rest = if type_end < flat.len() { inline(&action[flat[type_end].start..]) } else { String::new() };
-    (!prefix.is_empty() && !ty.is_empty()).then(|| AddColumn { prefix, name: name.text.to_owned(), ty, rest })
+    let ty = Span::new(flat[type_start].start, token_span(&flat[type_end - 1]).end);
+    Some(ColumnCells { name: token_span(name), ty, rest: flat.get(type_end).map(|token| token.start) })
 }
 
 /// 列类型之后开始列约束的关键字。
@@ -264,10 +491,8 @@ fn column_boundary(tokens: &[Token], index: usize) -> bool {
 }
 
 /// `add [constraint <name>] exclude ...`：元素 ≥4 或含复杂表达式时按 D4 断行。
-fn format_exclude(action: &str, base: usize) -> Option<String> {
-    let flat_text = inline(action);
-    let all = tokens(&flat_text);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+fn format_exclude(flat_text: &str, base: usize) -> Option<(String, AlterExcludeStrategy)> {
+    let flat = significant(flat_text);
     if !word_is(flat.first(), "add") {
         return None;
     }
@@ -300,16 +525,13 @@ fn format_exclude(action: &str, base: usize) -> Option<String> {
     let close = matching_paren(&flat, index)?;
     let close_token = flat.get(close)?;
     let inner = &flat_text[open.start + 1..close_token.start];
-    let elements: Vec<String> = crate::sql::splitter::split_elements("exclude", inner)
-        .into_iter()
-        .map(|element| space_parens(&inline(&element.text)))
-        .collect();
+    let elements: Vec<_> = split_elements("exclude", inner).into_iter().map(|element| space_parens(&inline(&element.text))).collect();
     if elements.is_empty() {
         return None;
     }
-    let complex = elements.len() >= 4 || elements.iter().any(|element| decision::is_complex(element, "exclude"));
-    if !complex {
-        return None;
+    let strategy = AlterExcludeStrategy::select(&elements);
+    if strategy.mode() == Mode::Inline {
+        return Some((space_parens(flat_text), strategy));
     }
     let before = flat_text[..exclude_token.start].trim_end();
     let method = flat_text[exclude_token.start + exclude_token.text.len()..open.start].trim();
@@ -337,13 +559,12 @@ fn format_exclude(action: &str, base: usize) -> Option<String> {
     for segment in segments {
         lines.push(format!("{}{}", indent(base + 4), space_parens(&inline(&segment))));
     }
-    Some(lines.join("\n"))
+    Some((lines.join("\n"), strategy))
 }
 
 /// `exclude (...)` 之后的 `no inherit` / `include` / `with` / `using index` / `where` 分段。
 fn exclude_tail(tail: &str) -> (String, Vec<String>) {
-    let all = tokens(tail);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+    let flat = significant(tail);
     let mut marks: Vec<usize> = Vec::new();
     let mut depth: i32 = 0;
     for token in &flat {
@@ -376,37 +597,42 @@ fn exclude_tail(tail: &str) -> (String, Vec<String>) {
 }
 
 /// D8：header 单行；简单或非 `select` 查询体同行，复杂查询体 `as (` 换行、+4、`)` 回 0。
-fn render_ctas(statement: &str, dialect: Dialect) -> Option<String> {
-    let all = tokens(statement);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
-    if !word_is(flat.first(), "create") {
+fn render_ctas(statement: &str, flat: &[Token], as_index: usize, dialect: Dialect, changes: &mut Changes) -> Option<String> {
+    if !create_table_before(flat, as_index) {
         return None;
     }
-    let as_index = depth_zero_word(&flat, "as")?;
-    if !create_table_before(&flat, as_index) {
-        return None;
-    }
-    let as_token = flat.get(as_index)?;
-    let header = space_parens(&inline(statement[..as_token.start].trim_end()));
-    let rest = statement[as_token.start + as_token.text.len()..].trim();
+    let keyword = token_span(flat.get(as_index)?);
+    let header = space_parens(&inline(statement[..keyword.start].trim_end()));
+    let rest = statement[keyword.end..].trim_start();
     if rest.is_empty() {
         return None;
     }
-    let (inner, suffix) = ctas_body(rest)?;
-    let inner = inner.as_str();
-    let simple = first_word(inner).is_none_or(|word| !matches!(word.to_ascii_lowercase().as_str(), "select" | "with")) || decision::is_simple(inner);
+    let rest_start = statement.len() - rest.len();
+    let body = ctas_body(rest)?;
+    let inner = body.inner;
+    let strategy = CtasBodyStrategy::select(inner);
+    let clause_changed =
+        changes.enabled() && (statement[..keyword.start].strip_suffix(' ') != Some(header.as_str()) || &statement[keyword.end..rest_start] != " " || body.offset == 0 || body.tail != body.suffix);
     let mut output = format!("{header} as (");
-    if simple {
-        output.push_str(&space_parens(&inline(inner)));
+    let body_changed;
+    if strategy.mode() == Mode::Inline {
+        let rendered = space_parens(&inline(inner));
+        body_changed = changes.enabled() && inner != rendered;
+        output.push_str(&rendered);
         output.push(')');
     } else {
-        let dedented = dedent_body(inner);
+        let (dedented, margin) = dedent_body(inner);
         let normalized = crate::sql::token::normalize(&dedented);
-        let formatted = crate::sql::fix::format_with(&normalized, dialect).ok()?;
+        let mut nested = Changes::new(changes.enabled());
+        let formatted = crate::sql::fix::format_with_trace(&normalized, dialect, &mut nested).ok()?;
         let formatted = formatted.trim();
         if formatted.is_empty() {
             return None;
         }
+        // Compare only the outer margin here; changes inside it belong to the query's rules.
+        body_changed = changes.enabled() && (margin != 4 || !inner.starts_with("\n    ") || &inner[inner.trim_end().len()..] != "\n");
+        nested.remap(&normalized, inner);
+        changes.extend(nested, rest_start + body.offset);
         output.push('\n');
         for (index, line) in formatted.lines().enumerate() {
             if index > 0 {
@@ -419,15 +645,18 @@ fn render_ctas(statement: &str, dialect: Dialect) -> Option<String> {
         }
         output.push_str("\n)");
     }
-    if !suffix.is_empty() {
-        output.push(' ');
-        output.push_str(&suffix);
+    output.push_str(body.suffix);
+    if clause_changed {
+        changes.record(keyword, CtasClauseRule::Place.doc());
+    }
+    if body_changed {
+        changes.record(keyword, strategy.doc());
     }
     Some(output)
 }
 
 /// 去掉查询体各行共有的缩进，再交给 DQL 修复器重新排版。
-fn dedent_body(text: &str) -> String {
+fn dedent_body(text: &str) -> (String, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let mut start = 0;
     while start < lines.len() && lines[start].trim().is_empty() {
@@ -438,7 +667,7 @@ fn dedent_body(text: &str) -> String {
         end -= 1;
     }
     if start >= end {
-        return text.trim().to_owned();
+        return (text.trim().to_owned(), 0);
     }
     let min = lines[start..end]
         .iter()
@@ -456,56 +685,58 @@ fn dedent_body(text: &str) -> String {
         }
         output.push_str(line.get(min..).unwrap_or_else(|| line.trim_start_matches(' ')));
     }
-    output
+    (output, min)
+}
+
+struct CtasBody<'a> {
+    inner: &'a str,
+    offset: usize,
+    tail: &'a str,
+    suffix: &'static str,
 }
 
 /// 拆出查询体与尾部；查询体统一去括号重排，默认 `with data` 省略。
-fn ctas_body(rest: &str) -> Option<(String, String)> {
-    if rest.starts_with('(') {
-        let all = tokens(rest);
-        let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+fn ctas_body(rest: &str) -> Option<CtasBody<'_>> {
+    let flat = significant(rest);
+    let (inner, offset, tail) = if rest.starts_with('(') {
         let close = matching_paren(&flat, 0)?;
-        let close_token = flat.get(close)?;
-        let inner = rest[1..close_token.start].to_owned();
-        let suffix = rest[close_token.start + close_token.text.len()..].trim();
-        let suffix = ctas_suffix(suffix)?;
-        Some((inner, suffix))
+        let close = token_span(flat.get(close)?);
+        (&rest[1..close.start], 1, &rest[close.end..])
     } else {
-        let (inner, suffix) = split_trailing_data(rest);
-        let suffix = ctas_suffix(&suffix)?;
-        Some((inner, suffix))
-    }
+        let (inner, tail) = split_trailing_data(rest, &flat);
+        (inner, 0, tail)
+    };
+    let suffix = ctas_suffix(tail.trim())?;
+    Some(CtasBody { inner, offset, tail, suffix })
 }
 
 /// 把尾部规范成空或 `with no data`；无法识别的尾部视为不可渲染。
-fn ctas_suffix(suffix: &str) -> Option<String> {
+fn ctas_suffix(suffix: &str) -> Option<&'static str> {
     let suffix = space_parens(&inline(suffix));
     if suffix.is_empty() {
-        return Some(String::new());
+        return Some("");
     }
     if suffix.eq_ignore_ascii_case("with no data") {
-        return Some("with no data".to_owned());
+        return Some(" with no data");
     }
     if suffix.eq_ignore_ascii_case("with data") {
-        return Some(String::new());
+        return Some("");
     }
     None
 }
 
 /// 无括号查询体末尾的 `with [no] data` 单独拆出。
-fn split_trailing_data(rest: &str) -> (String, String) {
-    let all = tokens(rest);
-    let flat: Vec<Token> = all.into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+fn split_trailing_data<'a>(rest: &'a str, flat: &[Token]) -> (&'a str, &'a str) {
     let len = flat.len();
-    if len >= 3 && word_is(flat.get(len - 1), "data") && word_is(flat.get(len - 2), "no") && word_is(flat.get(len - 3), "with") {
-        let start = flat[len - 3].start;
-        return (rest[..start].trim_end().to_owned(), rest[start..].trim().to_owned());
-    }
-    if len >= 2 && word_is(flat.get(len - 1), "data") && word_is(flat.get(len - 2), "with") {
-        let start = flat[len - 2].start;
-        return (rest[..start].trim_end().to_owned(), rest[start..].trim().to_owned());
-    }
-    (rest.trim_end().to_owned(), String::new())
+    let end = if len >= 3 && word_is(flat.get(len - 1), "data") && word_is(flat.get(len - 2), "no") && word_is(flat.get(len - 3), "with") {
+        flat[len - 3].start
+    } else if len >= 2 && word_is(flat.get(len - 1), "data") && word_is(flat.get(len - 2), "with") {
+        flat[len - 2].start
+    } else {
+        rest.len()
+    };
+    let inner = rest[..end].trim_end();
+    (inner, &rest[inner.len()..])
 }
 
 /// `create` 与顶层 `as` 之间必须出现 `table`。
@@ -527,8 +758,17 @@ fn create_table_before(tokens: &[Token], as_index: usize) -> bool {
     false
 }
 
-fn first_word(text: &str) -> Option<String> {
-    tokens(text).into_iter().find(|token| token.kind == Kind::Word).map(|token| token.text.to_owned())
+fn starts_ctas_select(text: &str) -> bool {
+    tokens(text)
+        .into_iter()
+        .find(|token| token.kind == Kind::Word)
+        .is_some_and(|word| word.text.eq_ignore_ascii_case("select") || word.text.eq_ignore_ascii_case("with"))
+}
+
+fn significant(text: &str) -> Vec<Token<'_>> {
+    let mut flat = tokens(text);
+    flat.retain(|token| token.kind != Kind::Whitespace);
+    flat
 }
 
 /// 把任意空白压成单行；是否存在空白与是否保留空格分开决策。
@@ -682,6 +922,10 @@ fn matching_paren(tokens: &[Token], open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn token_span(token: &Token) -> Span {
+    Span::new(token.start, token.start + token.text.len())
 }
 
 fn word_is(token: Option<&Token>, word: &str) -> bool {

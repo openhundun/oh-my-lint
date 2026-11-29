@@ -2,6 +2,7 @@
 
 mod core;
 mod postgresql;
+pub(crate) mod rules;
 
 pub(crate) use core::{astmap, lexer, parse, splitter, token};
 use postgresql::dml::on_conflict;
@@ -12,9 +13,26 @@ pub(crate) use postgresql::file::{comments, realign, reorder as groups};
 
 pub use parse::Dialect;
 
-use postgresql::dql::condition_changes::{ConditionChange, ConditionChanges};
+use crate::model::RuleDoc;
+use crate::span::Span;
+use postgresql::dql::clause_changes::ClauseChanges;
+use rules::{Changes, TokenMap};
 
 use crate::sql::parse::StatementKind;
+
+#[oh_my_lint_macros::clause_rules(applies_to = "SQL blocks")]
+enum BlockRule {
+    #[rule(
+        code = "terminate-final-statement",
+        description = "End the last SQL statement with a semicolon",
+        trigger = "The final parsed statement has no terminating semicolon or trailing comment.",
+        layout = "Add a semicolon immediately after the statement.",
+        rationale = "The explicit terminator makes the last statement safe to append to.",
+        before = "select 1",
+        after = "select 1;"
+    )]
+    FinalSemicolon,
+}
 
 /// 检查一段 SQL（Postgres 方言），返回块内坐标的诊断。
 pub fn check(sql: &str) -> Vec<crate::model::Finding> {
@@ -37,13 +55,16 @@ fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<crate::model::Finding> {
             continue;
         };
         if crate::sql::lexer::has_comment(statement) {
-            // 注释块不做结构判定；保留注释，只跑能安全落地的 token 规则。
-            if token_only(statement, dialect).is_some() {
-                findings.extend(crate::sql::token::issues(statement).into_iter().map(|issue| finding(issue.message, issue.span.shift(span.start))));
+            if let Some(rendered) = token_only(statement, dialect) {
+                findings.extend(
+                    token::issues_applied(statement, &rendered)
+                        .into_iter()
+                        .map(|issue| coded_finding(issue.message, issue.span.shift(span.start), issue.rule)),
+                );
             }
             continue;
         }
-        let Some((rendered, changes)) = check_statement(statement, kind, dialect) else {
+        let Some((rendered, clauses, trace)) = check_statement(statement, kind, dialect) else {
             continue;
         };
         let differs = if kind == StatementKind::CreateIndex {
@@ -53,67 +74,62 @@ fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<crate::model::Finding> {
             rendered != statement
         };
         if differs {
-            findings.extend(diff_findings(statement, kind, *span, dialect, changes.confirmed(statement, &rendered)));
+            findings.extend(diff_findings(statement, kind, *span, &rendered, clauses, trace));
         }
     }
-    let realigned = realign::format_comment_blocks(sql, dialect);
-    if realigned != sql {
-        let offset = sql.bytes().zip(realigned.bytes()).position(|(left, right)| left != right).unwrap_or(sql.len().min(realigned.len()));
-        findings.push(finding("comment block layout differs".to_owned(), crate::span::Span::empty(offset)));
-    }
+    let mut comments = Changes::new(true);
+    realign::check_comment_blocks(sql, &mut comments);
+    findings.extend(traced_findings(comments, 0));
     let last_has_comment = spans.last().is_some_and(|span| crate::sql::lexer::has_comment(&sql[span.start..span.end]));
     if let Some(last) = spans.last()
         && last_kind.is_some()
         && !last_has_comment
         && !has_terminating_semicolon(sql, last.end)
     {
-        findings.push(finding("statement must end with a semicolon".to_owned(), crate::span::Span::empty(last.end)));
+        findings.push(coded_finding("statement must end with a semicolon".to_owned(), Span::empty(last.end), BlockRule::FinalSemicolon.doc()));
     }
     findings
 }
 
 /// 检查与修复共用同一条语句渲染管线；`check` 只比较渲染结果。
-fn check_statement(statement: &str, kind: StatementKind, dialect: Dialect) -> Option<(String, ConditionChanges)> {
-    let (output, changes) = format_statement(statement, kind, dialect, true)?;
-    let output = values::format(&output, dialect);
-    let output = match kind {
-        StatementKind::Insert => on_conflict::format(&output, dialect),
-        _ => output,
-    };
-    Some((comments::trim_trailing_spaces(&output, dialect), changes))
+fn check_statement(statement: &str, kind: StatementKind, dialect: Dialect) -> Option<(String, ClauseChanges, Changes)> {
+    let (output, mut clauses, mut trace) = format_statement(statement, kind, dialect, true)?;
+    let output = format_values_and_conflict(&output, dialect, kind == StatementKind::Insert, statement, &mut trace);
+    confirm_restored_sources(statement, &output, &mut trace);
+    let mut whitespace = Changes::new(true);
+    let rendered = comments::trim_trailing_spaces_traced(&output, dialect, &mut whitespace);
+    trace.extend_mapped(whitespace, &output, statement);
+    trace.extend(clauses.confirmed_local(statement, &rendered, dialect), 0);
+    token::changes(statement, &rendered, &mut trace);
+    Some((rendered, clauses, trace))
 }
 
-/// 已迁移的条件诊断来自实际应用的决定；其他 DQL 布局仍沿用旧定位。
-fn diff_findings(statement: &str, kind: StatementKind, span: crate::span::Span, dialect: Dialect, changes: Vec<ConditionChange>) -> Vec<crate::model::Finding> {
-    if kind == StatementKind::Query {
-        let mut findings: Vec<_> = changes
-            .into_iter()
-            .map(|change| {
-                let keyword = &statement[change.keyword.start..change.keyword.end];
-                let expected = change.strategy.mode().as_str();
-                let mut finding = finding(format!("{} condition layout should be {expected}", keyword.to_ascii_lowercase()), change.keyword.shift(span.start));
-                finding.code = Some(change.strategy.code().to_owned());
-                finding
-            })
-            .collect();
-        findings.extend(
-            checker::violations_with(statement, dialect)
-                .into_iter()
-                .filter(|violation| violation.condition.is_none())
-                .map(|violation| finding(violation.message, violation.span.shift(span.start))),
-        );
-        if !findings.is_empty() {
-            findings.sort_by_key(|finding| finding.span);
-            return findings;
-        }
+/// 已命名编辑只报告真正落地的变化；保留其余渲染差异的语句级提示。
+fn diff_findings(statement: &str, kind: StatementKind, span: Span, rendered: &str, clauses: ClauseChanges, trace: Changes) -> Vec<crate::model::Finding> {
+    let mut findings: Vec<_> = traced_findings(trace, span.start).collect();
+    findings.extend(clauses.confirmed(statement, rendered).into_iter().map(|change| {
+        let anchor = &statement[change.span.start..change.span.end];
+        coded_finding(change.rule.message(anchor), change.span.shift(span.start), change.rule.doc())
+    }));
+    if findings.is_empty() {
+        findings.push(finding(format!("{} layout differs", label(kind)), span));
+    } else {
+        findings.sort_unstable_by(|left, right| left.span.cmp(&right.span).then_with(|| left.code.cmp(&right.code)));
+        findings.dedup_by(|left, right| left.span == right.span && left.code == right.code);
     }
-    if kind == StatementKind::Other {
-        let token = token_findings(statement, span, dialect);
-        if !token.is_empty() {
-            return token;
-        }
-    }
-    vec![finding(format!("{} layout differs", label(kind)), span)]
+    findings
+}
+
+fn traced_findings(trace: Changes, offset: usize) -> impl Iterator<Item = crate::model::Finding> {
+    trace
+        .into_entries()
+        .map(move |change| coded_finding(change.doc.description.to_owned(), change.span.shift(offset), change.doc))
+}
+
+fn coded_finding(message: String, span: Span, doc: &RuleDoc) -> crate::model::Finding {
+    let mut finding = finding(message, span);
+    finding.code = Some(doc.code.to_owned());
+    finding
 }
 
 /// 忽略空白宽度差异的比较键。
@@ -124,17 +140,6 @@ fn comparable(text: &str) -> String {
 /// 语句之后（允许空白）是否紧接分号。
 fn has_terminating_semicolon(sql: &str, end: usize) -> bool {
     sql.get(end..).is_some_and(|tail| tail.trim_start().starts_with(';'))
-}
-
-/// 只报告 token 规范化后仍能通过 sqlparser 的问题；否则修复必然被跳过。
-fn token_findings(statement: &str, span: crate::span::Span, dialect: Dialect) -> Vec<crate::model::Finding> {
-    if token_only(statement, dialect).is_none() {
-        return Vec::new();
-    }
-    crate::sql::token::issues(statement)
-        .into_iter()
-        .map(|issue| finding(issue.message, issue.span.shift(span.start)))
-        .collect()
 }
 
 /// 一条块内诊断；语句级 span 已加基址。
@@ -150,12 +155,11 @@ fn finding(message: String, span: crate::span::Span) -> crate::model::Finding {
 }
 
 /// 派发版式模块；`None` 表示该门类没有模块能渲染。
-fn layout(kind: StatementKind, sql: &str, dialect: Dialect) -> Option<String> {
+fn layout(kind: StatementKind, sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     match kind {
-        StatementKind::Delete | StatementKind::Explain | StatementKind::Update => crate::sql::postgresql::dml::layout(sql, dialect),
-        StatementKind::CreateTable => crate::sql::postgresql::ddl::create_table::layout(sql, dialect).or_else(|| crate::sql::postgresql::ddl::misc::layout(sql, dialect)),
-        StatementKind::CreateIndex | StatementKind::AlterTable => crate::sql::postgresql::ddl::misc::layout(sql, dialect),
-        StatementKind::Insert => crate::sql::postgresql::dml::layout(sql, dialect),
+        StatementKind::Delete | StatementKind::Explain | StatementKind::Update | StatementKind::Insert => postgresql::dml::layout_traced(sql, dialect, changes),
+        StatementKind::CreateTable => postgresql::ddl::create_table::layout_traced(sql, dialect, changes).or_else(|| postgresql::ddl::misc::layout_traced(sql, dialect, changes)),
+        StatementKind::CreateIndex | StatementKind::AlterTable => postgresql::ddl::misc::layout_traced(sql, dialect, changes),
         StatementKind::Query | StatementKind::Other => None,
     }
 }
@@ -185,7 +189,9 @@ pub fn format_with(sql: &str, dialect: Dialect) -> crate::error::Result<String> 
 }
 
 fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<String>>) -> String {
-    let source = comments::strip_comments(sql, dialect);
+    let track = codes.is_some();
+    let mut trace = Changes::new(track);
+    let source = comments::strip_comments_traced(sql, dialect, &mut trace);
     let spans = crate::sql::splitter::statements(&source);
     let mut output = source.clone();
     let mut last_processed = false;
@@ -194,16 +200,16 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
         let Ok(kind) = crate::sql::parse::classify_one(statement, dialect) else {
             continue;
         };
-        let Some((replacement, changes)) = format_statement(statement, kind, dialect, codes.is_some()) else {
+        let Some((replacement, mut clauses, mut statement_trace)) = format_statement(statement, kind, dialect, track) else {
             continue;
         };
-        if let Some(codes) = codes.as_deref_mut() {
-            for change in changes.confirmed(statement, &replacement) {
-                let code = change.strategy.code();
-                if !codes.iter().any(|known| known == code) {
-                    codes.push(code.to_owned());
-                }
+        if track && replacement != statement {
+            statement_trace.extend(clauses.confirmed_local(statement, &replacement, dialect), 0);
+            for change in clauses.confirmed(statement, &replacement) {
+                statement_trace.record(change.span, change.rule.doc());
             }
+            token::changes(statement, &replacement, &mut statement_trace);
+            trace.extend(statement_trace, span.start);
         }
         output.replace_range(span.start..span.end, &replacement);
         if index + 1 == spans.len() {
@@ -216,32 +222,72 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
     {
         // 末尾字节不属于任何语句，替换后位置不变；据此换算最后一条语句的终点。
         let end = output.len() - (source.len() - last.end);
-        output = ensure_final_semicolon(output, end);
+        ensure_final_semicolon(&mut output, end, &mut trace);
     }
-    let output = values::format(&output, dialect);
-    let output = on_conflict::format(&output, dialect);
-    let output = groups::group_ddl(&output, dialect);
-    let output = realign::format_comment_blocks(&output, dialect);
-    let output = comments::trim_trailing_spaces(&output, dialect);
-    comments::collapse_blank_lines(&output)
+    let output = format_values_and_conflict(&output, dialect, true, &source, &mut trace);
+    confirm_restored_sources(&source, &output, &mut trace);
+    let output = groups::group_ddl_traced(&output, dialect, &mut trace, &source);
+    let output = realign::format_comment_blocks_traced(&output, dialect, &mut trace);
+    let output = comments::trim_trailing_spaces_traced(&output, dialect, &mut trace);
+    let output = comments::collapse_blank_lines_traced(&output, &mut trace);
+    if let Some(codes) = codes.take()
+        && output != sql
+    {
+        for change in trace.into_entries() {
+            if !codes.iter().any(|code| code == change.doc.code) {
+                codes.push(change.doc.code.to_owned());
+            }
+        }
+    }
+    output
+}
+
+/// VALUES may temporarily inline an already-correct ON CONFLICT boundary.
+fn format_values_and_conflict(text: &str, dialect: Dialect, conflict: bool, original: &str, trace: &mut Changes) -> String {
+    let mut values = Changes::new(trace.enabled());
+    let mut on_conflict = Changes::new(trace.enabled());
+    let mut rendered = values::format_traced_from(text, dialect, &mut values, original);
+    if conflict {
+        let fixed = on_conflict::format_traced(&rendered, dialect, &mut on_conflict);
+        on_conflict.remap(&rendered, original);
+        rendered = fixed;
+    }
+    if !on_conflict.is_empty() {
+        let map = TokenMap::new(original, &rendered);
+        on_conflict.retain(|span, doc| doc.code != on_conflict::OnConflictRule::ClauseLine.code() || map.leading_gap_changed(span));
+    }
+    trace.extend(values, 0);
+    trace.extend(on_conflict, 0);
+    rendered
+}
+
+fn confirm_restored_sources(original: &str, rendered: &str, trace: &mut Changes) {
+    let code = postgresql::dml::SourceStrategy::Inline.code();
+    if trace.contains(code) {
+        let map = TokenMap::new(original, rendered);
+        trace.retain(|anchor, doc| doc.code != code || !postgresql::dml::inline_source_is_unchanged(original, rendered, anchor, &map));
+    }
 }
 
 /// 渲染一条语句；`None` 表示跳过该语句、逐字节保留原文。
-fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, track_conditions: bool) -> Option<(String, ConditionChanges)> {
-    let mut changes = ConditionChanges::default();
-    if crate::sql::lexer::has_comment(statement) {
-        return Some((token_only(statement, dialect).unwrap_or_else(|| statement.to_owned()), changes));
+fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, track_rules: bool) -> Option<(String, ClauseChanges, Changes)> {
+    let mut clauses = ClauseChanges::new(track_rules);
+    let mut trace = Changes::new(track_rules);
+    if lexer::has_comment(statement) {
+        return Some((token_only(statement, dialect).unwrap_or_else(|| statement.to_owned()), clauses, trace));
     }
     let output = match kind {
         StatementKind::Query => {
             let mut current = crate::sql::token::normalize(statement);
             // token 规范化可能让原本布局器拒绝的表达式变得可布局；继续跑到不动点。
             for _ in 0..4 {
-                let Ok((formatted, pass)) = fix::format_with_changes(&current, dialect, track_conditions) else {
+                let Ok((formatted, pass)) = fix::format_with_changes(&current, dialect, track_rules) else {
                     break;
                 };
                 let next = crate::sql::token::normalize(&formatted);
-                changes.extend(pass);
+                if next != current {
+                    clauses.extend(pass, &current, statement);
+                }
                 if next == current {
                     break;
                 }
@@ -250,14 +296,16 @@ fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, trac
             current
         }
         StatementKind::Delete | StatementKind::Explain | StatementKind::Update | StatementKind::CreateTable | StatementKind::CreateIndex | StatementKind::AlterTable | StatementKind::Insert => {
-            layout(kind, statement, dialect).or_else(|| token_only(statement, dialect)).unwrap_or_else(|| statement.to_owned())
+            layout(kind, statement, dialect, &mut trace)
+                .or_else(|| token_only(statement, dialect))
+                .unwrap_or_else(|| statement.to_owned())
         }
         StatementKind::Other => token_only(statement, dialect).unwrap_or_else(|| statement.to_owned()),
     };
     if crate::sql::parse::classify_one(&output, dialect).is_err() {
-        return token_only(statement, dialect).map(|text| (text, ConditionChanges::default()));
+        return token_only(statement, dialect).map(|text| (text, ClauseChanges::new(track_rules), Changes::new(track_rules)));
     }
-    Some((output, changes))
+    Some((output, clauses, trace))
 }
 
 /// DQL 布局器不支持的语句仍执行 token 规范化；结构版式保持原样。
@@ -271,12 +319,11 @@ fn token_only(statement: &str, dialect: Dialect) -> Option<String> {
 }
 
 /// R26：最后一条语句被处理时，确保语句之后有一个分号。
-fn ensure_final_semicolon(mut text: String, end: usize) -> String {
-    if has_terminating_semicolon(&text, end) {
-        return text;
+fn ensure_final_semicolon(text: &mut String, end: usize, trace: &mut Changes) {
+    if !has_terminating_semicolon(text, end) {
+        text.insert(end, ';');
+        trace.record(Span::empty(end), BlockRule::FinalSemicolon.doc());
     }
-    text.insert(end, ';');
-    text
 }
 
 /// 规则入口：`sql-break`。
@@ -306,8 +353,104 @@ impl crate::model::Rule for SqlRule {
         "SQL layout and token normalization."
     }
 
-    fn codes(&self) -> &'static [crate::model::RuleDoc] {
-        postgresql::dql::r#where::ConditionStrategy::DOCS
+    fn codes(&self) -> &'static [RuleDoc] {
+        use postgresql::{ddl, dml, dql, file};
+
+        const GROUPS: &[&[RuleDoc]] = &[
+            dql::r#where::ConditionStrategy::DOCS,
+            dql::select::SelectStrategy::DOCS,
+            dql::from::FromStrategy::DOCS,
+            dql::join::JoinStrategy::DOCS,
+            dql::checker::QueryRule::DOCS,
+            dql::group_by::GroupByStrategy::DOCS,
+            dql::order_by::OrderByStrategy::DOCS,
+            dql::case::CaseStrategy::DOCS,
+            dql::group::ConditionGroupStrategy::DOCS,
+            dql::function::FunctionArgRule::DOCS,
+            dql::rollup::RollupStrategy::DOCS,
+            dql::subquery::SubqueryStrategy::DOCS,
+            dql::subquery::SubqueryShapeRule::DOCS,
+            dql::with::WithStrategy::DOCS,
+            dql::with::WithShapeRule::DOCS,
+            dql::set_op::SetEdit::DOCS,
+            dql::values::ValuesStrategy::DOCS,
+            dql::values::ValuesRule::DOCS,
+            dml::ReturningStrategy::DOCS,
+            dml::ReturningEdit::DOCS,
+            dml::SourceStrategy::DOCS,
+            dml::DmlCteEdit::DOCS,
+            dml::DmlHeaderEdit::DOCS,
+            dml::update::UpdateSetStrategy::DOCS,
+            dml::update::UpdateStatementStrategy::DOCS,
+            dml::delete::DeleteStatementStrategy::DOCS,
+            dml::insert::InsertEdit::DOCS,
+            dml::explain::ExplainEdit::DOCS,
+            dml::on_conflict::OnConflictRule::DOCS,
+            ddl::create_table::TableBodyStrategy::DOCS,
+            ddl::create_table::TablePropertyStrategy::DOCS,
+            ddl::create_table::TableCheckStrategy::DOCS,
+            ddl::create_table::TableExcludeStrategy::DOCS,
+            ddl::create_table::CreateTableEdit::DOCS,
+            ddl::misc::CreateIndexRule::DOCS,
+            ddl::misc::AlterActionStrategy::DOCS,
+            ddl::misc::AlterColumnRule::DOCS,
+            ddl::misc::AlterExcludeStrategy::DOCS,
+            ddl::misc::CtasClauseRule::DOCS,
+            ddl::misc::CtasBodyStrategy::DOCS,
+            token::TokenRule::DOCS,
+            file::FileRule::DOCS,
+            BlockRule::DOCS,
+            crate::engine::FileEndRule::DOCS,
+        ];
+        static DOCS: [RuleDoc; count(GROUPS)] = {
+            let mut docs = [GROUPS[0][0]; count(GROUPS)];
+            let mut tail = docs.as_mut_slice();
+            let mut index = 0;
+            while index < GROUPS.len() {
+                let (head, rest) = tail.split_at_mut(GROUPS[index].len());
+                head.copy_from_slice(GROUPS[index]);
+                tail = rest;
+                index += 1;
+            }
+            let mut right = 1;
+            while right < docs.len() {
+                let mut left = 0;
+                while left < right {
+                    assert!(!same_code(docs[left].code, docs[right].code), "duplicate SQL rule code");
+                    left += 1;
+                }
+                right += 1;
+            }
+            docs
+        };
+
+        const fn count(groups: &[&[RuleDoc]]) -> usize {
+            let mut count = 0;
+            let mut index = 0;
+            while index < groups.len() {
+                count += groups[index].len();
+                index += 1;
+            }
+            count
+        }
+
+        const fn same_code(left: &str, right: &str) -> bool {
+            let left = left.as_bytes();
+            let right = right.as_bytes();
+            if left.len() != right.len() {
+                return false;
+            }
+            let mut index = 0;
+            while index < left.len() {
+                if left[index] != right[index] {
+                    return false;
+                }
+                index += 1;
+            }
+            true
+        }
+
+        &DOCS
     }
 
     fn check(&self, block: &crate::model::Block) -> Vec<crate::model::Finding> {

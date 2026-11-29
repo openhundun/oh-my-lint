@@ -6,7 +6,7 @@ use crate::sql::postgresql::dql::having;
 use crate::sql::postgresql::dql::order_by;
 use crate::sql::postgresql::dql::select;
 use crate::sql::postgresql::dql::r#where;
-use crate::sql::splitter::{Connector, Element};
+use crate::sql::splitter::{self, Connector, Element};
 
 /// 期望的版式。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +20,13 @@ impl Mode {
         match self {
             Self::Break => "break",
             Self::Inline => "inline",
+        }
+    }
+
+    pub(super) fn list_layout_ok(self, body: &str) -> bool {
+        match self {
+            Self::Break => body.starts_with('\n'),
+            Self::Inline => !splitter::has_top_level_newline(body.trim_end()),
         }
     }
 }
@@ -47,17 +54,6 @@ pub(crate) fn mode(kind: &str, elements: &[Element]) -> Mode {
 /// `needs_break` 的兼容入口，DML 也复用同一套子句阈值。
 pub(crate) fn needs_break(kind: &str, elements: &[Element]) -> bool {
     mode(kind, elements) == Mode::Break
-}
-
-/// 渲染普通列表；条件列表由 `ConditionLayout` 渲染。
-pub(crate) fn render(kind: &str, elements: &[Element], expected: Mode) -> Option<ClauseOutput> {
-    match kind {
-        "select" => Some(select::render(elements, expected)),
-        "from" => Some(from::render(elements, expected)),
-        "group by" => Some(group_by::render(elements, expected)),
-        "order by" => Some(order_by::render(elements, expected)),
-        _ => None,
-    }
 }
 
 /// 条件连接词转成文本；首元素为 `and`，保持 `where 1 = 1` 的语料形态。

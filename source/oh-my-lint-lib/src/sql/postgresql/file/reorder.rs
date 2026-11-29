@@ -1,7 +1,13 @@
 //! 同一张表的 DDL 分组（D9）：排序、紧排与索引对齐。
 
+use std::borrow::Cow;
+
+use super::FileRule;
+use crate::span::Span;
 use crate::sql::lexer::{Kind, Token};
 use crate::sql::parse::{Dialect, StatementKind, classify_one};
+use crate::sql::postgresql::ddl::misc::CreateIndexRule;
+use crate::sql::rules::Changes;
 use crate::sql::splitter;
 
 /// 分组内的语句角色；值越小越靠前。
@@ -11,10 +17,15 @@ struct Member {
     table: Option<String>,
 }
 
-pub(crate) fn group_ddl(text: &str, dialect: Dialect) -> String {
+pub(crate) fn group_ddl_traced(text: &str, dialect: Dialect, changes: &mut Changes, original: &str) -> String {
     let spans = splitter::statements(text);
+    // Earlier passes preserve statement order but can flatten padding restored by this one.
+    let original_spans = (changes.enabled() && original != text)
+        .then(|| splitter::statements(original))
+        .filter(|original_spans| original_spans.len() == spans.len());
     let members: Vec<Option<Member>> = spans.iter().map(|span| member(&text[span.start..span.end], dialect)).collect();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut restored_indexes = Vec::new();
     let mut index = 0;
     while index < spans.len() {
         let Some(head) = &members[index] else {
@@ -29,7 +40,6 @@ pub(crate) fn group_ddl(text: &str, dialect: Dialect) -> String {
             index += 1;
             continue;
         };
-        let mut run = vec![index];
         let mut next = index + 1;
         while next < spans.len() {
             let Some(member) = &members[next] else {
@@ -37,15 +47,14 @@ pub(crate) fn group_ddl(text: &str, dialect: Dialect) -> String {
             };
             let same_table = member.table.as_deref() == Some(table.as_str()) && member.rank > 0;
             if same_table || member.rank == 5 {
-                run.push(next);
                 next += 1;
             } else {
                 break;
             }
         }
-        if run.len() > 1 {
+        if next > index + 1 {
             let columns = create_table_columns(&text[spans[index].start..spans[index].end]);
-            let mut ordered = run.clone();
+            let mut ordered: Vec<_> = (index..next).collect();
             ordered.sort_by_key(|index| {
                 let member = members[*index].as_ref();
                 let rank = member.map_or(u8::MAX, |member| member.rank);
@@ -56,9 +65,8 @@ pub(crate) fn group_ddl(text: &str, dialect: Dialect) -> String {
                 };
                 (rank, column)
             });
-            let first = spans[*run.first().expect("non-empty run")].start;
-            let last_span = spans[*run.last().expect("non-empty run")];
-            let last = statement_end(text, last_span);
+            let first = spans[index].start;
+            let last = statement_end(text, spans[next - 1]);
             let statements: Vec<String> = ordered
                 .iter()
                 .map(|index| {
@@ -69,12 +77,69 @@ pub(crate) fn group_ddl(text: &str, dialect: Dialect) -> String {
                     statement
                 })
                 .collect();
-            let statements = align_indexes(statements);
-            edits.push((first, last, statements.join("\n")));
+            let statements = align_indexes(&statements);
+            let replacement = statements.join("\n");
+            if replacement != text[first..last] {
+                if changes.enabled() {
+                    if !ordered.iter().copied().eq(index..next) {
+                        changes.record(Span::new(first, last), FileRule::GroupTableDdl.doc());
+                    } else {
+                        record_group_spacing(text, &spans[index..next], last, changes);
+                    }
+                    for (&index, aligned) in ordered.iter().zip(&statements) {
+                        if let Cow::Owned(aligned) = aligned {
+                            let before = original_spans.as_ref().map(|spans| spans[index]);
+                            restored_indexes.extend(record_index_alignment(text, spans[index], original, before, aligned, changes));
+                        }
+                    }
+                }
+                edits.push((first, last, replacement));
+            }
         }
         index = next;
     }
+    if !restored_indexes.is_empty() {
+        restored_indexes.sort_unstable();
+        changes.retain(|span, doc| doc.code != CreateIndexRule::Inline.code() || restored_indexes.binary_search(&span).is_err());
+    }
     apply(text, edits)
+}
+
+fn record_group_spacing(text: &str, spans: &[Span], last: usize, changes: &mut Changes) {
+    for (index, span) in spans.iter().enumerate() {
+        let body = text[span.start..span.end].trim_end();
+        let suffix = if spans.get(index + 1).is_some() { ";\n" } else { ";" };
+        let suffix = if body.ends_with(';') { &suffix[1..] } else { suffix };
+        let start = span.start + body.len();
+        let end = spans.get(index + 1).map_or(last, |next| next.start);
+        if text[start..end] != *suffix {
+            changes.record(Span::new(start, end), FileRule::GroupTableDdl.doc());
+        }
+    }
+}
+
+fn record_index_alignment(text: &str, span: Span, original: &str, before: Option<Span>, aligned: &str, changes: &mut Changes) -> Option<Span> {
+    let statement = &text[span.start..span.end];
+    let parts = index_parts(statement)?;
+    let mut restored = None;
+    if let Some(before) = before {
+        let input = &original[before.start..before.end];
+        let aligned = aligned.strip_suffix(';').unwrap_or(aligned);
+        if let Some(old) = index_parts(input)
+            && (old.name == parts.name || !parts.name.starts_with(['"', '`', '[']) && old.name.eq_ignore_ascii_case(parts.name))
+            && let Some(new) = index_parts(aligned)
+        {
+            if !input.contains(['\n', '\r']) && old.same_parts(&new) {
+                let head_end = before.start + old.head.len();
+                restored = Some(Span::new(head_end - "index".len(), head_end));
+            }
+            if old.gaps(input) == new.gaps(aligned) {
+                return restored;
+            }
+        }
+    }
+    changes.record(parts.name_range().shift(span.start), FileRule::AlignTableIndexes.doc());
+    restored
 }
 
 fn member(statement: &str, dialect: Dialect) -> Option<Member> {
@@ -272,7 +337,7 @@ fn matching_paren(toks: &[Token<'_>], open: usize) -> Option<usize> {
 }
 
 /// 同组索引对齐：索引名、`on`、`where` 各自落在同一列。
-fn align_indexes(statements: Vec<String>) -> Vec<String> {
+fn align_indexes(statements: &[String]) -> Vec<Cow<'_, str>> {
     let parts: Vec<Option<IndexParts<'_>>> = statements.iter().map(|statement| index_parts(statement)).collect();
     let head_width = parts.iter().flatten().map(|part| part.head.chars().count()).max().unwrap_or(0);
     let options_width = parts.iter().flatten().map(|part| part.options.chars().count()).max().unwrap_or(0);
@@ -283,7 +348,7 @@ fn align_indexes(statements: Vec<String>) -> Vec<String> {
     let mut rendered = Vec::with_capacity(statements.len());
     for (statement, part) in statements.iter().zip(parts.iter()) {
         let Some(part) = part else {
-            rendered.push(statement.clone());
+            rendered.push(Cow::Borrowed(statement.as_str()));
             continue;
         };
         let mut line = String::new();
@@ -299,7 +364,7 @@ fn align_indexes(statements: Vec<String>) -> Vec<String> {
         let width = line.chars().count();
         push_spaces(&mut line, on_column.saturating_sub(width));
         line.push_str(part.on);
-        rendered.push(line);
+        rendered.push(Cow::Owned(line));
     }
 
     let where_column = rendered
@@ -312,22 +377,22 @@ fn align_indexes(statements: Vec<String>) -> Vec<String> {
         + 1;
     rendered
         .into_iter()
-        .zip(parts.iter())
-        .map(|(mut line, part)| {
+        .zip(parts.iter().zip(statements))
+        .map(|(mut line, (part, statement))| {
             if let Some(part) = part
                 && let Some(where_clause) = part.where_clause
             {
                 let width = line.chars().count();
-                push_spaces(&mut line, where_column.saturating_sub(width));
-                line.push_str(where_clause);
+                push_spaces(line.to_mut(), where_column.saturating_sub(width));
+                line.to_mut().push_str(where_clause);
             }
-            line
+            if line == statement.as_str() { Cow::Borrowed(statement.as_str()) } else { line }
         })
         .collect()
 }
 
 fn push_spaces(output: &mut String, count: usize) {
-    output.push_str(&" ".repeat(count));
+    output.extend(std::iter::repeat_n(' ', count));
 }
 
 struct IndexParts<'a> {
@@ -336,6 +401,39 @@ struct IndexParts<'a> {
     name: &'a str,
     on: &'a str,
     where_clause: Option<&'a str>,
+    name_start: usize,
+    on_start: usize,
+    where_start: Option<usize>,
+}
+
+impl IndexParts<'_> {
+    fn name_range(&self) -> Span {
+        Span::new(self.name_start, self.name_start + self.name.len())
+    }
+
+    fn same_parts(&self, other: &Self) -> bool {
+        self.head.eq_ignore_ascii_case(other.head)
+            && self.options.eq_ignore_ascii_case(other.options)
+            && self.name.eq_ignore_ascii_case(other.name)
+            && self.on.eq_ignore_ascii_case(other.on)
+            && match (self.where_clause, other.where_clause) {
+                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn gaps<'a>(&self, statement: &'a str) -> [&'a str; 4] {
+        let options = &statement[self.head.len()..self.name_start];
+        let (before_options, after_options) = if self.options.is_empty() {
+            (options, "")
+        } else {
+            (&options[..options.len() - options.trim_start().len()], &options[options.trim_end().len()..])
+        };
+        let before_on = &statement[self.name_range().end..self.on_start];
+        let before_where = self.where_start.map_or("", |start| &statement[self.on_start + self.on.len()..start]);
+        [before_options, after_options, before_on, before_where]
+    }
 }
 
 fn index_parts(statement: &str) -> Option<IndexParts<'_>> {
@@ -360,7 +458,16 @@ fn index_parts(statement: &str) -> Option<IndexParts<'_>> {
     let on_end = where_token.map_or(statement.len(), |index| toks[index].start);
     let on = statement[toks[on_token].start..on_end].trim_end();
     let where_clause = where_token.map(|index| statement[toks[index].start..].trim_start());
-    Some(IndexParts { head, options, name: &statement[name.start..token_end(name)], on, where_clause })
+    Some(IndexParts {
+        head,
+        options,
+        name: &statement[name.start..token_end(name)],
+        on,
+        where_clause,
+        name_start: name.start,
+        on_start: toks[on_token].start,
+        where_start: where_token.map(|index| toks[index].start),
+    })
 }
 
 fn depth_zero_word(toks: &[Token<'_>], expected: &str, start: usize) -> Option<usize> {

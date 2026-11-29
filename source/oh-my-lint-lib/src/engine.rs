@@ -1,5 +1,32 @@
 //! 引擎：按块执行规则，块级修复只碰块内，不做整文件重排。
 
+use std::borrow::Cow;
+
+#[oh_my_lint_macros::clause_rules(applies_to = "SQL files written by fix")]
+#[derive(Clone, Copy)]
+pub(crate) enum FileEndRule {
+    #[rule(
+        code = "normalize-file-end",
+        description = "End a nonempty SQL file with exactly one line feed",
+        trigger = "When writing a nonempty file, the end is missing a line feed or has extra line feeds or carriage returns.",
+        layout = "Replace trailing carriage returns and line feeds with a single LF, or append it if missing.",
+        rationale = "A consistent final newline avoids incidental changes in line-oriented tools.",
+        before = "select 1;\n\n",
+        after = "select 1;\n"
+    )]
+    Normalize,
+}
+
+impl FileEndRule {
+    fn suffix_edit(self, text: &str) -> Option<(usize, &'static str)> {
+        let start = text.trim_end_matches(['\n', '\r']).len();
+        match self {
+            Self::Normalize if !text.is_empty() && &text[start..] != "\n" => Some((start, "\n")),
+            Self::Normalize => None,
+        }
+    }
+}
+
 /// 一条带位置信息的诊断；`finding.span` 相对于 `block_span`。
 #[derive(Clone, Debug)]
 pub struct LocatedFinding {
@@ -196,24 +223,49 @@ impl Engine {
     }
 }
 
-/// 把一组文件级修复写回整份文本；块外字节保持不变。
+/// 把一组文件级修复写回整份文本，并统一文件结尾的换行。
 pub fn splice(text: &str, fixes: &[FileFix]) -> String {
-    let mut ordered = fixes.to_vec();
-    ordered.sort_by_key(|fix| std::cmp::Reverse(fix.block_span.start));
-    let mut output = text.to_owned();
-    for fix in ordered {
-        if fix.block_span.end > output.len() {
-            continue;
+    splice_with_file_end(text, fixes).0.into_owned()
+}
+
+/// 写回块修复；只有末尾在块修复之后实际改变时才返回文件结尾规则的 ID。
+pub fn splice_with_file_end<'a>(text: &'a str, fixes: &[FileFix]) -> (Cow<'a, str>, Option<&'static str>) {
+    let mut output = Cow::Borrowed(text);
+    let mut apply = |fix: &FileFix| {
+        if fix.block_span.end <= output.len() {
+            output.to_mut().replace_range(fix.block_span.start..fix.block_span.end, &fix.fixed);
         }
-        output.replace_range(fix.block_span.start..fix.block_span.end, &fix.fixed);
+    };
+    match fixes {
+        [] => {}
+        [fix] => apply(fix),
+        _ => {
+            let mut ordered: Vec<_> = fixes.iter().collect();
+            ordered.sort_by_key(|fix| std::cmp::Reverse(fix.block_span.start));
+            ordered.into_iter().for_each(apply);
+        }
     }
-    normalize_file_end(&output)
+    normalize_file_end_with_code(output)
 }
 
 /// 文件以单个换行结尾；块内文本由 SQL 规则负责其余空白。
 pub fn normalize_file_end(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
+    normalize_file_end_with_code(Cow::Borrowed(text)).0.into_owned()
+}
+
+fn normalize_file_end_with_code(mut output: Cow<'_, str>) -> (Cow<'_, str>, Option<&'static str>) {
+    let rule = FileEndRule::Normalize;
+    let Some((start, replacement)) = rule.suffix_edit(&output) else {
+        return (output, None);
+    };
+    match &mut output {
+        Cow::Owned(text) => text.replace_range(start.., replacement),
+        Cow::Borrowed(text) => {
+            let mut normalized = String::with_capacity(start + replacement.len());
+            normalized.push_str(&text[..start]);
+            normalized.push_str(replacement);
+            output = Cow::Owned(normalized);
+        }
     }
-    format!("{}\n", text.trim_end_matches(['\n', '\r']))
+    (output, Some(rule.code()))
 }

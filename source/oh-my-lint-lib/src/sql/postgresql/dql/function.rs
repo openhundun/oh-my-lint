@@ -1,8 +1,24 @@
 //! 函数实参：含子查询时逐实参展开，并沿嵌套调用链递归。
 
-use crate::sql::postgresql::dql::checker::Violation;
+use crate::span::Span;
+use crate::sql::postgresql::dql::checker::{ClausePlan, QueryEdit, Violation};
 use crate::sql::postgresql::dql::clause::Mode;
 use crate::sql::postgresql::dql::util::{collapse_whitespace, line_indent};
+
+#[oh_my_lint_macros::clause_rules(applies_to = "Function argument lists in queries")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FunctionArgRule {
+    #[rule(
+        code = "break-subquery-arguments",
+        description = "Break function arguments that contain a subquery",
+        trigger = "A function's arguments contain a subquery, directly or through another call, and the argument list does not already start on a new line.",
+        layout = "Start each argument on its own line indented by four spaces. Align the closing parenthesis with the line containing the function name.",
+        rationale = "Separate lines make a subquery argument easier to distinguish from simpler arguments.",
+        before = "select a\nfrom t\nwhere a = coalesce((select 1), 0);",
+        after = "select a\nfrom t\nwhere a = coalesce(\n    (select 1),\n    0\n);"
+    )]
+    BreakSubqueryArguments,
+}
 
 /// 函数实参内出现子查询时，实参逐行展开；已展开的保持原样。
 pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usize, body: &str, found: &mut Vec<Violation>) {
@@ -38,15 +54,17 @@ pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usi
         if inner.trim_start_matches([' ', '\t', '\r']).starts_with('\n') || !crate::sql::decision::has_subquery(inner) {
             continue;
         }
+        let base = statement_start + body_base;
         found.push(Violation {
-            kind: "function-args",
-            element_count: 0,
             expected: Mode::Break,
-            span: crate::span::Span::new(statement_start + body_base + inner_start, statement_start + body_base + inner_end),
+            span: Span::new(base + inner_start, base + inner_end),
             indent: line_indent(statement_text, body_base + call.start),
             next_indent: None,
-            message: "function args with a subquery should break".to_owned(),
-            condition: None,
+            layout: ClausePlan::Local {
+                doc: FunctionArgRule::BreakSubqueryArguments.doc(),
+                anchor: Span::new(base + name.start, base + name.start + name.text.len()),
+                edit: QueryEdit::FunctionArgs,
+            },
         });
     }
 }

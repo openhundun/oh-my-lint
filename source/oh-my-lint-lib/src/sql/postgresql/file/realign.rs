@@ -1,13 +1,29 @@
 //! 文件级 `comment on` 块对齐。
 
+use super::FileRule;
 use crate::span::Span;
 use crate::sql::lexer::{self, Kind};
 use crate::sql::parse::Dialect;
+use crate::sql::rules::Changes;
 use crate::sql::splitter;
 
-pub(crate) fn format_comment_blocks(text: &str, _dialect: Dialect) -> String {
+#[cfg(test)]
+fn format_comment_blocks(text: &str, dialect: Dialect) -> String {
+    format_comment_blocks_traced(text, dialect, &mut Changes::new(false))
+}
+
+pub(crate) fn check_comment_blocks(text: &str, changes: &mut Changes) {
+    comment_block_edits(text, |start, end, _| changes.record(Span::new(start, end), FileRule::AlignCommentOn.doc()));
+}
+
+pub(crate) fn format_comment_blocks_traced(text: &str, _dialect: Dialect, changes: &mut Changes) -> String {
+    let mut edits = Vec::new();
+    comment_block_edits(text, |start, end, replacement| edits.push((start, end, replacement)));
+    apply(text, edits, changes)
+}
+
+fn comment_block_edits(text: &str, mut visit: impl FnMut(usize, usize, String)) {
     let spans = splitter::statements(text);
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut index = 0;
     while index < spans.len() {
         if !is_comment_on(&text[spans[index].start..spans[index].end]) {
@@ -26,12 +42,13 @@ pub(crate) fn format_comment_blocks(text: &str, _dialect: Dialect) -> String {
             index = next;
             continue;
         };
-        if let Some(block) = align(&text[first..block_end]) {
-            edits.push((first, block_end, block));
+        if let Some(block) = align(&text[first..block_end])
+            && block != text[first..block_end]
+        {
+            visit(first, block_end, block);
         }
         index = next;
     }
-    apply(text, edits)
 }
 
 /// `Span` 后面的分号也属于语句，用于删除/替换整块。
@@ -95,7 +112,7 @@ fn parse_comment(statement: &str) -> Option<(String, String)> {
     Some((prefix, value.to_owned()))
 }
 
-fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+fn apply(text: &str, mut edits: Vec<(usize, usize, String)>, changes: &mut Changes) -> String {
     if edits.is_empty() {
         return text.to_owned();
     }
@@ -104,6 +121,7 @@ fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     for (start, end, replacement) in edits {
         if start <= end && end <= output.len() {
             output.replace_range(start..end, &replacement);
+            changes.record(Span::new(start, end), FileRule::AlignCommentOn.doc());
         }
     }
     output

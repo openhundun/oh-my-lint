@@ -2,10 +2,18 @@
 
 #[test]
 fn three_aliased_fields_break() {
-    let sql = "select a as x, b as y, c as z from t";
-    assert!(!crate::sql::check(sql).is_empty());
-    let fixed = crate::sql::format(sql).expect("format");
-    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    use crate::model::Rule;
+    use crate::span::Span;
+
+    let sql = "select a x, b y, c as \"Z\"\nfrom t;";
+    let expected = "select\n    a as x,\n    b as y,\n    c as \"Z\"\nfrom t;";
+    let findings = crate::sql::check(sql);
+    let coded: Vec<_> = findings.iter().filter_map(|finding| finding.code.as_deref().map(|code| (finding.span, code))).collect();
+    assert!(coded.contains(&(Span::new(0, "select".len()), "break-three-aliased-projections")), "{coded:?}");
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("fix aliased projections");
+    assert_eq!(fix.codes, ["add-field-alias-as", "break-three-aliased-projections"]);
+    assert_eq!(fix.edits[0].replacement, expected);
+    assert!(crate::sql::check(expected).is_empty());
 }
 
 #[test]
@@ -17,10 +25,16 @@ fn window_function_stays_inline() {
 
 #[test]
 fn derived_table_breaks_from() {
-    let sql = "select x from (select a from t) x, u";
-    assert!(!crate::sql::check(sql).is_empty());
-    let fixed = crate::sql::format(sql).expect("format");
-    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    use crate::model::Rule;
+
+    let sql = "select x from (select a from t) x, u;";
+    let findings = crate::sql::check(sql);
+    assert!(findings.iter().any(|finding| finding.code.as_deref() == Some("break-derived-source-list")), "{findings:?}");
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("format derived source list");
+    assert!(fix.codes.iter().any(|code| code == "break-derived-source-list"), "{fix:?}");
+    let fixed = &fix.edits[0].replacement;
+    assert_eq!(fixed, "select x\nfrom\n    (select a from t) x,\n    u;");
+    assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
 }
 
 #[test]
@@ -154,13 +168,17 @@ fn single_subquery_on_stays_unwrapped() {
 
 #[test]
 fn on_condition_stops_before_cross_join_comma() {
+    use crate::model::Rule;
+
     let sql = "select a from t join u on t.id = u.id and t.kind = u.kind and t.deleted = 0 and u.deleted = 0, v;";
-    let fixed = crate::sql::format(sql).expect("format");
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("format join and condition");
+    assert_eq!(fix.codes, ["align-join-clause", "break-many-conditions", "break-query-clause", "explicit-cross-join"]);
+    let fixed = &fix.edits[0].replacement;
     assert_eq!(
         fixed,
         "select a\nfrom t\njoin u on (\n    1 = 1\n    and t.id = u.id\n    and t.kind = u.kind\n    and t.deleted = 0\n    and u.deleted = 0\n)\ncross join v;"
     );
-    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
 }
 
 #[test]
@@ -411,7 +429,7 @@ fn comments_inside_unparseable_statements_are_kept() {
 fn missing_final_semicolon_is_reported_and_fixed() {
     let sql = "select a from t";
     let findings = crate::sql::check(sql);
-    assert!(findings.iter().any(|finding| finding.message.contains("semicolon")), "{findings:?}");
+    assert!(findings.iter().any(|finding| finding.code.as_deref() == Some("terminate-final-statement")), "{findings:?}");
     let fixed = crate::sql::format(sql).expect("format");
     assert_eq!(fixed, "select a from t;");
     assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
@@ -443,18 +461,26 @@ fn fix_mode_accepts_unparseable_block() {
 }
 
 #[test]
-fn condition_rule_documentation_examples_round_trip() {
+fn layout_rule_documentation_examples_round_trip() {
     use crate::model::Rule;
 
     let rule = crate::sql::SqlRule::default();
+    let write_only = crate::engine::FileEndRule::Normalize.code();
     for doc in rule.codes() {
-        let findings = crate::sql::check(doc.before);
-        assert_eq!(findings.iter().filter_map(|finding| finding.code.as_deref()).collect::<Vec<_>>(), [doc.code], "{findings:?}");
-        let fix = rule.fix(&block(doc.before)).expect("fix example");
-        assert_eq!(fix.codes, [doc.code]);
+        if doc.code == write_only || crate::sql::token::TokenRule::DOCS.iter().any(|token| token.code == doc.code) {
+            continue;
+        }
+        let fix = rule.fix(&block(doc.before)).unwrap_or_else(|| panic!("{}: example produces no fix", doc.code));
         assert_eq!(fix.edits[0].replacement, doc.after, "{}", doc.code);
+        assert!(fix.codes.iter().any(|code| code == doc.code), "{}: {:?}", doc.code, fix.codes);
+        let findings = crate::sql::check(doc.before);
+        assert!(
+            findings.iter().all(|finding| finding.code.as_ref().is_some_and(|code| fix.codes.contains(code))),
+            "{}: {findings:?}",
+            doc.code
+        );
         assert!(crate::sql::check(doc.after).is_empty(), "{}", doc.code);
-        assert_eq!(crate::sql::format(doc.after).expect("format example"), doc.after);
+        assert_eq!(crate::sql::format(doc.after).expect("format example"), doc.after, "{}", doc.code);
     }
 }
 
@@ -466,14 +492,100 @@ fn condition_rule_codes_follow_nested_original_keywords() {
     let findings = crate::sql::check(sql);
     let coded: Vec<_> = findings
         .iter()
-        .filter_map(|finding| finding.code.as_deref().map(|code| (finding.span.start, &sql[finding.span.start..finding.span.end], code)))
+        .filter_map(|finding| {
+            let code = finding.code.as_deref()?.strip_suffix("-conditions")?;
+            Some((finding.span.start, &sql[finding.span.start..finding.span.end], code))
+        })
         .collect();
     let first = sql.find("WHERE EXISTS").expect("outer condition");
     let second = sql.find("WHERE a=1").expect("inner condition");
-    assert_eq!(coded, [(first, "WHERE", "break-complex-conditions"), (second, "WHERE", "break-many-conditions")]);
+    assert_eq!(coded, [(first, "WHERE", "break-complex"), (second, "WHERE", "break-many")]);
     let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("fix nested query");
-    assert_eq!(fix.codes, ["break-complex-conditions", "break-many-conditions"]);
+    assert_eq!(
+        fix.codes.iter().map(String::as_str).filter(|code| code.ends_with("-conditions")).collect::<Vec<_>>(),
+        ["break-complex-conditions", "break-many-conditions"]
+    );
     let fixed = &fix.edits[0].replacement;
+    assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(fixed).expect("second fix"), *fixed);
+}
+
+#[test]
+fn clause_rule_codes_follow_original_projection_and_condition_keywords() {
+    use crate::model::Rule;
+
+    let sql = "SELECT '中文 SELECT', CASE WHEN x=1 THEN 0 ELSE 1 END, y, z FROM (SELECT a x, b y, c z FROM u) t WHERE x=1 AND y=2 AND z=3 AND x<5;";
+    let findings = crate::sql::check(sql);
+    let coded: Vec<_> = findings
+        .iter()
+        .filter_map(|finding| {
+            let code = finding.code.as_deref()?;
+            (code.ends_with("-projections") || code.ends_with("-conditions")).then(|| (finding.span.start, &sql[finding.span.start..finding.span.end], code))
+        })
+        .collect();
+    let inner = sql.find("SELECT a x").expect("inner projection");
+    let condition = sql.find("WHERE x=1").expect("condition");
+    assert_eq!(
+        coded,
+        [
+            (0, "SELECT", "break-many-projections"),
+            (inner, "SELECT", "break-three-aliased-projections"),
+            (condition, "WHERE", "break-many-conditions")
+        ]
+    );
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("fix nested query");
+    assert_eq!(
+        fix.codes
+            .iter()
+            .map(String::as_str)
+            .filter(|code| code.ends_with("-conditions") || code.ends_with("-projections"))
+            .collect::<Vec<_>>(),
+        ["break-many-conditions", "break-many-projections", "break-three-aliased-projections"]
+    );
+    let fixed = &fix.edits[0].replacement;
+    assert!(fixed.contains("'中文 SELECT'"), "{fixed}");
+    assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(fixed).expect("second fix"), *fixed);
+}
+
+#[test]
+fn source_rule_codes_follow_nested_original_from_and_join_boundaries() {
+    use crate::model::Rule;
+
+    let sql = "select '前置 FROM JOIN ,';\nSELECT '中文 FROM JOIN ,' AS tag, a IS DISTINCT FROM b AS differs FROM (SELECT 1 FROM t, \
+               u LEFT OUTER JOIN v ON u.tag='内 JOIN , FROM', w CROSS JOIN z) q, r;";
+    let findings = crate::sql::check(sql);
+    let coded: Vec<_> = findings
+        .iter()
+        .filter_map(|finding| {
+            let code = finding.code.as_deref()?;
+            matches!(code, "break-derived-source-list" | "explicit-cross-join" | "align-join-clause").then(|| (finding.span.start, &sql[finding.span.start..finding.span.end], code))
+        })
+        .collect();
+    assert_eq!(
+        coded,
+        [
+            (sql.find("FROM (SELECT").expect("source list"), "FROM", "break-derived-source-list"),
+            (sql.find(", u LEFT").expect("first comma"), ",", "explicit-cross-join"),
+            (sql.find("JOIN v ON").expect("left join"), "JOIN", "align-join-clause"),
+            (sql.find(", w CROSS").expect("second comma"), ",", "explicit-cross-join"),
+            (sql.find("JOIN z)").expect("cross join"), "JOIN", "align-join-clause")
+        ]
+    );
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("format nested sources");
+    assert_eq!(
+        fix.codes
+            .iter()
+            .map(String::as_str)
+            .filter(|code| matches!(*code, "break-derived-source-list" | "explicit-cross-join" | "align-join-clause"))
+            .collect::<Vec<_>>(),
+        ["align-join-clause", "break-derived-source-list", "explicit-cross-join"]
+    );
+    let fixed = &fix.edits[0].replacement;
+    assert_eq!(
+        fixed,
+        "select '前置 FROM JOIN ,';\nselect '中文 FROM JOIN ,' as tag, a is distinct from b as differs\nfrom\n    (\n        select 1\n        from t\n        cross join u\n        left join v on u.tag = '内 JOIN , FROM'\n        cross join w\n        cross join z\n    ) q,\n    r;"
+    );
     assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
     assert_eq!(crate::sql::format(fixed).expect("second fix"), *fixed);
 }
@@ -483,22 +595,124 @@ fn condition_rule_ignores_nested_block_rebuilt_by_parent() {
     use crate::model::Rule;
 
     let sql = "select a\nfrom t\nwhere exists (\n    select 1\n    from u\n    where (\n        1 = 1\n        and a = 1\n        and b = 2\n        and c = 3\n        and d = 4\n    )\n );";
-    assert!(crate::sql::check(sql).iter().all(|finding| finding.code.is_none()));
+    let findings = crate::sql::check(sql);
+    assert_eq!(findings.iter().filter_map(|finding| finding.code.as_deref()).collect::<Vec<_>>(), ["align-subquery-body"]);
     let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("align subquery closer");
-    assert!(fix.codes.is_empty(), "{fix:?}");
+    assert_eq!(fix.codes, ["align-subquery-body"]);
     assert_eq!(fix.edits[0].replacement, sql.replace("\n );", "\n);"));
 }
 
 #[test]
-fn condition_rule_does_not_label_token_only_or_invalid_sql() {
+fn projection_and_join_rules_ignore_nested_layout_rebuilt_by_parent() {
+    use crate::model::Rule;
+
+    let sql = "select a\nfrom t\nwhere exists (\n    select\n        a,\n        b,\n        c,\n        d\n    from t\n    join u on t.id = u.id\n );";
+    let findings = crate::sql::check(sql);
+    assert_eq!(findings.iter().filter_map(|finding| finding.code.as_deref()).collect::<Vec<_>>(), ["align-subquery-body"]);
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("align subquery closer");
+    assert_eq!(fix.codes, ["align-subquery-body"]);
+    assert_eq!(fix.edits[0].replacement, sql.replace("\n );", "\n);"));
+}
+
+#[test]
+fn token_rule_does_not_label_invalid_sql() {
     use crate::model::Rule;
 
     let valid = "select a\nfrom t\nwhere a=1 and b=2;";
-    let invalid = "select a from t where a = 1 and b = ;";
+    let invalid = "SELECT a, b, c, d FROM t WHERE a = 1 AND b = ;";
     let sql = format!("{valid}\n{invalid}");
     let findings = crate::sql::check(&sql);
-    assert!(findings.iter().all(|finding| finding.code.is_none() && finding.span.end <= valid.len()), "{findings:?}");
+    assert!(!findings.is_empty());
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.code.as_deref() == Some("space-binary-operators") && finding.span.end <= valid.len()),
+        "{findings:?}"
+    );
     let fix = crate::sql::SqlRule::default().fix(&block(&sql)).expect("fix token spacing");
-    assert!(fix.codes.is_empty(), "{fix:?}");
+    assert_eq!(fix.codes, ["space-binary-operators"]);
     assert_eq!(fix.edits[0].replacement, format!("select a\nfrom t\nwhere a = 1 and b = 2;\n{invalid}"));
+}
+
+#[test]
+fn correctly_broken_conflict_clause_is_not_attributed_to_a_transient_edit() {
+    use crate::model::Rule;
+
+    let sql = "insert into t (id, value)\nvalues\n(1, 2),\n(3, 4)\non conflict (id) do update set value = excluded.value;";
+    let rule = crate::sql::SqlRule::default();
+    let fix = rule.fix(&block(sql)).expect("split conflict assignments");
+    assert_eq!(fix.codes, ["layout-on-conflict-update-set"]);
+    assert_eq!(fix.edits[0].replacement, sql.replace("set value", "set\n    value"));
+    let findings = crate::sql::check(sql);
+    let set = sql.find("set value").expect("conflict SET");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].code.as_deref(), Some("layout-on-conflict-update-set"));
+    assert_eq!(findings[0].span, crate::span::Span::new(set, set + 3));
+}
+
+#[test]
+fn aligned_index_not_re_attributed_when_another_statement_changes() {
+    use crate::model::Rule;
+
+    let sql = "create table t (a int);\ncreate index i         on t (a);\ncreate index long_name on t (a);\nSELECT 1;";
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("lowercase SELECT");
+    assert_eq!(fix.codes, ["lowercase-words"]);
+    assert_eq!(fix.edits[0].replacement, sql.replace("SELECT", "select"));
+}
+
+#[test]
+fn rebuilt_values_source_is_not_attributed_when_another_clause_changes() {
+    use crate::model::Rule;
+
+    let sql = "update t\nset value = s.value\nfrom (\n    values\n    (1, 2),\n    (3, 4)\n) s (id, value)\nwhere t.id=s.id and t.enabled;";
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("space equality");
+    assert_eq!(fix.codes, ["space-binary-operators"]);
+    assert_eq!(fix.edits[0].replacement, sql.replace("t.id=s.id", "t.id = s.id"));
+    let findings = crate::sql::check(sql);
+    assert!(findings.iter().all(|finding| finding.code.as_deref() == Some("space-binary-operators")), "{findings:?}");
+}
+
+#[test]
+fn rebuilt_dml_source_keeps_nested_query_attribution_relative_to_its_margin() {
+    use crate::model::Rule;
+
+    let sql = "update t\nset value = s.value\nfrom (\n    with\n    a as (select 1),\n    b as (select 2)\n    select id\n    from a\n    union all\n    select id from b\n) s\nwhere t.id = s.id and t.enabled;";
+    let rule = crate::sql::SqlRule::default();
+    let operator = sql.replace("t.id = s.id", "t.id=s.id");
+    let fix = rule.fix(&block(&operator)).expect("space equality");
+    assert_eq!(fix.edits[0].replacement, sql);
+    assert_eq!(fix.codes, ["space-binary-operators"]);
+
+    let branch = sql.replace("union all\n    select", "union all select");
+    let fix = rule.fix(&block(&branch)).expect("break the set branch");
+    assert_eq!(fix.edits[0].replacement, sql);
+    assert_eq!(fix.codes, ["break-set-branch"]);
+    let findings = crate::sql::check(&branch);
+    let select = branch.find("select id from b").expect("last branch SELECT");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].code.as_deref(), Some("break-set-branch"));
+    assert_eq!(findings[0].span, crate::span::Span::new(select, select + "select".len()));
+}
+
+#[test]
+fn dml_header_edits_anchor_to_the_original_statement() {
+    use crate::model::Rule;
+
+    let sql = "update  t set a = 1;\ndelete  from t;\ndelete from  t;\nwith\nx as (select 1) delete from t;";
+    let expected = "update t set a = 1;\ndelete from t;\ndelete from t;\nwith x as (select 1) delete from t;";
+    let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("format DML headers");
+    assert_eq!(fix.edits[0].replacement, expected);
+    assert_eq!(fix.codes, ["inline-delete-cte-prefix", "inline-dml-target"]);
+    let findings = crate::sql::check(sql);
+    let codes: Vec<_> = findings.iter().map(|finding| (finding.code.as_deref(), &sql[finding.span.start..finding.span.end])).collect();
+    assert_eq!(
+        codes,
+        [
+            (Some("inline-dml-target"), "update"),
+            (Some("inline-dml-target"), "delete"),
+            (Some("inline-dml-target"), "delete"),
+            (Some("inline-delete-cte-prefix"), "with"),
+        ]
+    );
+    assert!(crate::sql::check(expected).is_empty());
 }

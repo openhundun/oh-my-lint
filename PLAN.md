@@ -202,6 +202,9 @@ git diff --check
 | P7 清理 | done | — | check=render-diff；旧 check 分支删除；215 tests |
 | P8 条件块 | done | — | Break 整块加括号；where/having/on/DML/CHECK 共用；SET/ADD COLUMN 对齐；261 tests；公司 0；PG 2 |
 | P9.1 条件策略编码 | done | — | `WHERE` / `HAVING` / `JOIN ON` 共用决策、渲染、归因与说明；不引入规则开关 |
+| P9.2 SELECT 投影策略编码 | done | — | 投影列表共用有序策略、归因与说明 |
+| P9.3 FROM / JOIN 策略编码 | done | — | `FROM` 来源列表与显式 `JOIN` 版式共用策略、归因与说明；逗号改写仍按原版式生效 |
+| P9.4 其余 SQL 规则 | done | — | 查询、DML、DDL、token 和文件编辑均可按 ID 查说明；保留原版式与检查边界 |
 
 ## P8 条件块
 
@@ -236,6 +239,6 @@ git diff --check
 
 ## P9 可枚举策略
 
-- 查询条件列表在 `dql/where.rs` 的 `ConditionStrategy` 中声明。每个枚举项用 `#[rule(...)]` 集中维护英文 kebab-case 编码、Rust 判据、输出模式和英文说明。`#[clause_rules(...)]` 从同一份声明生成按顺序选择的策略和 `rules --json` / `explain <code>` 所用的目录。`check` 与 `fix` 用同一策略归因；其它布局仍只报 `sql-break`。
+- 每个 `#[rule(...)]` 声明英文 kebab-case ID、判据说明、版式、理由和示例。互斥策略另外声明 `when` / `output`，由 `#[clause_rules]` 按顺序选择；独立编辑在实际修改点引用规则，不增加选择器。两者都生成供 `check`、`fix`、`rules --json` 和 `explain` 使用的同一份元数据。
 - 新行为优先挂在有明确职责的类型上：例如 `ConditionStrategy` 选版式，`ConditionLayout` 规划和渲染，`ConditionBody` 判断合规。只为命名不空造结构体，不批量搬迁无关函数。
-- 后续按列表子句、CTE / 集合运算、其它语句和文件层迁移；DML 条件与 DDL `CHECK` 的语法边界仍归各自模块。
+- 覆盖剩余查询子句、子查询和表达式、DML/DDL、token 及文件级编辑。归因使用原文锚点，忽略父级重建或后续阶段恢复的临时修改；解析门禁和输出复验不变。`sql-break` 保持为规则族，不增加开关或扩大 `check` 的覆盖范围。

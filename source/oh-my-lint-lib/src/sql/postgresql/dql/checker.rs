@@ -1,32 +1,87 @@
 //! 断行检查：只产出违规与定位，不做任何文本修改。
 
-use crate::sql::postgresql::dql::util::{block_indent, line_indent, starts_with_word, trailing_indent};
+use crate::model::RuleDoc;
+use crate::span::Span;
+use crate::sql::postgresql::dql::from::FromStrategy;
+use crate::sql::postgresql::dql::join::JoinStrategy;
+use crate::sql::postgresql::dql::select::SelectStrategy;
+use crate::sql::postgresql::dql::util::{block_indent, line_indent, starts_with_word};
 use crate::sql::postgresql::dql::r#where;
+use crate::sql::splitter::Element;
 
-/// 期望的版式。
-pub(crate) use crate::sql::postgresql::dql::Mode;
+use super::Mode;
+use super::clause_changes::ClauseRule;
 
 /// 一条断行违规；`span` 是待替换 / 待检查的正文区间。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Violation {
-    pub kind: &'static str,
-    pub element_count: usize,
     pub expected: Mode,
     pub span: crate::span::Span,
     pub indent: usize,
     pub next_indent: Option<usize>,
-    pub message: String,
-    pub(crate) condition: Option<r#where::ConditionLayout>,
+    pub(crate) layout: ClausePlan,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum QueryEdit {
+    List(Vec<Element>),
+    Group,
+    Case,
+    FunctionArgs,
+    Rollup,
+    Subquery,
+    With(super::with::WithEdit),
+    Set(super::set_op::SetEdit),
+    BreakBefore,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClausePlan {
+    Condition(r#where::ConditionLayout),
+    Select { strategy: SelectStrategy, keyword_span: Span, elements: Vec<Element> },
+    From { strategy: FromStrategy, keyword_span: Span, elements: Vec<Element> },
+    Join { strategy: JoinStrategy, from_span: Span, boundary: Option<usize> },
+    Local { doc: &'static RuleDoc, anchor: Span, edit: QueryEdit },
+}
+
+impl ClausePlan {
+    pub(super) fn doc(&self) -> &'static RuleDoc {
+        match self {
+            Self::Condition(condition) => ClauseRule::Condition(condition.strategy).doc(),
+            Self::Select { strategy, .. } => ClauseRule::Select(*strategy).doc(),
+            Self::From { strategy, .. } => ClauseRule::From(*strategy).doc(),
+            Self::Join { strategy, .. } => ClauseRule::Join(*strategy).doc(),
+            Self::Local { doc, .. } => doc,
+        }
+    }
 }
 
 const BREAK_KINDS: [&str; 6] = ["select", "from", "where", "having", "group by", "order by"];
 
-/// 按指定方言检查；结构优先来自 AST，解析失败时回退到文本扫描。
-pub fn violations_with(sql: &str, dialect: crate::sql::parse::Dialect) -> Vec<Violation> {
-    crate::sql::lexer::with_dialect(dialect, || violations_inner(sql, dialect))
+#[oh_my_lint_macros::clause_rules(applies_to = "Query clause boundaries")]
+pub(crate) enum QueryRule {
+    #[rule(
+        code = "break-query-clause",
+        description = "Start a query clause on its own line",
+        trigger = "A clause follows other content on the same line in a query that does not qualify as simple.",
+        layout = "Move the clause keyword to a new line at the query's indentation.",
+        rationale = "Separate clause lines expose the query structure without expanding the contents of each clause.",
+        before = "select a\nfrom t where x = 1 and y = 2;",
+        after = "select a\nfrom t\nwhere x = 1 and y = 2;"
+    )]
+    ClauseLine,
 }
 
-fn violations_inner(sql: &str, dialect: crate::sql::parse::Dialect) -> Vec<Violation> {
+/// 按指定方言检查；结构优先来自 AST，解析失败时回退到文本扫描。
+pub fn violations_with(sql: &str, dialect: crate::sql::parse::Dialect) -> Vec<Violation> {
+    crate::sql::lexer::with_dialect(dialect, || violations_inner(sql, dialect, false))
+}
+
+pub(super) fn attribution_violations(sql: &str, dialect: crate::sql::parse::Dialect) -> Vec<Violation> {
+    crate::sql::lexer::with_dialect(dialect, || violations_inner(sql, dialect, true))
+}
+
+fn violations_inner(sql: &str, dialect: crate::sql::parse::Dialect, inspect_children: bool) -> Vec<Violation> {
     let structure = crate::sql::astmap::structure(sql, dialect);
     let mut found = Vec::new();
     for statement in crate::sql::splitter::statements(sql) {
@@ -35,67 +90,24 @@ fn violations_inner(sql: &str, dialect: crate::sql::parse::Dialect) -> Vec<Viola
             .as_ref()
             .and_then(|structure| structure.blocks(statement, statement_text))
             .unwrap_or_else(|| crate::sql::splitter::all_statements(statement_text));
-        for (index, block_span) in blocks.into_iter().enumerate() {
-            let block = &statement_text[block_span.start..block_span.end];
-            let is_root = block_span.start == 0 && block_span.end == statement_text.len();
-            let is_query = !is_root && super::subquery::is_query_block(block);
-            if is_query && !crate::sql::decision::is_simple(block) {
-                if !crate::sql::splitter::has_top_level_newline(block) {
-                    let count = crate::sql::splitter::clause_spans(block).len();
-                    found.push(Violation {
-                        kind: "subquery",
-                        element_count: count,
-                        expected: Mode::Break,
-                        span: crate::span::Span::new(statement.start + block_span.start, statement.start + block_span.end),
-                        indent: line_indent(statement_text, block_span.start),
-                        next_indent: None,
-                        message: format!("subquery n={count} expected=break"),
-                        condition: None,
-                    });
-                    continue;
-                }
-                if let Some((open, close)) = super::subquery::query_parens(statement_text, block_span) {
-                    let indent = line_indent(statement_text, open);
-                    let actual = &statement_text[open + 1..close];
-                    let padding = " ".repeat(indent + 4);
-                    let closing = format!("\n{}", " ".repeat(indent));
-                    let starts = actual.starts_with(&format!("\n{padding}"));
-                    let ends = actual.ends_with(&closing);
-                    if !starts || !ends {
-                        found.push(Violation {
-                            kind: "query-layout",
-                            element_count: 0,
-                            expected: Mode::Break,
-                            span: crate::span::Span::new(statement.start + open + 1, statement.start + close),
-                            indent,
-                            next_indent: None,
-                            message: "subquery body should align with its parentheses".to_owned(),
-                            condition: None,
-                        });
-                        continue;
-                    }
-                }
-            } else if is_query && crate::sql::splitter::has_top_level_newline(block) {
-                let span = super::subquery::query_parens(statement_text, block_span)
-                    .map_or(crate::span::Span::new(statement.start + block_span.start, statement.start + block_span.end), |(open, close)| {
-                        crate::span::Span::new(statement.start + open + 1, statement.start + close)
-                    });
-                found.push(Violation {
-                    kind: "subquery",
-                    element_count: 0,
-                    expected: Mode::Inline,
-                    span,
-                    indent: line_indent(statement_text, block_span.start),
-                    next_indent: None,
-                    message: "simple subquery should be inline".to_owned(),
-                    condition: None,
-                });
+        // The detached query body still has a margin; only the renderer works at column one.
+        let start = if inspect_children { indentation_start(sql, statement.start) } else { statement.start };
+        let statement_text = &sql[start..statement.end];
+        for block in blocks {
+            let nested = block.start != 0;
+            let block = block.shift(statement.start - start);
+            if nested && super::subquery::check(start, statement_text, block, &mut found) && !inspect_children {
+                continue;
             }
-            let _ = index;
-            check_block(statement.start, statement_text, block_span, &mut found);
+            check_block(start, statement_text, block, &mut found);
         }
     }
     found
+}
+
+fn indentation_start(text: &str, start: usize) -> usize {
+    let line = text[..start].rfind('\n').map_or(0, |newline| newline + 1);
+    if text[line..start].bytes().all(|byte| matches!(byte, b' ' | b'\t')) { line } else { start }
 }
 
 /// `from` 正文是否包含 `(values ...)` 派生表；行构造器不参与条件组/函数实参检查。
@@ -151,15 +163,17 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
             while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
                 start -= 1;
             }
+            let keyword = clause.kind.split_ascii_whitespace().next().expect("clause keyword");
             found.push(Violation {
-                kind: "clause-start",
-                element_count: 0,
                 expected: Mode::Break,
-                span: crate::span::Span::new(statement_start + start, statement_start + relative),
+                span: Span::new(statement_start + start, statement_start + relative),
                 indent: block_indent,
                 next_indent: None,
-                message: format!("{} should start a new line", clause.kind),
-                condition: None,
+                layout: ClausePlan::Local {
+                    doc: QueryRule::ClauseLine.doc(),
+                    anchor: Span::new(statement_start + relative, statement_start + relative + keyword.len()),
+                    edit: QueryEdit::BreakBefore,
+                },
             });
         }
     }
@@ -168,42 +182,27 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
             continue;
         }
         let body = &text[clause.body_start..clause.body_end];
-        let has_join;
+        let keyword_start = base + clause.keyword_start;
+        let keyword_span = Span::new(statement_start + keyword_start, statement_start + base + clause.body_start);
+        let indent = line_indent(statement_text, keyword_start);
+        let has_join = clause.kind == "from" && crate::sql::decision::has_join(body);
         if matches!(clause.kind, "where" | "having") {
             let condition = r#where::parse(body);
             if condition.elements.is_empty() {
                 continue;
             }
-            has_join = false;
-            let keyword_start = base + clause.keyword_start;
-            let keyword_span = crate::span::Span::new(statement_start + keyword_start, statement_start + base + clause.body_start);
-            let indent = line_indent(statement_text, keyword_start);
-            found.extend(r#where::ConditionLayout::plan(clause.kind, body, condition, keyword_span, indent, None));
-        } else {
+            found.extend(r#where::ConditionLayout::plan(body, condition, keyword_span, indent, None));
+        } else if !has_join {
             let elements = crate::sql::splitter::split_elements(clause.kind, body);
             if elements.is_empty() {
                 continue;
             }
-            has_join = clause.kind == "from" && crate::sql::decision::has_join(body);
-            if !has_join {
-                let expected = if crate::sql::decision::needs_break(clause.kind, &elements) { Mode::Break } else { Mode::Inline };
-                let actual = if expected == Mode::Break {
-                    body.starts_with('\n')
-                } else {
-                    crate::sql::splitter::has_top_level_newline(body.trim_end())
-                };
-                if (expected == Mode::Break) != actual {
-                    found.push(Violation {
-                        kind: clause.kind,
-                        element_count: elements.len(),
-                        expected,
-                        span: crate::span::Span::new(statement_start + base + clause.body_start, statement_start + base + clause.body_end),
-                        indent: line_indent(statement_text, base + clause.keyword_start),
-                        next_indent: trailing_indent(body),
-                        message: format!("{} n={} expected={}", clause.kind, elements.len(), expected.as_str()),
-                        condition: None,
-                    });
-                }
+            match clause.kind {
+                "select" => found.extend(SelectStrategy::plan(body, elements, keyword_span, indent)),
+                "from" => found.extend(FromStrategy::plan(body, elements, keyword_span, indent)),
+                "group by" => found.extend(super::group_by::plan(body, elements, keyword_span, indent)),
+                "order by" => found.extend(super::order_by::plan(body, elements, keyword_span, indent)),
+                _ => unreachable!("expected list clause"),
             }
         }
         let values_derived = clause.kind == "from" && !has_join && contains_values_derived(body);
@@ -212,10 +211,9 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
             super::case::check(statement_start, statement_text, base + clause.body_start, body, found);
             super::function::check(statement_start, statement_text, base + clause.body_start, body, found);
         }
-        if clause.kind == "from" {
-            let from_indent = line_indent(statement_text, base + clause.keyword_start);
-            super::join::check(statement_start, statement_text, base, clause, body, found);
-            super::on::check(statement_start, base + clause.body_start, from_indent, body, found);
+        if has_join {
+            JoinStrategy::check(statement_start, statement_text, body, keyword_span, indent, found);
+            super::on::check(statement_start, base + clause.body_start, indent, body, found);
         }
         if clause.kind == "group by" {
             super::rollup::check(statement_start, statement_text, base + clause.body_start, body, found);
@@ -225,8 +223,9 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
 
 #[cfg(test)]
 mod tests {
-    use crate::sql::checker::Violation;
+    use super::{ClausePlan, Mode, QueryEdit, SelectStrategy, Violation};
     use crate::sql::parse::Dialect;
+    use crate::sql::postgresql::dql::subquery::SubqueryStrategy;
 
     fn violations(sql: &str) -> Vec<Violation> {
         crate::sql::checker::violations_with(sql, Dialect::Postgres)
@@ -235,36 +234,52 @@ mod tests {
     #[test]
     fn flags_four_field_select() {
         let found = violations("select a, b, c, d from t");
-        assert!(found.iter().any(|violation| { violation.kind == "select" && violation.expected == crate::sql::checker::Mode::Break }));
+        assert!(
+            found
+                .iter()
+                .any(|violation| { matches!(violation.layout, ClausePlan::Select { strategy: SelectStrategy::ManyProjections, .. }) && violation.expected == Mode::Break })
+        );
     }
 
     #[test]
     fn allows_three_conditions_inline_body() {
-        assert!(violations("select a\nfrom t\nwhere a = 1 and b = 2 and c = 3").iter().all(|violation| violation.kind != "where"));
+        assert!(
+            violations("select a\nfrom t\nwhere a = 1 and b = 2 and c = 3")
+                .iter()
+                .all(|violation| !matches!(violation.layout, ClausePlan::Condition(_)))
+        );
     }
 
     #[test]
     fn flags_inline_subquery() {
         let found = violations("select a from t where x in (select y from u group by y having count(*) > 1 and max(z) > 0 and min(z) < 9 and sum(z) > 1)");
-        assert!(found.iter().any(|violation| violation.kind == "subquery"));
+        assert!(
+            found
+                .iter()
+                .any(|violation| { matches!(violation.layout, ClausePlan::Local { doc, edit: QueryEdit::Subquery, .. } if doc == SubqueryStrategy::Expanded.doc()) })
+        );
     }
 
     #[test]
     fn handles_later_statement_after_utf8_comment() {
         let sql = "-- 用户同步修复\nbegin;\nselect a, b, c, d from t;\ncommit;";
         let found = violations(sql);
-        assert!(found.iter().any(|violation| { violation.kind == "select" && violation.expected == crate::sql::checker::Mode::Break }));
+        assert!(
+            found
+                .iter()
+                .any(|violation| { matches!(violation.layout, ClausePlan::Select { strategy: SelectStrategy::ManyProjections, .. }) && violation.expected == Mode::Break })
+        );
     }
 
     #[test]
     fn flags_breaking_group_inline() {
         let found = violations("select a\nfrom t\nwhere 1 = 1\n    and (x = 1 or y = 2 or z = 3 or w = 4)");
-        assert!(found.iter().any(|violation| violation.kind == "group"));
+        assert!(found.iter().any(|violation| matches!(violation.layout, ClausePlan::Local { edit: QueryEdit::Group, .. })));
     }
 
     #[test]
     fn allows_inline_simple_group() {
         let found = violations("select a\nfrom t\nwhere 1 = 1\n    and (x = 1 or y = 2 or z = 3)\n    and b = 2\n    and c = 3");
-        assert!(found.iter().all(|violation| violation.kind != "group"));
+        assert!(found.iter().all(|violation| !matches!(violation.layout, ClausePlan::Local { edit: QueryEdit::Group, .. })));
     }
 }

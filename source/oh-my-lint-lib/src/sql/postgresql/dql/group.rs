@@ -1,8 +1,55 @@
 //! 布尔组：组内超过 3 个条件或含复杂条件时逐条件断行。
 
-use crate::sql::postgresql::dql::checker::Violation;
+use crate::span::Span;
+use crate::sql::postgresql::dql::checker::{ClausePlan, QueryEdit, Violation};
 use crate::sql::postgresql::dql::clause::Mode;
 use crate::sql::postgresql::dql::util::line_indent;
+use crate::sql::splitter::Element;
+
+#[oh_my_lint_macros::clause_rules(
+    input(conditions: &[Element]),
+    output = Mode,
+    applies_to = "Parenthesized condition groups in queries"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConditionGroupStrategy {
+    #[rule(
+        code = "break-many-group-conditions",
+        when = conditions.len() > 3,
+        output = Mode::Break,
+        description = "Break a group of four or more conditions",
+        trigger = "A parenthesized condition group has at least four top-level conditions, excluding the leading layout anchor.",
+        layout = "Put the anchor and each condition on their own lines, indented by four spaces. Use 1 = 1 for an AND chain or 1 = 0 for an OR chain.",
+        rationale = "One condition per line makes a long Boolean expression easier to scan.",
+        before = "select true = (x = 1 or y = 2 or z = 3 or w = 4) as accepted\nfrom t;",
+        after = "select true = (\n    1 = 0\n    or x = 1\n    or y = 2\n    or z = 3\n    or w = 4\n) as accepted\nfrom t;",
+    )]
+    Many,
+    #[rule(
+        code = "break-complex-group-conditions",
+        when = conditions.iter().any(|condition| crate::sql::decision::is_complex(&condition.text, "where")),
+        output = Mode::Break,
+        description = "Break a short group that contains a complex condition",
+        trigger = "A group with at most three top-level conditions contains a subquery, CASE expression, complex function call, oversized IN list, or nested Boolean group.",
+        layout = "Indent the anchor and each condition by four spaces on separate lines. If the parentheses enclose just one nested condition, indent that condition without adding an anchor.",
+        rationale = "Separate lines leave room for a complex condition without obscuring the other conditions.",
+        before = "select true = (x = 1 and abs(y) = 2) as accepted\nfrom t;",
+        after = "select true = (\n    1 = 1\n    and x = 1\n    and abs(y) = 2\n) as accepted\nfrom t;",
+    )]
+    Complex,
+    #[rule(
+        code = "inline-simple-group-conditions",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep a short group of simple conditions inline",
+        trigger = "A parenthesized condition group has at most three top-level conditions, all simple.",
+        layout = "Keep the conditions and their connectors together between the existing parentheses, without a layout anchor.",
+        rationale = "A short group of simple conditions is easy to read without extra lines.",
+        before = "select true = (\n    1 = 0\n    or x = 1\n    or y = 2\n) as accepted\nfrom t;",
+        after = "select true = (x = 1 or y = 2) as accepted\nfrom t;",
+    )]
+    Simple,
+}
 
 /// 布尔组：>3 个条件或含复杂条件则逐条件断行。
 pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usize, body: &str, found: &mut Vec<Violation>) {
@@ -16,24 +63,19 @@ pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usi
         if conditions.is_empty() {
             continue;
         }
-        let expected = if conditions.len() > 3 || conditions.iter().any(|condition| crate::sql::decision::is_complex(&condition.text, "where")) {
-            Mode::Break
-        } else {
-            Mode::Inline
-        };
+        let strategy = ConditionGroupStrategy::select(&conditions);
+        let expected = strategy.mode();
         let actual = crate::sql::splitter::has_top_level_newline(inner);
         if (expected == Mode::Break) == actual {
             continue;
         }
+        let start = statement_start + body_base + group.start;
         found.push(Violation {
-            kind: "group",
-            element_count: conditions.len(),
             expected,
-            span: crate::span::Span::new(statement_start + body_base + group.start, statement_start + body_base + group.end),
+            span: Span::new(start, statement_start + body_base + group.end),
             indent: line_indent(statement_text, body_base + group.start.saturating_sub(1)),
             next_indent: None,
-            message: format!("group n={} expected={}", conditions.len(), expected.as_str()),
-            condition: None,
+            layout: ClausePlan::Local { doc: strategy.doc(), anchor: Span::new(start - 1, start), edit: QueryEdit::Group },
         });
     }
 }

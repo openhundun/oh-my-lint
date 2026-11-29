@@ -1,12 +1,123 @@
 //! 子查询：括号定位、递归重排与闭合缩进。
 
 use crate::span::Span;
+use crate::sql::lexer::{self, Kind, Token};
 use crate::sql::parse::Dialect;
-use crate::sql::postgresql::dql::checker::Violation;
-use crate::sql::postgresql::dql::condition_changes::ConditionChanges;
+use crate::sql::postgresql::dql::checker::{ClausePlan, QueryEdit, Violation};
+use crate::sql::postgresql::dql::clause_changes::ClauseChanges;
+use crate::sql::postgresql::dql::util::line_indent;
+use crate::sql::rules::Changes;
+use crate::sql::splitter;
+
+use super::Mode;
+
+#[oh_my_lint_macros::clause_rules(input(text: &str), output = Mode, applies_to = "Nested queries")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubqueryStrategy {
+    #[rule(
+        code = "inline-simple-subquery",
+        when = crate::sql::decision::is_simple(text),
+        output = Mode::Inline,
+        description = "Keep a simple subquery on one line",
+        trigger = "A simple nested SELECT spans multiple lines outside its inner parentheses.",
+        layout = "Keep the subquery body on the same line between its parentheses.",
+        rationale = "A simple nested query fits alongside the expression or source that uses it.",
+        before = "select a\nfrom (\n    select a\n    from t\n) s;",
+        after = "select a\nfrom (select a from t) s;",
+    )]
+    Simple,
+    #[rule(
+        code = "break-nonsimple-subquery",
+        otherwise,
+        output = Mode::Break,
+        description = "Expand a non-simple subquery onto separate lines",
+        trigger = "A nested query is not simple and has no top-level line break.",
+        layout = "Format the nested query on separate lines, indented four spaces inside its parentheses.",
+        rationale = "The extra indentation distinguishes the nested clauses from those of the outer query.",
+        before = "select a\nfrom (select a from t where a = 1 and b = 2) s;",
+        after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) s;",
+    )]
+    Expanded,
+}
+
+#[oh_my_lint_macros::clause_rules(applies_to = "Multiline nested queries")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubqueryShapeRule {
+    #[rule(
+        code = "align-subquery-body",
+        description = "Align a multiline subquery body with its parentheses",
+        trigger = "A multiline non-simple nested query does not start or end at the required indentation. A multiline CTE can also have a closing parenthesis misaligned with WITH.",
+        layout = "Start the query four spaces in on its own line. In a WITH list, align its closing parenthesis with the WITH header; otherwise align it with the opening line.",
+        rationale = "Consistent body and closing indentation marks the limits of the nested query.",
+        before = "select a\nfrom (select a\n    from t\n    where a = 1 and b = 2) s;",
+        after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) s;"
+    )]
+    AlignBody,
+}
+
+/// Returns true when a replacement will rebuild this block before its clauses are checked.
+pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, found: &mut Vec<Violation>) -> bool {
+    let text = &statement_text[block.start..block.end];
+    let Some(keyword) = query_keyword(text) else {
+        return false;
+    };
+    let start = statement_start + block.start;
+    let anchor = Span::new(start + keyword.start, start + keyword.start + keyword.text.len());
+    let strategy = SubqueryStrategy::select(text);
+    let expected = strategy.mode();
+    match (expected, splitter::has_top_level_newline(text)) {
+        (Mode::Break, false) => {
+            found.push(Violation {
+                expected,
+                span: Span::new(start, statement_start + block.end),
+                indent: line_indent(statement_text, block.start),
+                next_indent: None,
+                layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::Subquery },
+            });
+            true
+        }
+        (Mode::Break, true) => {
+            let Some((open, close)) = query_parens(statement_text, block) else {
+                return false;
+            };
+            let indent = line_indent(statement_text, open);
+            let actual = &statement_text[open + 1..close];
+            let starts = actual
+                .strip_prefix('\n')
+                .and_then(|rest| rest.as_bytes().get(..indent + 4))
+                .is_some_and(|prefix| prefix.iter().all(|&byte| byte == b' '));
+            let ends = actual.rsplit_once('\n').is_some_and(|(_, suffix)| suffix.len() == indent && suffix.bytes().all(|byte| byte == b' '));
+            if starts && ends {
+                return false;
+            }
+            found.push(Violation {
+                expected,
+                span: Span::new(statement_start + open + 1, statement_start + close),
+                indent,
+                next_indent: None,
+                layout: ClausePlan::Local { doc: SubqueryShapeRule::AlignBody.doc(), anchor, edit: QueryEdit::Subquery },
+            });
+            true
+        }
+        (Mode::Inline, true) => {
+            let span = query_parens(statement_text, block).map_or(Span::new(start, statement_start + block.end), |(open, close)| {
+                Span::new(statement_start + open + 1, statement_start + close)
+            });
+            found.push(Violation {
+                expected,
+                span,
+                indent: line_indent(statement_text, block.start),
+                next_indent: None,
+                layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::Subquery },
+            });
+            false
+        }
+        (Mode::Inline, false) => false,
+    }
+}
 
 /// 子查询块两侧的括号；块内部用于统一重排。
-pub(super) fn query_parens(text: &str, block: Span) -> Option<(usize, usize)> {
+fn query_parens(text: &str, block: Span) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut open = block.start;
     while open > 0 && bytes[open - 1].is_ascii_whitespace() {
@@ -25,24 +136,25 @@ pub(super) fn query_parens(text: &str, block: Span) -> Option<(usize, usize)> {
     Some((open - 1, close))
 }
 
-/// 只把 `select` / `with` 开头的嵌套块视为子查询；`(1), (2)` 这类行构造器不报。
-pub(super) fn is_query_block(text: &str) -> bool {
-    let mut tokens = crate::sql::lexer::tokens(text).into_iter().filter(|token| token.kind != crate::sql::lexer::Kind::Whitespace);
+/// Ignore non-query blocks such as VALUES row constructors.
+fn query_keyword(text: &str) -> Option<Token<'_>> {
+    let mut tokens = lexer::tokens(text).into_iter().filter(|token| token.kind != Kind::Whitespace);
     let mut first = tokens.next();
-    if first.is_some_and(|token| token.kind == crate::sql::lexer::Kind::Punct && token.text == "(") {
+    if first.is_some_and(|token| token.kind == Kind::Punct && token.text == "(") {
         first = tokens.next();
     }
-    first.is_some_and(|token| token.kind == crate::sql::lexer::Kind::Word && (token.text.eq_ignore_ascii_case("select") || token.text.eq_ignore_ascii_case("with")))
+    first.filter(|token| token.kind == Kind::Word && (token.text.eq_ignore_ascii_case("select") || token.text.eq_ignore_ascii_case("with")))
 }
 
 /// 子查询渲染：复杂块展开，简单块压回一行。
-pub(super) fn render(text: &str, violation: &Violation, dialect: Dialect, track_conditions: bool) -> Option<(String, ConditionChanges)> {
+pub(super) fn render(text: &str, violation: &Violation, dialect: Dialect, track_rules: bool) -> Option<(String, ClauseChanges)> {
     let block = &text[violation.span.start..violation.span.end];
     let flat = crate::sql::postgresql::dql::util::collapse_whitespace(block);
     if flat.trim().is_empty() {
         return None;
     }
-    let (body, changes) = crate::sql::postgresql::dql::fix::format_with_changes(&flat, dialect, track_conditions).ok()?;
+    let (body, mut changes) = crate::sql::postgresql::dql::fix::format_with_changes(&flat, dialect, track_rules).ok()?;
+    changes.remap_local(&flat, block);
     let rendered = match violation.expected {
         super::Mode::Break => indent_block(&body, violation.indent),
         super::Mode::Inline => crate::sql::postgresql::dql::util::collapse_whitespace(&body),
@@ -51,12 +163,16 @@ pub(super) fn render(text: &str, violation: &Violation, dialect: Dialect, track_
 }
 
 /// 把子查询体压平后按 DQL 重排，并统一加一级缩进；检查与修复共用。
-pub(crate) fn format_nested(block: &str, indent: usize, dialect: Dialect) -> Option<String> {
+pub(crate) fn format_nested_traced(block: &str, indent: usize, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     let flat = crate::sql::postgresql::dql::util::collapse_whitespace(block);
     if flat.trim().is_empty() {
         return None;
     }
-    let body = crate::sql::postgresql::dql::fix::format_with(&flat, dialect).ok()?;
+    let mut local = Changes::new(changes.enabled());
+    let body = crate::sql::fix::format_with_trace(&flat, dialect, &mut local).ok()?;
+    local.remap(&flat, block);
+    crate::sql::fix::confirm_trace(&mut local, block, &body, dialect);
+    changes.extend(local, 0);
     Some(indent_block(&body, indent))
 }
 

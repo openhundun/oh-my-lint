@@ -1,31 +1,12 @@
 //! 修复：只重写违规区间，块内其余字节原样保留。
 
-use super::condition_changes::ConditionChanges;
+use crate::span::Span;
+use crate::sql::parse::Dialect;
+use crate::sql::rules::{Changes, TokenMap};
 
-/// 目前能正确渲染的违规类型。
-const SUPPORTED_FIXES: [&str; 21] = [
-    "select",
-    "from",
-    "group by",
-    "order by",
-    "clause-start",
-    "subquery",
-    "query-layout",
-    "function-args",
-    "group",
-    "case",
-    "cross-join",
-    "from-join",
-    "set-op",
-    "set-op-branch",
-    "set-op-parens",
-    "rollup",
-    "with",
-    "with-inline",
-    "with-close",
-    "with-separator",
-    "with-query",
-];
+use super::checker::{self, ClausePlan, QueryEdit, Violation};
+use super::clause::ClauseOutput;
+use super::clause_changes::{ClauseChanges, ClauseRule};
 
 /// 把一段 SQL 修成房规版式；测试用 Postgres 快捷入口。
 #[cfg(test)]
@@ -34,40 +15,51 @@ pub fn format(sql: &str) -> crate::error::Result<String> {
 }
 
 /// 按指定方言修复；每轮重算结构。
+#[cfg(test)]
 pub fn format_with(sql: &str, dialect: crate::sql::parse::Dialect) -> crate::error::Result<String> {
     format_with_changes(sql, dialect, false).map(|(text, _)| text)
 }
 
-pub(crate) fn format_with_changes(sql: &str, dialect: crate::sql::parse::Dialect, track_conditions: bool) -> crate::error::Result<(String, ConditionChanges)> {
-    crate::sql::lexer::with_dialect(dialect, || format_with_inner(sql, dialect, track_conditions))
+pub(crate) fn format_with_changes(sql: &str, dialect: crate::sql::parse::Dialect, track_rules: bool) -> crate::error::Result<(String, ClauseChanges)> {
+    crate::sql::lexer::with_dialect(dialect, || format_with_inner(sql, dialect, track_rules))
 }
 
-fn format_with_inner(sql: &str, dialect: crate::sql::parse::Dialect, track_conditions: bool) -> crate::error::Result<(String, ConditionChanges)> {
+pub(crate) fn format_with_trace(sql: &str, dialect: Dialect, changes: &mut Changes) -> crate::error::Result<String> {
+    let (rendered, mut pass) = format_with_changes(sql, dialect, changes.enabled())?;
+    changes.extend(pass.confirmed_local(sql, &rendered, dialect), 0);
+    for change in pass.confirmed(sql, &rendered) {
+        changes.record(change.span, change.rule.doc());
+    }
+    Ok(rendered)
+}
+
+fn format_with_inner(sql: &str, dialect: crate::sql::parse::Dialect, track_rules: bool) -> crate::error::Result<(String, ClauseChanges)> {
     if crate::sql::lexer::has_comment(sql) {
         return Err(crate::error::Error::Rejected("comments are not supported in fix mode".to_owned()));
     }
     let mut found = crate::sql::checker::violations_with(sql, dialect);
-    if let Some(violation) = found.iter().find(|violation| violation.condition.is_none() && !SUPPORTED_FIXES.contains(&violation.kind)) {
-        return Err(crate::error::Error::Rejected(format!("{} layout is not supported yet", violation.kind)));
-    }
     let mut current = sql.to_owned();
-    let mut changes = ConditionChanges::default();
+    let mut changes = ClauseChanges::new(track_rules);
     for _ in 0..256 {
         let Some(violation) = found.iter().min_by_key(|violation| (violation.span.start, std::cmp::Reverse(violation.span.len()))) else {
             break;
         };
-        let mut nested = ConditionChanges::default();
-        let Some(replacement) = render(&current, violation, dialect, track_conditions, &mut nested) else {
-            return Err(crate::error::Error::Rejected(format!("{} layout cannot be rendered in this context", violation.kind)));
+        let mut nested = ClauseChanges::new(track_rules);
+        let Some(replacement) = render(&current, violation, dialect, track_rules, &mut nested) else {
+            return Err(crate::error::Error::Rejected(format!("{} layout cannot be rendered in this context", violation.layout.doc().code)));
         };
         if replacement == current[violation.span.start..violation.span.end] {
             break;
         }
-        if track_conditions {
-            if let Some(condition) = &violation.condition {
-                changes.record(&current, condition.keyword_span, condition.strategy);
+        if track_rules {
+            match &violation.layout {
+                ClausePlan::Condition(condition) => changes.record(&current, condition.keyword_span, None, ClauseRule::Condition(condition.strategy)),
+                ClausePlan::Select { strategy, keyword_span, .. } => changes.record(&current, *keyword_span, None, ClauseRule::Select(*strategy)),
+                ClausePlan::From { strategy, keyword_span, .. } => changes.record(&current, *keyword_span, None, ClauseRule::From(*strategy)),
+                ClausePlan::Join { strategy, from_span, boundary } => changes.record(&current, *from_span, *boundary, ClauseRule::Join(*strategy)),
+                ClausePlan::Local { doc, anchor, .. } => changes.record_local(sql, &current, *anchor, doc),
             }
-            changes.extend_nested(&current, violation.span.start, nested);
+            changes.extend_nested(sql, &current, violation.span.start, nested);
         }
         current.replace_range(violation.span.start..violation.span.end, &replacement);
         found = crate::sql::checker::violations_with(&current, dialect);
@@ -75,61 +67,91 @@ fn format_with_inner(sql: &str, dialect: crate::sql::parse::Dialect, track_condi
     Ok((current, changes))
 }
 
-fn render(text: &str, violation: &crate::sql::checker::Violation, dialect: crate::sql::parse::Dialect, track_conditions: bool, nested: &mut ConditionChanges) -> Option<String> {
-    if let Some(condition) = &violation.condition {
-        return Some(condition.render(text, violation));
+fn render(text: &str, violation: &Violation, dialect: crate::sql::parse::Dialect, track_rules: bool, nested: &mut ClauseChanges) -> Option<String> {
+    match &violation.layout {
+        ClausePlan::Condition(condition) => Some(condition.render(text, violation)),
+        ClausePlan::Select { strategy, elements, .. } => Some(render_list(text, violation, super::list::render(elements, strategy.mode()))),
+        ClausePlan::From { strategy, elements, .. } => Some(render_list(text, violation, super::list::render(elements, strategy.mode()))),
+        ClausePlan::Join { strategy, .. } => strategy.render(text, violation),
+        ClausePlan::Local { edit, .. } => match edit {
+            QueryEdit::List(elements) => Some(render_list(text, violation, super::list::render(elements, violation.expected))),
+            QueryEdit::Group => super::group::render(text, violation),
+            QueryEdit::Case => super::case::render(text, violation),
+            QueryEdit::FunctionArgs => super::function::render(text, violation),
+            QueryEdit::Rollup => super::rollup::render(text, violation),
+            QueryEdit::Subquery => {
+                let (replacement, changes) = super::subquery::render(text, violation, dialect, track_rules)?;
+                *nested = changes;
+                Some(replacement)
+            }
+            QueryEdit::With(edit) => super::with::render(text, violation, *edit),
+            QueryEdit::Set(edit) => super::set_op::render(text, violation, *edit),
+            QueryEdit::BreakBefore => Some(format!("\n{}", " ".repeat(violation.indent))),
+        },
     }
-    if matches!(violation.kind, "set-op" | "set-op-branch" | "set-op-parens") {
-        return super::set_op::render(text, violation);
+}
+
+/// Ignore inner layout rebuilt by a parent unless that rule also applies to the original query.
+pub(crate) fn confirm_trace(changes: &mut Changes, original: &str, rendered: &str, dialect: Dialect) {
+    if changes.is_empty() {
+        return;
     }
-    if violation.kind == "rollup" {
-        return super::rollup::render(text, violation);
+    if original == rendered {
+        changes.retain(|_, _| false);
+        return;
     }
-    if matches!(violation.kind, "with" | "with-inline" | "with-close" | "with-separator" | "with-query") {
-        return super::with::render(text, violation);
+    let before = pending(original, dialect);
+    let after = pending(rendered, dialect);
+    let map = (!after.is_empty()).then(|| TokenMap::new(original, rendered));
+    changes.retain(|anchor, doc| {
+        before.binary_search(&(anchor, doc.code)).is_ok() && map.as_ref().and_then(|map| map.span(anchor)).is_none_or(|mapped| after.binary_search(&(mapped, doc.code)).is_err())
+    });
+}
+
+fn pending(text: &str, dialect: Dialect) -> Vec<(Span, &'static str)> {
+    let mut candidates = Vec::new();
+    for violation in checker::attribution_violations(text, dialect) {
+        let anchor = match &violation.layout {
+            ClausePlan::Local { anchor, .. } => *anchor,
+            ClausePlan::Condition(condition) => condition.keyword_span,
+            ClausePlan::Select { keyword_span, .. } | ClausePlan::From { keyword_span, .. } => *keyword_span,
+            ClausePlan::Join { strategy, from_span, boundary } => {
+                if boundary.is_some() {
+                    let len = if strategy.mode() == super::join::JoinLayout::ExplicitCrossJoin { 1 } else { "join".len() };
+                    Span::new(violation.span.end - len, violation.span.end)
+                } else {
+                    *from_span
+                }
+            }
+        };
+        candidates.push((anchor, violation.layout.doc().code));
     }
-    if violation.kind == "clause-start" {
-        return Some(format!("\n{}", " ".repeat(violation.indent)));
-    }
-    if violation.kind == "group" {
-        return super::group::render(text, violation);
-    }
-    if violation.kind == "case" {
-        return super::case::render(text, violation);
-    }
-    if matches!(violation.kind, "subquery" | "query-layout") {
-        let (replacement, changes) = super::subquery::render(text, violation, dialect, track_conditions)?;
-        *nested = changes;
-        return Some(replacement);
-    }
-    if violation.kind == "function-args" {
-        return super::function::render(text, violation);
-    }
-    if violation.kind == "cross-join" {
-        return super::join::render_cross_join(violation);
-    }
-    if violation.kind == "from-join" {
-        return super::join::render_from_join(text, violation);
-    }
-    let body = &text[violation.span.start..violation.span.end];
-    let elements = crate::sql::splitter::split_elements(violation.kind, body);
-    let output = crate::sql::postgresql::dql::clause::render(violation.kind, &elements, violation.expected)?;
+    candidates.sort_unstable();
+    candidates
+}
+
+fn render_list(text: &str, violation: &Violation, output: ClauseOutput) -> String {
     let has_next = violation.span.end < text.len();
     match output {
-        crate::sql::postgresql::dql::clause::ClauseOutput::Exline(lines) => {
-            let padding = " ".repeat(violation.indent + 4);
-            let suffix = if has_next {
-                let indent = violation.next_indent.unwrap_or(violation.indent);
-                format!("\n{}", " ".repeat(indent))
-            } else {
-                String::new()
-            };
-            let content = lines.iter().map(|line| format!("{padding}{line}")).collect::<Vec<_>>().join("\n");
-            Some(format!("\n{content}{suffix}"))
+        ClauseOutput::Exline(lines) => {
+            let padding = violation.indent + 4;
+            let next_indent = violation.next_indent.unwrap_or(violation.indent);
+            let capacity = lines.iter().map(String::len).sum::<usize>() + lines.len() * (1 + padding) + if has_next { 1 + next_indent } else { 0 };
+            let mut rendered = String::with_capacity(capacity);
+            for line in lines {
+                rendered.push('\n');
+                rendered.extend(std::iter::repeat_n(' ', padding));
+                rendered.push_str(&line);
+            }
+            if has_next {
+                rendered.push('\n');
+                rendered.extend(std::iter::repeat_n(' ', next_indent));
+            }
+            rendered
         }
-        crate::sql::postgresql::dql::clause::ClauseOutput::Inline(joined) => {
+        ClauseOutput::Inline(joined) => {
             let suffix = if has_next { " " } else { "" };
-            Some(format!(" {joined}{suffix}"))
+            format!(" {joined}{suffix}")
         }
     }
 }

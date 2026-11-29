@@ -1,22 +1,253 @@
 //! token 规范化：between 括号、大小写、空格、别名、case 括号与 not 改写。
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
+
+use crate::model::RuleDoc;
 use crate::span::Span;
 use crate::sql::lexer::{Kind, Token, tokens};
+use crate::sql::rules::{Changes, TokenMap};
 use crate::sql::splitter;
 
-/// 一条 token 规范化问题。
+#[oh_my_lint_macros::clause_rules(applies_to = "SQL token normalization")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TokenRule {
+    #[rule(
+        code = "lowercase-words",
+        description = "Lowercase keywords and bare identifiers",
+        trigger = "An unquoted SQL word contains uppercase letters.",
+        layout = "Lowercase the word without changing quoted identifiers or string literals.",
+        rationale = "Consistent casing keeps keywords and unquoted names readable without changing their meaning.",
+        before = "select A;",
+        after = "select a;"
+    )]
+    LowercaseWords,
+    #[rule(
+        code = "use-bang-not-equal",
+        description = "Write inequality as !=",
+        trigger = "An inequality operator is written as <>.",
+        layout = "Replace <> with !=.",
+        rationale = "A single spelling makes comparisons easier to scan.",
+        before = "select 1 <> 2;",
+        after = "select 1 != 2;"
+    )]
+    BangNotEqual,
+    #[rule(
+        code = "trim-trailing-whitespace",
+        description = "Remove trailing spaces and tabs",
+        trigger = "A line ends in spaces or tabs.",
+        layout = "Remove the trailing whitespace, keeping the line break.",
+        rationale = "Trailing whitespace creates diffs without changing the visible layout.",
+        before = "select a  \nfrom t;",
+        after = "select a\nfrom t;"
+    )]
+    TrailingWhitespace,
+    #[rule(
+        code = "hug-call-parentheses",
+        description = "Attach opening parentheses to function and type names",
+        trigger = "An opening parenthesis is separated from the preceding function or type name.",
+        layout = "Remove the space before the opening parenthesis.",
+        rationale = "An attached parenthesis distinguishes a call or type modifier from a keyword construct.",
+        before = "select count (*) from t;",
+        after = "select count(*) from t;"
+    )]
+    HugCallParentheses,
+    #[rule(
+        code = "space-keyword-parentheses",
+        description = "Separate keyword constructs and relation names from their parentheses",
+        trigger = "A keyword construct or relation column list has an opening parenthesis without exactly one preceding space on the same line.",
+        layout = "Place one space before the opening parenthesis.",
+        rationale = "The space distinguishes a keyword construct or column list from a function call.",
+        before = "create index i on t(a);",
+        after = "create index i on t (a);"
+    )]
+    SpaceKeywordParentheses,
+    #[rule(
+        code = "space-commas",
+        description = "Attach commas to the preceding item",
+        trigger = "An inline comma has whitespace before it or does not have one space after it.",
+        layout = "Remove whitespace before the comma and use one space after it on the same line.",
+        rationale = "Consistent separators make list boundaries easy to see.",
+        before = "select a ,b;",
+        after = "select a, b;"
+    )]
+    CommaSpacing,
+    #[rule(
+        code = "hug-named-argument-equals",
+        description = "Attach a named argument's equals sign to its name and value",
+        trigger = "A named argument has spaces around its equals sign.",
+        layout = "Remove the spaces around the equals sign.",
+        rationale = "Tight assignment syntax distinguishes named arguments from equality tests.",
+        before = "select f(a = 1);",
+        after = "select f(a=1);"
+    )]
+    NamedArgumentEquals,
+    #[rule(
+        code = "space-binary-operators",
+        description = "Separate binary operators from their operands",
+        trigger = "A binary operator does not have exactly one space on each side on the same line.",
+        layout = "Use one space on each side of the operator.",
+        rationale = "Spaces identify the operator and make both operands easier to read.",
+        before = "select 1+2;",
+        after = "select 1 + 2;"
+    )]
+    BinarySpacing,
+    #[rule(
+        code = "hug-json-operators",
+        description = "Attach JSON extraction operators to their operands",
+        trigger = "A JSON extraction operator (-> or ->>) has whitespace beside it on the same line.",
+        layout = "Remove whitespace between the operator and its operands.",
+        rationale = "The extraction chain reads as one path into the JSON value.",
+        before = "select data ->> 'name';",
+        after = "select data->>'name';"
+    )]
+    JsonOperator,
+    #[rule(
+        code = "hug-unary-sign",
+        description = "Attach a unary sign to its operand",
+        trigger = "A unary plus or minus has whitespace before its operand on the same line.",
+        layout = "Remove the whitespace after the sign.",
+        rationale = "A tight sign distinguishes a unary operation from a binary operation.",
+        before = "select - 1;",
+        after = "select -1;"
+    )]
+    UnarySign,
+    #[rule(
+        code = "omit-redundant-default",
+        description = "Omit syntax that restates a default",
+        trigger = "A clause explicitly states its default behavior, such as ASC, OUTER, NULLS DISTINCT, or a default column option.",
+        layout = "Remove the redundant words and keep nondefault choices explicit.",
+        rationale = "Explicit words should distinguish a choice from the default behavior.",
+        before = "create index i on t (a asc);",
+        after = "create index i on t (a);"
+    )]
+    RedundantDefault,
+    #[rule(
+        code = "order-nulls-after-direction",
+        description = "Put explicit NULL ordering after the sort direction",
+        trigger = "A sort item places NULLS FIRST or NULLS LAST before its sort direction.",
+        layout = "Move the NULL ordering to follow the direction in the token rewrite.",
+        rationale = "The direction describes the main ordering; the NULL position is a qualifier.",
+        before = "select a from t order by a nulls first desc;",
+        after = "select a from t order by a desc nulls first;"
+    )]
+    NullsAfterDirection,
+    #[rule(
+        code = "use-distinct-keyword",
+        description = "Write DISTINCT as a keyword, not a function call",
+        trigger = "SELECT DISTINCT wraps a single simple item in parentheses.",
+        layout = "Remove those parentheses and separate DISTINCT from the item with a space.",
+        rationale = "DISTINCT qualifies the projection rather than calling a function on the item.",
+        before = "select distinct(a) from t;",
+        after = "select distinct a from t;"
+    )]
+    DistinctKeyword,
+    #[rule(
+        code = "use-native-negation",
+        description = "Use the negated predicate spelling",
+        trigger = "NOT precedes a simple equality or IS NULL predicate.",
+        layout = "Write the predicate with != or IS NOT NULL instead.",
+        rationale = "The predicate states the negation directly, without relying on NOT precedence.",
+        before = "select a from t where not b is null;",
+        after = "select a from t where b is not null;"
+    )]
+    NativeNegation,
+    #[rule(
+        code = "cast-typed-literal",
+        description = "Write PostgreSQL typed literals as casts",
+        trigger = "A PostgreSQL date, time, timestamp, or interval literal uses a type prefix.",
+        layout = "Place the type after the literal using ::.",
+        rationale = "A uniform cast spelling makes the value and its type easy to identify.",
+        before = "select date '2020-01-01';",
+        after = "select '2020-01-01'::date;"
+    )]
+    TypedLiteralCast,
+    #[rule(
+        code = "normalize-interval-units",
+        description = "Write interval units in lowercase singular form",
+        trigger = "A PostgreSQL ::interval cast contains a recognized unit that is uppercase, plural, or abbreviated.",
+        layout = "Spell the unit in lowercase singular form, preserving the interval value.",
+        rationale = "One spelling per unit makes durations easy to compare.",
+        before = "select '3S'::interval;",
+        after = "select '3 second'::interval;"
+    )]
+    IntervalUnits,
+    #[rule(
+        code = "canonical-type-name",
+        description = "Use canonical names for equivalent types",
+        trigger = "A type position contains an alias with an established canonical name.",
+        layout = "Use the canonical type name without changing its modifiers.",
+        rationale = "Equivalent columns and casts are easier to recognize when their types use the same names.",
+        before = "select 1::integer;",
+        after = "select 1::int;"
+    )]
+    CanonicalType,
+    #[rule(
+        code = "omit-table-alias-as",
+        description = "Write table aliases without AS",
+        trigger = "A FROM source uses AS before its alias.",
+        layout = "Remove AS and keep the source and alias separated.",
+        rationale = "A bare alias keeps the FROM source concise and distinguishes it from a projection alias.",
+        before = "select a from t as x;",
+        after = "select a from t x;"
+    )]
+    TableAlias,
+    #[rule(
+        code = "add-field-alias-as",
+        description = "Introduce field aliases with AS",
+        trigger = "A SELECT field has a bare alias.",
+        layout = "Insert AS before the alias.",
+        rationale = "AS distinguishes the projection expression from its output name.",
+        before = "select a b;",
+        after = "select a as b;"
+    )]
+    FieldAlias,
+    #[rule(
+        code = "parenthesize-standalone-case",
+        description = "Parenthesize standalone CASE expressions",
+        trigger = "A standalone CASE expression outside function arguments is not already parenthesized.",
+        layout = "Wrap CASE through END in one pair of parentheses.",
+        rationale = "The parentheses mark the boundaries of the expression.",
+        before = "select case when a = 1 then 1 else 0 end as f from t;",
+        after = "select (case when a = 1 then 1 else 0 end) as f from t;"
+    )]
+    CaseParentheses,
+    #[rule(
+        code = "parenthesize-ambiguous-condition",
+        description = "Parenthesize conditions with ambiguous keyword boundaries",
+        trigger = "An unwrapped condition uses BETWEEN or IS [NOT] DISTINCT FROM.",
+        layout = "Wrap the condition in one pair of parentheses.",
+        rationale = "The parentheses distinguish the predicate's AND or FROM from the surrounding condition list or clause.",
+        before = "select a from t where x between 1 and 2;",
+        after = "select a from t where (x between 1 and 2);"
+    )]
+    ConditionParentheses,
+}
+
+/// A token normalization issue in the original text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Issue {
     pub span: Span,
     pub message: String,
+    pub(crate) rule: &'static RuleDoc,
 }
 
-/// 一次 token 规范化编辑。
-#[derive(Clone, Debug)]
+/// One candidate replacement in the current text.
 struct Edit {
     span: Span,
-    replacement: String,
+    replacement: Cow<'static, str>,
+    rule: TokenRule,
     message: &'static str,
+}
+
+impl Edit {
+    fn new(span: Span, replacement: impl Into<Cow<'static, str>>, rule: TokenRule, message: &'static str) -> Self {
+        Self { span, replacement: replacement.into(), rule, message }
+    }
+
+    fn issue(&self) -> Issue {
+        Issue { span: self.span, message: self.message.to_owned(), rule: self.rule.doc() }
+    }
 }
 
 /// 需要加括号的条件区间。
@@ -26,34 +257,37 @@ struct Wrap {
     end: usize,
 }
 
-/// 报告全部 token 规范化问题。
+/// Report all token normalization issues in producer order.
+#[cfg(test)]
 pub fn issues(sql: &str) -> Vec<Issue> {
-    edits(sql).into_iter().map(|edit| Issue { span: edit.span, message: edit.message.to_owned() }).collect()
+    edits(sql, &tokens(sql)).iter().map(Edit::issue).collect()
 }
 
-/// 应用全部 token 规范化编辑。
+/// Report the applied subset of the original token issues in producer order.
+pub(crate) fn issues_applied(original: &str, rendered: &str) -> Vec<Issue> {
+    let mut found = Vec::new();
+    visit_applied(original, rendered, |index, edit| found.push((index, edit.issue())));
+    found.sort_unstable_by_key(|(index, _)| *index);
+    found.into_iter().map(|(_, issue)| issue).collect()
+}
+
+/// Apply token normalization to a fixed point.
 pub fn normalize(sql: &str) -> String {
     let mut current = sql.to_owned();
     for _ in 0..32 {
-        let found = edits(&current);
-        if found.is_empty() {
-            break;
-        }
-        let mut ordered = found;
-        ordered.sort_by(|left, right| right.span.start.cmp(&left.span.start).then(right.span.end.cmp(&left.span.end)));
+        let mut found = edits(&current, &tokens(&current));
+        found.sort_by_key(|edit| Reverse(edit.span));
         let mut changed = false;
         let mut boundary = usize::MAX;
-        for edit in ordered {
+        for edit in &found {
             if edit.span.end > boundary || edit.span.end > current.len() {
                 continue;
             }
-            if current.get(edit.span.start..edit.span.end) == Some(edit.replacement.as_str()) {
-                boundary = edit.span.start;
-                continue;
-            }
-            current.replace_range(edit.span.start..edit.span.end, &edit.replacement);
             boundary = edit.span.start;
-            changed = true;
+            if current.get(edit.span.start..edit.span.end) != Some(edit.replacement.as_ref()) {
+                current.replace_range(edit.span.start..edit.span.end, &edit.replacement);
+                changed = true;
+            }
         }
         if !changed {
             break;
@@ -62,46 +296,153 @@ pub fn normalize(sql: &str) -> String {
     current
 }
 
-/// 收集当前文本上的全部编辑。
-fn edits(sql: &str) -> Vec<Edit> {
+/// Record original candidates whose effects are still present after rendering.
+pub(crate) fn changes(original: &str, rendered: &str, trace: &mut Changes) {
+    if trace.enabled() {
+        visit_applied(original, rendered, |_, edit| trace.record(edit.span, edit.rule.doc()));
+    }
+}
+
+fn visit_applied(original: &str, rendered: &str, mut visit: impl FnMut(usize, &Edit)) {
+    if original == rendered {
+        return;
+    }
+    let source = tokens(original);
+    let candidates = edits(original, &source);
+    if candidates.is_empty() {
+        return;
+    }
+    let map = TokenMap::from_tokens(original, rendered, source);
+    let mut order: Vec<_> = (0..candidates.len()).collect();
+    order.sort_unstable_by_key(|&index| (Reverse(candidates[index].span), index));
+    let mut boundary = original.len();
+    for index in order {
+        let edit = &candidates[index];
+        // A stable word can keep its new casing even when another edit rewrites the
+        // surrounding syntax. Removed or renamed words do not qualify.
+        if edit.rule == TokenRule::LowercaseWords
+            && let Some(span) = map.span(edit.span)
+        {
+            if &rendered[span.start..span.end] == edit.replacement.as_ref() {
+                visit(index, edit);
+            }
+            continue;
+        }
+        if edit.span.end <= boundary && edit_persisted(edit, original, rendered, &map) {
+            visit(index, edit);
+            boundary = edit.span.start;
+        }
+    }
+}
+
+fn edit_persisted(edit: &Edit, original: &str, rendered: &str, map: &TokenMap<'_>) -> bool {
+    let old = &original[edit.span.start..edit.span.end];
+    let replacement = edit.replacement.as_ref();
+    if old == replacement {
+        return false;
+    }
+    if edit.rule == TokenRule::TrailingWhitespace {
+        return trailing_space_removed(edit.span, original, rendered, map);
+    }
+    if old.trim().is_empty() && replacement.trim().is_empty() {
+        return map.gap(edit.span).is_some_and(|gap| &rendered[gap.start..gap.end] == replacement);
+    }
+    let match_case = edit.rule == TokenRule::LowercaseWords;
+    let Some((before, after)) = map.interior(edit.span) else {
+        return false;
+    };
+    let left = &original[before.start..edit.span.start];
+    let right = &original[edit.span.end..before.end];
+    let rendered = &rendered[after.start..after.end];
+    if matches_replacement(rendered, left, replacement, right) {
+        return true;
+    }
+    // Layout may change whitespace around a lexical edit. Match complete tokens,
+    // preserving quoted content. A neighboring edit may remove context on either side.
+    let actual = non_whitespace_tokens(rendered);
+    if replacement.is_empty() {
+        return actual.clone().next().is_none() || non_whitespace_tokens(old).all(|removed| actual.clone().all(|token| !same_token(removed, token, false)));
+    }
+    let expected = non_whitespace_tokens(replacement);
+    if same_tokens(non_whitespace_tokens(left).chain(expected.clone()).chain(non_whitespace_tokens(right)), actual.clone(), match_case) {
+        return true;
+    }
+    // If nearby tokens were rewritten too, accept only when the replacement occupies
+    // the entire anchored window (e.g. INTEGER NULL becomes int).
+    !match_case && same_tokens(expected, actual, false)
+}
+
+fn matches_replacement(rendered: &str, left: &str, replacement: &str, right: &str) -> bool {
+    rendered.strip_prefix(left).and_then(|tail| tail.strip_prefix(replacement)) == Some(right)
+}
+
+fn trailing_space_removed(span: Span, original: &str, rendered: &str, map: &TokenMap<'_>) -> bool {
+    let whole_gap = Span::new(original[..span.start].trim_end().len(), original.len() - original[span.end..].trim_start().len());
+    let Some(after) = map.gap(whole_gap) else {
+        // Whitespace inside a comment or literal is not an inter-token gap.
+        return map
+            .interior(span)
+            .is_some_and(|(before, after)| matches_replacement(&rendered[after.start..after.end], &original[before.start..span.start], "", &original[span.end..before.end]));
+    };
+    let before = &original[whole_gap.start..whole_gap.end];
+    let after = &rendered[after.start..after.end];
+    let line_breaks = |text: &str| text.bytes().filter(|&byte| byte == b'\n').count();
+    if !after.trim().is_empty() || line_breaks(before) != line_breaks(after) {
+        return false;
+    }
+    let line = line_breaks(&original[whole_gap.start..span.start]);
+    after.split('\n').nth(line).is_some_and(|text| !matches!(text.as_bytes().last(), Some(b' ' | b'\t')))
+}
+
+fn non_whitespace_tokens(text: &str) -> impl Iterator<Item = Token<'_>> + Clone {
+    let found = if text.trim().is_empty() { Vec::new() } else { tokens(text) };
+    found.into_iter().filter(|token| token.kind != Kind::Whitespace)
+}
+
+fn same_tokens<'a, 'b>(mut expected: impl Iterator<Item = Token<'a>>, mut actual: impl Iterator<Item = Token<'b>>, match_case: bool) -> bool {
+    expected.all(|expected| actual.next().is_some_and(|actual| same_token(expected, actual, match_case))) && actual.next().is_none()
+}
+
+fn same_token(left: Token<'_>, right: Token<'_>, match_case: bool) -> bool {
+    left.kind == right.kind
+        && if left.kind == Kind::Word && !match_case {
+            left.text.eq_ignore_ascii_case(right.text)
+        } else {
+            left.text == right.text
+        }
+}
+
+/// Collect the edits currently proposed by each token rule.
+fn edits(sql: &str, tokens: &[Token]) -> Vec<Edit> {
     let mut edits = Vec::new();
     for wrap in condition_wraps(sql) {
-        edits.push(Edit {
-            span: Span::empty(wrap.start),
-            replacement: "(".to_owned(),
-            message: "ambiguous condition should be parenthesized",
-        });
-        edits.push(Edit {
-            span: Span::empty(wrap.end),
-            replacement: ")".to_owned(),
-            message: "ambiguous condition should be parenthesized",
-        });
+        edits.push(Edit::new(Span::empty(wrap.start), "(", TokenRule::ConditionParentheses, "ambiguous condition should be parenthesized"));
+        edits.push(Edit::new(Span::empty(wrap.end), ")", TokenRule::ConditionParentheses, "ambiguous condition should be parenthesized"));
     }
-    let tokens = tokens(sql);
-    lowercase_edits(&tokens, &mut edits);
-    symbol_edits(&tokens, sql, &mut edits);
-    spacing_edits(&tokens, sql, &mut edits);
-    keyword_edits(&tokens, sql, &mut edits);
-    default_form_edits(&tokens, sql, &mut edits);
+    lowercase_edits(tokens, &mut edits);
+    symbol_edits(tokens, sql, &mut edits);
+    spacing_edits(tokens, sql, &mut edits);
+    keyword_edits(tokens, sql, &mut edits);
+    default_form_edits(tokens, sql, &mut edits);
     if crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Postgres {
-        typed_literal_edits(&tokens, sql, &mut edits);
-        interval_cast_edits(&tokens, &mut edits);
+        typed_literal_edits(tokens, sql, &mut edits);
+        interval_cast_edits(tokens, &mut edits);
     }
-    type_alias_edits(&tokens, sql, &mut edits);
+    type_alias_edits(tokens, sql, &mut edits);
     alias_edits(sql, &mut edits);
     case_paren_edits(sql, &mut edits);
     edits
 }
 
-/// 关键字与裸标识符小写；`<>` 改写为 `!=`；去行尾空白。
+/// Lowercase unquoted words, preserving quoted text.
 fn lowercase_edits(tokens: &[Token], edits: &mut Vec<Edit>) {
     for token in tokens {
-        if token.kind != Kind::Word {
+        if token.kind != Kind::Word || !token.text.bytes().any(|byte| byte.is_ascii_uppercase() || !byte.is_ascii()) {
             continue;
         }
         let lower = token.text.to_lowercase();
         if lower != token.text {
-            edits.push(Edit { span: span(token), replacement: lower, message: "keywords and bare identifiers should be lowercase" });
+            edits.push(Edit::new(span(token), lower, TokenRule::LowercaseWords, "keywords and bare identifiers should be lowercase"));
         }
     }
 }
@@ -109,7 +450,7 @@ fn lowercase_edits(tokens: &[Token], edits: &mut Vec<Edit>) {
 fn symbol_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
     for token in tokens {
         if token.kind == Kind::Punct && token.text == "<>" {
-            edits.push(Edit { span: span(token), replacement: "!=".to_owned(), message: "use != instead of <>" });
+            edits.push(Edit::new(span(token), "!=", TokenRule::BangNotEqual, "use != instead of <>"));
         }
     }
     let bytes = sql.as_bytes();
@@ -124,7 +465,7 @@ fn symbol_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
             end -= 1;
         }
         if end < index {
-            edits.push(Edit { span: Span::new(end, index), replacement: String::new(), message: "remove trailing whitespace" });
+            edits.push(Edit::new(Span::new(end, index), "", TokenRule::TrailingWhitespace, "remove trailing whitespace"));
         }
         if index < bytes.len() {
             index += 1;
@@ -150,25 +491,19 @@ fn spacing_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 if word_is(name, "distinct") && previous_non_ws(tokens, previous).is_some_and(|before| word_is(&tokens[before], "select")) {
                     continue;
                 }
-                push_gap(
-                    edits,
-                    sql,
-                    token_end(name),
-                    token.start,
-                    if hug { "" } else { " " },
-                    if hug {
-                        "function call should hug its parentheses"
-                    } else {
-                        "keyword construct should keep one space before its parentheses"
-                    },
-                );
+                let (replacement, rule, message) = if hug {
+                    ("", TokenRule::HugCallParentheses, "function call should hug its parentheses")
+                } else {
+                    (" ", TokenRule::SpaceKeywordParentheses, "keyword construct should keep one space before its parentheses")
+                };
+                push_gap(edits, sql, token_end(name), token.start, replacement, rule, message);
             }
             "," => {
                 if let Some(previous) = previous_non_ws(tokens, index) {
-                    push_gap(edits, sql, token_end(&tokens[previous]), token.start, "", "no space before comma");
+                    push_gap(edits, sql, token_end(&tokens[previous]), token.start, "", TokenRule::CommaSpacing, "no space before comma");
                 }
                 if let Some(next) = next_non_ws(tokens, index) {
-                    push_gap(edits, sql, token_end(token), tokens[next].start, " ", "one space after comma");
+                    push_gap(edits, sql, token_end(token), tokens[next].start, " ", TokenRule::CommaSpacing, "one space after comma");
                 }
             }
             "=" => {
@@ -177,10 +512,18 @@ fn spacing_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 }
                 if named_argument(tokens, index) {
                     if let Some(previous) = previous_non_ws(tokens, index) {
-                        push_gap(edits, sql, token_end(&tokens[previous]), token.start, "", "named argument equals should hug");
+                        push_gap(
+                            edits,
+                            sql,
+                            token_end(&tokens[previous]),
+                            token.start,
+                            "",
+                            TokenRule::NamedArgumentEquals,
+                            "named argument equals should hug",
+                        );
                     }
                     if let Some(next) = next_non_ws(tokens, index) {
-                        push_gap(edits, sql, token_end(token), tokens[next].start, "", "named argument equals should hug");
+                        push_gap(edits, sql, token_end(token), tokens[next].start, "", TokenRule::NamedArgumentEquals, "named argument equals should hug");
                     }
                 } else {
                     binary_gap(tokens, index, sql, edits);
@@ -196,10 +539,26 @@ fn spacing_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                     continue;
                 }
                 if let Some(previous) = previous_non_ws(tokens, index) {
-                    push_gap(edits, sql, token_end(&tokens[previous]), token.start, "", "JSON operator should hug its left operand");
+                    push_gap(
+                        edits,
+                        sql,
+                        token_end(&tokens[previous]),
+                        token.start,
+                        "",
+                        TokenRule::JsonOperator,
+                        "JSON operator should hug its left operand",
+                    );
                 }
                 if let Some(next) = next_non_ws(tokens, index) {
-                    push_gap(edits, sql, token_end(token), tokens[next].start, "", "JSON operator should hug its right operand");
+                    push_gap(
+                        edits,
+                        sql,
+                        token_end(token),
+                        tokens[next].start,
+                        "",
+                        TokenRule::JsonOperator,
+                        "JSON operator should hug its right operand",
+                    );
                 }
             }
             "+" | "-" => {
@@ -208,7 +567,7 @@ fn spacing_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 }
                 if is_unary(tokens, index) {
                     if let Some(next) = next_non_ws(tokens, index) {
-                        push_gap(edits, sql, token_end(token), tokens[next].start, "", "no space after unary sign");
+                        push_gap(edits, sql, token_end(token), tokens[next].start, "", TokenRule::UnarySign, "no space after unary sign");
                     }
                 } else {
                     binary_gap(tokens, index, sql, edits);
@@ -254,10 +613,10 @@ fn operator_definition(tokens: &[Token], index: usize) -> bool {
 fn binary_gap(tokens: &[Token], index: usize, sql: &str, edits: &mut Vec<Edit>) {
     let token = &tokens[index];
     if let Some(previous) = previous_non_ws(tokens, index) {
-        push_gap(edits, sql, token_end(&tokens[previous]), token.start, " ", "one space around binary operator");
+        push_gap(edits, sql, token_end(&tokens[previous]), token.start, " ", TokenRule::BinarySpacing, "one space around binary operator");
     }
     if let Some(next) = next_non_ws(tokens, index) {
-        push_gap(edits, sql, token_end(token), tokens[next].start, " ", "one space around binary operator");
+        push_gap(edits, sql, token_end(token), tokens[next].start, " ", TokenRule::BinarySpacing, "one space around binary operator");
     }
 }
 
@@ -309,7 +668,7 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 if let Some(previous) = previous_non_ws(tokens, index) {
                     let before = &tokens[previous];
                     if before.kind == Kind::Word && matches!(before.text.to_ascii_lowercase().as_str(), "left" | "right" | "full") {
-                        push_gap(edits, sql, token_end(before), token_end(token), "", "left outer join should be left join");
+                        push_gap(edits, sql, token_end(before), token_end(token), "", TokenRule::RedundantDefault, "left outer join should be left join");
                     }
                 }
             }
@@ -320,7 +679,7 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 if matches!(tokens[previous].text, "=" | "=>") {
                     continue;
                 }
-                push_gap(edits, sql, token_end(&tokens[previous]), token_end(token), "", "explicit asc is redundant");
+                push_gap(edits, sql, token_end(&tokens[previous]), token_end(token), "", TokenRule::RedundantDefault, "explicit asc is redundant");
             }
             "nulls" => {
                 let Some(which) = next_non_ws(tokens, index) else {
@@ -335,7 +694,15 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                     if let Some(previous) = previous_non_ws(tokens, index)
                         && !word_is(&tokens[previous], "not")
                     {
-                        push_gap(edits, sql, token_end(&tokens[previous]), token_end(candidate), "", "nulls distinct is the default");
+                        push_gap(
+                            edits,
+                            sql,
+                            token_end(&tokens[previous]),
+                            token_end(candidate),
+                            "",
+                            TokenRule::RedundantDefault,
+                            "nulls distinct is the default",
+                        );
                     }
                     continue;
                 }
@@ -350,7 +717,15 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 };
                 if default_suffix {
                     if let Some(previous) = previous {
-                        push_gap(edits, sql, token_end(&tokens[previous]), token_end(candidate), "", "default nulls ordering is redundant");
+                        push_gap(
+                            edits,
+                            sql,
+                            token_end(&tokens[previous]),
+                            token_end(candidate),
+                            "",
+                            TokenRule::RedundantDefault,
+                            "default nulls ordering is redundant",
+                        );
                     }
                     continue;
                 }
@@ -365,11 +740,12 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 if gap.contains('\n') {
                     continue;
                 }
-                edits.push(Edit {
-                    span: Span::new(token.start, token_end(direction_token)),
-                    replacement: format!("{} nulls {}", direction_token.text.to_ascii_lowercase(), candidate.text.to_ascii_lowercase()),
-                    message: "nulls first/last goes after the direction",
-                });
+                edits.push(Edit::new(
+                    Span::new(token.start, token_end(direction_token)),
+                    format!("{} nulls {}", direction_token.text.to_ascii_lowercase(), candidate.text.to_ascii_lowercase()),
+                    TokenRule::NullsAfterDirection,
+                    "nulls first/last goes after the direction",
+                ));
             }
             "distinct" => {
                 if !previous_non_ws(tokens, index).is_some_and(|previous| word_is(&tokens[previous], "select")) {
@@ -392,11 +768,12 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                 if gap.contains('\n') {
                     continue;
                 }
-                edits.push(Edit {
-                    span: Span::new(token_end(token), token_end(&tokens[close])),
-                    replacement: format!(" {}", inner[0].text),
-                    message: "distinct is a keyword, not a function",
-                });
+                edits.push(Edit::new(
+                    Span::new(token_end(token), token_end(&tokens[close])),
+                    format!(" {}", inner[0].text),
+                    TokenRule::DistinctKeyword,
+                    "distinct is a keyword, not a function",
+                ));
             }
             "not" => {
                 let Some(first) = next_non_ws(tokens, index) else {
@@ -413,11 +790,12 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                         continue;
                     };
                     if tokens[null_token].kind == Kind::Word && tokens[null_token].text.eq_ignore_ascii_case("null") {
-                        edits.push(Edit {
-                            span: Span::new(token.start, token_end(&tokens[null_token])),
-                            replacement: format!("{} is not null", &sql[tokens[first].start..ident_end]),
-                            message: "use is not null instead of not ... is null",
-                        });
+                        edits.push(Edit::new(
+                            Span::new(token.start, token_end(&tokens[null_token])),
+                            format!("{} is not null", &sql[tokens[first].start..ident_end]),
+                            TokenRule::NativeNegation,
+                            "use is not null instead of not ... is null",
+                        ));
                     }
                 } else if tokens[after].kind == Kind::Punct && tokens[after].text == "=" {
                     let Some(rhs) = next_non_ws(tokens, after) else {
@@ -431,11 +809,12 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                     };
                     let followed_by_call = next_non_ws(tokens, rhs).is_some_and(|next| tokens[next].kind == Kind::Punct && tokens[next].text == "(");
                     if simple && !followed_by_call {
-                        edits.push(Edit {
-                            span: Span::new(token.start, token_end(rhs_token)),
-                            replacement: format!("{} != {}", &sql[tokens[first].start..ident_end], &sql[rhs_token.start..token_end(rhs_token)]),
-                            message: "use != instead of not ... = ...",
-                        });
+                        edits.push(Edit::new(
+                            Span::new(token.start, token_end(rhs_token)),
+                            format!("{} != {}", &sql[tokens[first].start..ident_end], &sql[rhs_token.start..token_end(rhs_token)]),
+                            TokenRule::NativeNegation,
+                            "use != instead of not ... = ...",
+                        ));
                     }
                 }
             }
@@ -902,7 +1281,7 @@ fn remove_phrase(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>, first: usiz
     let Some(previous) = previous_non_ws(tokens, first) else {
         return;
     };
-    push_gap(edits, sql, token_end(&tokens[previous]), token_end(&tokens[last]), "", message);
+    push_gap(edits, sql, token_end(&tokens[previous]), token_end(&tokens[last]), "", TokenRule::RedundantDefault, message);
 }
 
 fn ctas_with_data(tokens: &[Token], flavors: &[(Span, StatementFlavor)], with_index: usize, data_index: usize) -> bool {
@@ -1028,16 +1407,14 @@ fn typed_literal_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
             continue;
         }
         let string = &tokens[string_index];
-        let body = if type_name.starts_with("interval") {
-            normalize_interval_literal(string.text).unwrap_or_else(|| string.text.to_owned())
-        } else {
-            string.text.to_owned()
-        };
-        edits.push(Edit {
-            span: Span::new(tokens[index].start, token_end(string)),
-            replacement: format!("{body}::{type_name}"),
-            message: "postgres typed literal should use a cast",
-        });
+        let normalized = if type_name.starts_with("interval") { normalize_interval_literal(string.text) } else { None };
+        let body = normalized.as_deref().unwrap_or(string.text);
+        edits.push(Edit::new(
+            Span::new(tokens[index].start, token_end(string)),
+            format!("{body}::{type_name}"),
+            TokenRule::TypedLiteralCast,
+            "postgres typed literal should use a cast",
+        ));
         index = string_index + 1;
     }
 }
@@ -1116,7 +1493,7 @@ fn interval_cast_edits(tokens: &[Token], edits: &mut Vec<Edit>) {
         let Some(normalized) = normalize_interval_literal(token.text) else {
             continue;
         };
-        edits.push(Edit { span: span(token), replacement: normalized, message: "interval units should be lowercase singular" });
+        edits.push(Edit::new(span(token), normalized, TokenRule::IntervalUnits, "interval units should be lowercase singular"));
     }
 }
 
@@ -1235,11 +1612,12 @@ fn type_alias_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
             index += 1;
             continue;
         }
-        edits.push(Edit {
-            span: Span::new(tokens[index].start, token_end(&tokens[last])),
+        edits.push(Edit::new(
+            Span::new(tokens[index].start, token_end(&tokens[last])),
             replacement,
-            message: "use the canonical type name",
-        });
+            TokenRule::CanonicalType,
+            "use the canonical type name",
+        ));
         index = last + 1;
     }
 }
@@ -1517,11 +1895,12 @@ fn table_alias_edits(body: &str, sql: &str, base: usize, edits: &mut Vec<Edit>) 
                 if gap.contains('\n') {
                     continue;
                 }
-                edits.push(Edit {
-                    span: Span::new(base + token_end(before), base + token_end(token)),
-                    replacement: String::new(),
-                    message: "table alias should not use as",
-                });
+                edits.push(Edit::new(
+                    Span::new(base + token_end(before), base + token_end(token)),
+                    "",
+                    TokenRule::TableAlias,
+                    "table alias should not use as",
+                ));
             }
             _ => {}
         }
@@ -1590,11 +1969,7 @@ fn field_alias_edits(body: &str, sql: &str, base: usize, edits: &mut Vec<Edit>) 
             continue;
         }
         let _ = sql;
-        edits.push(Edit {
-            span: Span::empty(base + element.start + last.start),
-            replacement: "as ".to_owned(),
-            message: "field alias needs as",
-        });
+        edits.push(Edit::new(Span::empty(base + element.start + last.start), "as ", TokenRule::FieldAlias, "field alias needs as"));
     }
 }
 
@@ -1611,20 +1986,12 @@ fn case_paren_edits(sql: &str, edits: &mut Vec<Edit>) {
         if before.ends_with('(') && after.starts_with(')') {
             continue;
         }
-        edits.push(Edit {
-            span: Span::empty(case.start),
-            replacement: "(".to_owned(),
-            message: "standalone case should be parenthesized",
-        });
-        edits.push(Edit {
-            span: Span::empty(case.end),
-            replacement: ")".to_owned(),
-            message: "standalone case should be parenthesized",
-        });
+        edits.push(Edit::new(Span::empty(case.start), "(", TokenRule::CaseParentheses, "standalone case should be parenthesized"));
+        edits.push(Edit::new(Span::empty(case.end), ")", TokenRule::CaseParentheses, "standalone case should be parenthesized"));
     }
 }
 
-fn push_gap(edits: &mut Vec<Edit>, sql: &str, start: usize, end: usize, replacement: &str, message: &'static str) {
+fn push_gap(edits: &mut Vec<Edit>, sql: &str, start: usize, end: usize, replacement: &'static str, rule: TokenRule, message: &'static str) {
     if start > end || end > sql.len() {
         return;
     }
@@ -1632,7 +1999,7 @@ fn push_gap(edits: &mut Vec<Edit>, sql: &str, start: usize, end: usize, replacem
     if gap.contains('\n') || gap == replacement {
         return;
     }
-    edits.push(Edit { span: Span::new(start, end), replacement: replacement.to_owned(), message });
+    edits.push(Edit::new(Span::new(start, end), replacement, rule, message));
 }
 
 fn span(token: &Token) -> Span {
@@ -1935,6 +2302,10 @@ fn is_word(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{TokenRule, changes};
+    use crate::span::Span;
+    use crate::sql::rules::Changes;
+
     fn normalized(sql: &str) -> String {
         crate::sql::token::normalize(sql)
     }
@@ -1943,6 +2314,82 @@ mod tests {
         let fixed = normalized(sql);
         assert_eq!(fixed, expected);
         assert_eq!(normalized(&fixed), fixed);
+    }
+
+    fn traced(original: &str, rendered: &str) -> Vec<(&'static str, Span)> {
+        let mut trace = Changes::new(true);
+        changes(original, rendered, &mut trace);
+        trace.into_entries().map(|change| (change.doc.code, change.span)).collect()
+    }
+
+    #[test]
+    fn token_catalog_examples_match_the_edit_producers() {
+        for doc in TokenRule::DOCS {
+            assert!(super::issues(doc.before).iter().any(|issue| issue.rule == doc), "{}", doc.code);
+            if doc == TokenRule::NullsAfterDirection.doc() {
+                // This describes the edit itself; an overlapping default omission takes precedence.
+                assert!(
+                    super::edits(doc.before, &super::tokens(doc.before))
+                        .iter()
+                        .any(|edit| { edit.rule.doc() == doc && format!("{}{}{}", &doc.before[..edit.span.start], edit.replacement, &doc.before[edit.span.end..]) == doc.after })
+                );
+            } else {
+                assert_fixed(doc.before, doc.after);
+                assert!(traced(doc.before, doc.after).iter().any(|&(code, _)| code == doc.code), "{}", doc.code);
+            }
+        }
+    }
+
+    #[test]
+    fn token_trace_keeps_only_lasting_gaps() {
+        let original = "UPDATE t SET a    =1, wider =2;";
+        let rendered = "update t\nset\n    a    = 1,\n    wider = 2;";
+        let fixed_gaps: Vec<_> = traced(original, rendered)
+            .into_iter()
+            .filter_map(|(code, span)| (code == TokenRule::BinarySpacing.code()).then_some(span))
+            .collect();
+        let first = original.find("=1").unwrap() + 1;
+        let last = original.find("=2").unwrap() + 1;
+        assert_eq!(fixed_gaps, [Span::empty(last), Span::empty(first)]);
+
+        let original = "SELECT f  (1);";
+        let rendered = "select f  (1);";
+        assert_eq!(traced(original, rendered), [(TokenRule::LowercaseWords.code(), Span::new(0, 6))]);
+    }
+
+    #[test]
+    fn token_trace_prefers_lasting_semantic_edits_to_shadowed_edits() {
+        let original = "create table t (a INTEGER NULL);";
+        let rendered = "create table t (a int);";
+        let start = original.find("INTEGER").unwrap();
+        let end = original.find(')').unwrap();
+        assert_eq!(
+            traced(original, rendered),
+            [
+                (TokenRule::RedundantDefault.code(), Span::new(start + "INTEGER".len(), end)),
+                (TokenRule::CanonicalType.code(), Span::new(start, start + "INTEGER".len()))
+            ]
+        );
+
+        let original = "select 1 where not a=1;";
+        let rendered = "select 1 where a != 1;";
+        assert_eq!(
+            traced(original, rendered),
+            [(TokenRule::NativeNegation.code(), Span::new(original.find("not").unwrap(), original.len() - 1))]
+        );
+
+        let original = "select 1 where not A=1;";
+        let rendered = "select 1 where a != 1;";
+        let messages: Vec<_> = super::issues_applied(original, rendered).into_iter().map(|issue| issue.message).collect();
+        assert_eq!(messages, ["keywords and bare identifiers should be lowercase", "use != instead of not ... = ..."]);
+    }
+
+    #[test]
+    fn token_trace_is_empty_for_disabled_or_unchanged_edits() {
+        let mut trace = Changes::new(false);
+        changes("SELECT 1;", "select 1;", &mut trace);
+        assert!(trace.into_entries().next().is_none());
+        assert!(traced("SELECT 1;", "SELECT 1;").is_empty());
     }
 
     #[test]
@@ -2012,6 +2459,11 @@ mod tests {
     fn reports_issues_once() {
         let issues = crate::sql::token::issues("select a from t where x between 1 and 2");
         assert_eq!(issues.len(), 2);
+        assert!(
+            issues
+                .iter()
+                .all(|issue| issue.rule == TokenRule::ConditionParentheses.doc() && issue.message == "ambiguous condition should be parenthesized")
+        );
     }
 
     #[test]

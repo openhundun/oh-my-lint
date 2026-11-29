@@ -3,7 +3,7 @@
 use crate::span::Span;
 use crate::sql::core::lexer::{self, Kind};
 use crate::sql::core::splitter::{self, Connector, Element};
-use crate::sql::postgresql::dql::checker::Violation;
+use crate::sql::postgresql::dql::checker::{ClausePlan, Violation};
 use crate::sql::postgresql::dql::clause::{Mode, connector_word};
 use crate::sql::postgresql::dql::util::trailing_indent;
 
@@ -113,6 +113,10 @@ fn outer_span(body: &str) -> Option<(usize, usize)> {
 }
 
 impl ConditionBody<'_> {
+    pub(crate) fn strategy(&self) -> ConditionStrategy {
+        strategy(&self.elements)
+    }
+
     /// 用指定版式检查已解析的条件，不重新选择策略。
     pub(crate) fn layout_ok(&self, body: &str, expected: Mode, indent: usize) -> bool {
         match expected {
@@ -151,27 +155,18 @@ impl ConditionBody<'_> {
 
 impl ConditionLayout {
     /// 判定非空的条件列表；正文从关键字末尾开始，`next_indent` 可覆盖正文尾部缩进。
-    pub(super) fn plan(kind: &'static str, body: &str, condition: ConditionBody<'_>, keyword_span: Span, indent: usize, next_indent: Option<usize>) -> Option<Violation> {
-        let strategy = ConditionStrategy::select(&condition.elements);
+    pub(super) fn plan(body: &str, condition: ConditionBody<'_>, keyword_span: Span, indent: usize, next_indent: Option<usize>) -> Option<Violation> {
+        let strategy = condition.strategy();
         let expected = strategy.mode();
         if condition.layout_ok(body, expected, indent) {
             return None;
         }
-        let detail = match (expected, condition.outer.is_some()) {
-            (Mode::Break, false) => "should be wrapped",
-            (Mode::Break, true) => "condition block is not aligned",
-            (Mode::Inline, true) => "should not be wrapped",
-            (Mode::Inline, false) => "should be inline",
-        };
         Some(Violation {
-            kind,
-            element_count: condition.elements.len(),
             expected,
             span: Span::new(keyword_span.end, keyword_span.end + body.len()),
             indent,
             next_indent: next_indent.or_else(|| trailing_indent(body)),
-            message: format!("{kind} {detail}"),
-            condition: Some(Self { strategy, keyword_span, elements: condition.elements }),
+            layout: ClausePlan::Condition(Self { strategy, keyword_span, elements: condition.elements }),
         })
     }
 
@@ -217,7 +212,11 @@ impl ConditionLayout {
 }
 
 pub(crate) fn mode(elements: &[Element]) -> Mode {
-    ConditionStrategy::select(elements).mode()
+    strategy(elements).mode()
+}
+
+pub(crate) fn strategy(elements: &[Element]) -> ConditionStrategy {
+    ConditionStrategy::select(elements)
 }
 
 /// 条件列表的锚点与逐条件行；首条件沿用整条链的连接词，避免 `1 = 0 and a or b`。

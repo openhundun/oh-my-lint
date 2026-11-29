@@ -1,12 +1,15 @@
-//! `comment on table/column` 块：去除夹注并对齐 `is`。
+//! File-level comment removal and whitespace cleanup.
 
+use super::FileRule;
 use crate::span::Span;
 use crate::sql::lexer::{self, Kind};
 use crate::sql::parse::{Dialect, classify_one};
+use crate::sql::rules::Changes;
 use crate::sql::splitter;
+use crate::sql::token::TokenRule;
 
 /// 去掉语句前后的一切 `--` / `/* */` 注释；无法解析的语句正文原样保留。
-pub(crate) fn strip_comments(text: &str, dialect: Dialect) -> String {
+pub(crate) fn strip_comments_traced(text: &str, dialect: Dialect, changes: &mut Changes) -> String {
     let protected = protected_ranges(text, dialect);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for token in lexer::tokens(text) {
@@ -20,7 +23,7 @@ pub(crate) fn strip_comments(text: &str, dialect: Dialect) -> String {
         let (start, end) = comment_line(text, token.start, end);
         edits.push((start, end, String::new()));
     }
-    apply(text, edits)
+    apply(text, edits, changes, FileRule::RemoveSqlComments.doc())
 }
 
 fn protected_ranges(text: &str, dialect: Dialect) -> Vec<Span> {
@@ -31,7 +34,7 @@ fn protected_ranges(text: &str, dialect: Dialect) -> Vec<Span> {
 }
 
 /// 去掉可解析语句行尾的空白；无法解析的语句整行保持原样。
-pub(crate) fn trim_trailing_spaces(text: &str, dialect: Dialect) -> String {
+pub(crate) fn trim_trailing_spaces_traced(text: &str, dialect: Dialect, changes: &mut Changes) -> String {
     let protected = protected_ranges(text, dialect);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut start = 0;
@@ -45,7 +48,7 @@ pub(crate) fn trim_trailing_spaces(text: &str, dialect: Dialect) -> String {
         }
         start = end;
     }
-    apply(text, edits)
+    apply(text, edits, changes, TokenRule::TrailingWhitespace.doc())
 }
 
 /// 独占一行的注释连行一起删；行尾注释只删注释本身。
@@ -62,7 +65,7 @@ fn comment_line(text: &str, start: usize, end: usize) -> (usize, usize) {
 }
 
 /// 语句之间最多保留一行空行；语句内部不动。
-pub(crate) fn collapse_blank_lines(text: &str) -> String {
+pub(crate) fn collapse_blank_lines_traced(text: &str, changes: &mut Changes) -> String {
     let spans = splitter::statements(text);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut cursor = 0;
@@ -75,20 +78,20 @@ pub(crate) fn collapse_blank_lines(text: &str) -> String {
         cursor = span.end;
     }
     let gap = &text[cursor..];
-    let collapsed = collapse_gap(gap);
+    let collapsed = finish(collapse_gap(gap));
     if collapsed != gap {
         edits.push((cursor, text.len(), collapsed));
     }
-    finish(apply(text, edits))
+    apply(text, edits, changes, FileRule::CollapseBlankLines.doc())
 }
 
 /// 文件以 `\n` 结尾，且末尾只有这一行空行；原本没有换行的片段不补。
-fn finish(text: String) -> String {
-    if !text.ends_with('\n') {
-        return text;
+fn finish(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.truncate(text.trim_end_matches(['\n', '\r']).len());
+        text.push('\n');
     }
-    let trimmed = text.trim_end_matches(['\n', '\r']);
-    if trimmed.is_empty() { "\n".to_owned() } else { format!("{trimmed}\n") }
+    text
 }
 
 fn collapse_gap(gap: &str) -> String {
@@ -108,15 +111,16 @@ fn collapse_gap(gap: &str) -> String {
     output
 }
 
-fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+fn apply(text: &str, mut edits: Vec<(usize, usize, String)>, changes: &mut Changes, doc: &'static crate::model::RuleDoc) -> String {
     if edits.is_empty() {
         return text.to_owned();
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut output = text.to_owned();
     for (start, end, replacement) in edits {
-        if start <= end && end <= output.len() {
+        if start <= end && end <= output.len() && output[start..end] != replacement {
             output.replace_range(start..end, &replacement);
+            changes.record(Span::new(start, end), doc);
         }
     }
     output

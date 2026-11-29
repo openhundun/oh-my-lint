@@ -1,40 +1,219 @@
-//! `VALUES` 行构造器与派生表别名列表的版式。
+//! Layout for VALUES row constructors and derived-table alias lists.
 
+use std::collections::HashSet;
+
+use crate::model::RuleDoc;
 use crate::span::Span;
 use crate::sql::lexer::{self, Kind, Token};
 use crate::sql::parse::{Dialect, classify_one};
+use crate::sql::rules::{Changes, TokenMap};
 use crate::sql::splitter;
+use crate::sql::token::TokenRule;
 use unicode_width::UnicodeWidthStr;
 
-/// `values` 出现的上下文；决定是否折叠元组以及派生表缩进。
+enum ValuesInput {
+    Insert { rows: usize },
+    Derived { rows: usize },
+    NestedInsertTuple,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ValuesInput {
-    CtxInsert,
-    CtxSubquery,
+pub(crate) enum ValuesLayout {
+    NestedInline,
+    InsertInline,
+    InsertAligned,
+    DerivedBlock,
+    DerivedAligned,
 }
 
-/// 一个 `values` 块的输出；`span` 是应被替换的源区间。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ValuesOutput {
-    Inline { text: String, span: Span },
-    Exline { text: String, span: Span },
+#[oh_my_lint_macros::clause_rules(
+    input(input: ValuesInput),
+    output = ValuesLayout,
+    applies_to = "INSERT VALUES sources and parenthesized VALUES queries"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ValuesStrategy {
+    #[rule(
+        code = "inline-nested-insert-values",
+        when = matches!(input, ValuesInput::NestedInsertTuple),
+        output = ValuesLayout::NestedInline,
+        description = "Keep nested VALUES inline in INSERT tuples",
+        trigger = "A parenthesized VALUES query appears inside an INSERT VALUES tuple.",
+        layout = "Keep the nested VALUES and its tuples inline, flush with the enclosing parentheses.",
+        rationale = "The surrounding INSERT tuple stays on one line.",
+        before = "insert into accounts (id) values ((select id from ( values (1) ) seed (id)));",
+        after = "insert into accounts (id) values ((select id from (values (1)) seed (id)));"
+    )]
+    NestedInsertTuple,
+    #[rule(
+        code = "inline-single-insert-values",
+        when = matches!(input, ValuesInput::Insert { rows: 1 }),
+        output = ValuesLayout::InsertInline,
+        description = "Keep a single INSERT VALUES tuple inline",
+        trigger = "An INSERT VALUES source has one tuple.",
+        layout = "Keep VALUES and the tuple on the INSERT header line.",
+        rationale = "A single tuple does not need a separate row block.",
+        before = "insert into accounts (id)\nvalues\n(1);",
+        after = "insert into accounts (id) values (1);",
+    )]
+    SingleInsertRow,
+    #[rule(
+        code = "align-multi-row-insert-values",
+        when = matches!(input, ValuesInput::Insert { .. }),
+        output = ValuesLayout::InsertAligned,
+        description = "Align multiple INSERT VALUES rows",
+        trigger = "An INSERT VALUES source has two or more tuples.",
+        layout = "Start VALUES on its own line and put one tuple per line at the same indentation, padding cells by display width.",
+        rationale = "Vertically aligned columns make the inserted rows easy to compare.",
+        before = "insert into accounts (id, balance) values (1, 10), (20, 5);",
+        after = "insert into accounts (id, balance)\nvalues\n(1,  10),\n(20, 5 );",
+    )]
+    MultipleInsertRows,
+    #[rule(
+        code = "break-single-derived-values",
+        when = matches!(input, ValuesInput::Derived { rows: 1 }),
+        output = ValuesLayout::DerivedBlock,
+        description = "Break a derived table with one VALUES tuple",
+        trigger = "A parenthesized VALUES query contains one tuple and is not inside an INSERT VALUES tuple.",
+        layout = "Indent VALUES and its tuple together by four spaces between the enclosing parentheses.",
+        rationale = "The block separates the derived source from the enclosing query without splitting the row.",
+        before = "select *\nfrom (values (1)) seed (id);",
+        after = "select *\nfrom (\n    values (1)\n) seed (id);"
+    )]
+    SingleDerivedRow,
+    #[rule(
+        code = "align-multi-row-derived-values",
+        otherwise,
+        output = ValuesLayout::DerivedAligned,
+        description = "Align multiple derived VALUES rows",
+        trigger = "A parenthesized VALUES query contains two or more tuples and is not inside an INSERT VALUES tuple.",
+        layout = "Place VALUES and each aligned tuple on its own line inside the parentheses. Align the closing parenthesis with the opening line.",
+        rationale = "The indented block identifies the derived source while the aligned columns make rows easy to compare.",
+        before = "select *\nfrom (values (1, 10), (20, 5)) seed (id, balance);",
+        after = "select *\nfrom (\n    values\n    (1,  10),\n    (20, 5 )\n) seed (id, balance);"
+    )]
+    MultipleDerivedRows,
 }
 
+#[oh_my_lint_macros::clause_rules(applies_to = "INSERT VALUES headers")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ValuesRule {
+    #[rule(
+        code = "inline-insert-values-header",
+        description = "Keep the INSERT VALUES header on one line",
+        trigger = "The target table or column list of an INSERT VALUES statement is split across lines or spaced irregularly.",
+        layout = "Keep the target table and its column list on the INSERT line.",
+        rationale = "The target and its columns describe the same destination.",
+        before = "insert into\n    accounts (id, balance) values (1, 10);",
+        after = "insert into accounts (id, balance) values (1, 10);"
+    )]
+    InsertHeader,
+}
+
+#[derive(Clone, Copy)]
+struct EditOwner {
+    anchor: Span,
+    doc: &'static RuleDoc,
+    include_frame: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Claim {
+    span: Span,
+    owner: EditOwner,
+}
+
+struct Edit {
+    span: Span,
+    replacement: String,
+    owner: Option<EditOwner>,
+}
+
+impl Edit {
+    fn new(start: usize, end: usize, replacement: String, owner: Option<EditOwner>) -> Self {
+        Self { span: Span { start, end }, replacement, owner }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn format(text: &str, dialect: Dialect) -> String {
-    let protected = protected_ranges(text, dialect);
-    let text = space_alias_columns(text, &protected);
-    let protected = protected_ranges(&text, dialect);
-    let text = format_insert_headers(&text, &protected);
-    let protected = protected_ranges(&text, dialect);
-    format_values(&text, &protected)
+    format_traced(text, dialect, &mut Changes::new(false))
 }
 
-/// `insert into t` 与字段列表始终同一行；`values` 是否另起一行由 `format_values` 决定。
-fn format_insert_headers(text: &str, protected: &[Span]) -> String {
-    map_statements(text, protected, format_insert_headers_one)
+#[cfg(test)]
+pub(crate) fn format_traced(text: &str, dialect: Dialect, changes: &mut Changes) -> String {
+    format_traced_from(text, dialect, changes, text)
 }
 
-fn format_insert_headers_one(text: &str) -> String {
+/// Confirm actual stage edits against the source before any surrounding statement layout.
+pub(crate) fn format_traced_from(text: &str, dialect: Dialect, changes: &mut Changes, original: &str) -> String {
+    let track = changes.enabled();
+    let mut claims = Vec::new();
+    let spaced = map_statements(text, &protected_ranges(text, dialect), track, &mut claims, space_alias_columns_one);
+    let header_start = claims.len();
+    let header_layout = map_statements(&spaced, &protected_ranges(&spaced, dialect), track, &mut claims, format_insert_headers_one);
+    let row_start = claims.len();
+    let output = map_statements(&header_layout, &protected_ranges(&header_layout, dialect), track, &mut claims, format_statement_values);
+
+    // A statement or header stage may flatten whitespace that the rows restore.
+    if !claims.is_empty() && output != original {
+        let result = TokenMap::new(original, &output);
+        let mut seen = HashSet::new();
+        for (claims, stage) in [
+            (&claims[..header_start], text),
+            (&claims[header_start..row_start], spaced.as_str()),
+            (&claims[row_start..], header_layout.as_str()),
+        ] {
+            if claims.is_empty() {
+                continue;
+            }
+            let origin = (stage != original).then(|| TokenMap::new(stage, original));
+            for &Claim { span, owner } in claims {
+                let Some(original_span) = origin.as_ref().map_or(Some(span), |map| map_claim(map, span, owner.include_frame)) else {
+                    continue;
+                };
+                if !claim_changed(&result, original_span, original, &output, owner.include_frame) {
+                    continue;
+                }
+                let anchor = if owner.anchor.is_empty() {
+                    original_span
+                } else {
+                    let Some(anchor) = origin.as_ref().map_or(Some(owner.anchor), |map| map.span(owner.anchor)) else {
+                        continue;
+                    };
+                    anchor
+                };
+                if seen.insert((anchor.start, anchor.end, owner.doc.code)) {
+                    changes.record(anchor, owner.doc);
+                }
+            }
+        }
+    }
+    output
+}
+
+fn map_claim(map: &TokenMap<'_>, span: Span, include_frame: bool) -> Option<Span> {
+    if span.is_empty() {
+        map.gap(span)
+    } else {
+        claim_windows(map, span, include_frame).map(|(_, target)| target)
+    }
+}
+
+fn claim_changed(map: &TokenMap<'_>, span: Span, original: &str, output: &str, include_frame: bool) -> bool {
+    claim_windows(map, span, include_frame).is_some_and(|(left, right)| original[left.start..left.end] != output[right.start..right.end])
+}
+
+fn claim_windows(map: &TokenMap<'_>, span: Span, include_frame: bool) -> Option<(Span, Span)> {
+    // Wrapped VALUES owns both margins, even when there is no gap before formatting.
+    // An INSERT row ends at its tuple; the following ON CONFLICT gap is not part of it.
+    map.gap(span)
+        .or_else(|| (!include_frame && !span.is_empty()).then(|| map.span(span)).flatten())
+        .map(|target| (span, target))
+        .or_else(|| map.interior(span))
+}
+
+fn format_insert_headers_one(text: &str, track: bool, claims: &mut Vec<Claim>) -> String {
     let tokens = lexer::tokens(text);
     let mut depth = 0usize;
     let mut insert = None;
@@ -67,12 +246,28 @@ fn format_insert_headers_one(text: &str) -> String {
     if text[start..end] == replacement {
         text.to_owned()
     } else {
+        if track {
+            let owner = EditOwner { anchor: token_span(&tokens[insert]), doc: ValuesRule::InsertHeader.doc(), include_frame: false };
+            let body_end = start + text[start..end].trim_end().len();
+            if &text[start..body_end] != header.trim_end() {
+                claims.push(Claim { span: Span::new(start, body_end), owner });
+            }
+            // Attribute the separator to its row layout only if it differs in the final output.
+            if text[body_end..end] != *" " {
+                let owner = tuple_spans(&tokens, values + 1).map_or(owner, |tuples| EditOwner {
+                    anchor: token_span(&tokens[values]),
+                    doc: ValuesStrategy::select(ValuesInput::Insert { rows: tuples.len() }).doc(),
+                    include_frame: false,
+                });
+                claims.push(Claim { span: Span::new(body_end, end), owner });
+            }
+        }
         format!("{}{}{}", &text[..start], replacement, &text[end..])
     }
 }
 
-/// 用一条语句自己的 tokenizer 结果做替换，避免整文件 tokenizer 失败导致全文件跳过。
-fn map_statements(text: &str, protected: &[Span], render: impl Fn(&str) -> String) -> String {
+/// Use each statement's own tokens so a lexer failure cannot skip an entire file.
+fn map_statements(text: &str, protected: &[Span], track: bool, claims: &mut Vec<Claim>, render: impl Fn(&str, bool, &mut Vec<Claim>) -> String) -> String {
     let spans = splitter::statements(text);
     let mut output = text.to_owned();
     for span in spans.iter().rev() {
@@ -80,15 +275,22 @@ fn map_statements(text: &str, protected: &[Span], render: impl Fn(&str) -> Strin
             continue;
         }
         let statement = &text[span.start..span.end];
-        let formatted = render(statement);
+        let first_claim = claims.len();
+        let formatted = render(statement, track, claims);
         if formatted != statement {
             output.replace_range(span.start..span.end, &formatted);
+            for claim in &mut claims[first_claim..] {
+                claim.span = claim.span.shift(span.start);
+                claim.owner.anchor = claim.owner.anchor.shift(span.start);
+            }
+        } else {
+            claims.truncate(first_claim);
         }
     }
     output
 }
 
-/// 无法解析的语句按 R34 保留，`values` 与别名列表也不碰。
+/// Leave unparseable statements untouched, including their VALUES rows and aliases.
 fn protected_ranges(text: &str, dialect: Dialect) -> Vec<Span> {
     splitter::statements(text)
         .into_iter()
@@ -100,14 +302,10 @@ fn is_protected(protected: &[Span], position: usize) -> bool {
     protected.iter().any(|span| span.start <= position && position < span.end)
 }
 
-/// `) t(col, ...)` → `) t (col, ...)`；只处理派生表别名，不碰函数调用。
-fn space_alias_columns(text: &str, protected: &[Span]) -> String {
-    map_statements(text, protected, space_alias_columns_one)
-}
-
-fn space_alias_columns_one(text: &str) -> String {
+/// Treat derived-table alias column lists as lists, not function calls.
+fn space_alias_columns_one(text: &str, track: bool, claims: &mut Vec<Claim>) -> String {
     let tokens = lexer::tokens(text);
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut edits = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if token.kind != Kind::Punct || token.text != "(" {
             continue;
@@ -132,20 +330,21 @@ fn space_alias_columns_one(text: &str) -> String {
         let alias_after_paren = punct(&tokens[before], ")");
         let alias_after_as = word(&tokens[before], "as") && previous_non_ws(&tokens, before).is_some_and(|index| punct(&tokens[index], ")"));
         if alias_after_paren || alias_after_as {
-            edits.push((token.start, token.start, " ".to_owned()));
+            let owner = track.then(|| EditOwner {
+                anchor: Span::empty(token.start),
+                doc: TokenRule::SpaceKeywordParentheses.doc(),
+                include_frame: false,
+            });
+            edits.push(Edit::new(token.start, token.start, " ".to_owned(), owner));
         }
     }
-    apply(text, edits)
+    apply(text, edits, claims)
 }
 
-fn format_values(text: &str, protected: &[Span]) -> String {
-    map_statements(text, protected, format_statement_values)
-}
-
-/// 单条语句内的 `values` 排版；不跨语句累计括号深度。
-fn format_statement_values(text: &str) -> String {
+/// Plan VALUES layouts independently inside each statement.
+fn format_statement_values(text: &str, track: bool, claims: &mut Vec<Claim>) -> String {
     let tokens = lexer::tokens(text);
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut edits = Vec::new();
     let mut depth = 0usize;
     for (index, token) in tokens.iter().enumerate() {
         if token.kind == Kind::Punct {
@@ -171,7 +370,7 @@ fn format_statement_values(text: &str) -> String {
                 .and_then(|open| previous_non_ws(&tokens, open))
                 .is_some_and(|before| word(&tokens[before], "as"))
         {
-            // CTAS 的 `as (values ...)` 由 DDL CTAS 渲染器负责，不按派生表展开。
+            // Leave AS (VALUES ...) to the surrounding CTAS or WITH layout.
             continue;
         }
         if !insert && !derived {
@@ -180,36 +379,35 @@ fn format_statement_values(text: &str) -> String {
         let Some(tuples) = tuple_spans(&tokens, index + 1) else {
             continue;
         };
-        if derived && inside_insert_values_tuple(&tokens, index) {
+        let input = if insert {
+            ValuesInput::Insert { rows: tuples.len() }
+        } else if inside_insert_values_tuple(&tokens, index) {
+            ValuesInput::NestedInsertTuple
+        } else {
+            ValuesInput::Derived { rows: tuples.len() }
+        };
+        let strategy = ValuesStrategy::select(input);
+        let layout = strategy.mode();
+        let include_frame = matches!(layout, ValuesLayout::NestedInline | ValuesLayout::DerivedBlock);
+        let owner = track.then(|| EditOwner { anchor: token_span(token), doc: strategy.doc(), include_frame });
+        if include_frame {
             let Some(close) = matching_paren(&tokens, previous) else {
                 continue;
             };
-            let Some((_, last_end)) = tuples.last().copied() else {
+            let last_end = tuples[tuples.len() - 1].1;
+            if next_non_ws(&tokens, tuple_end_index(&tokens, last_end) + 1) != Some(close) {
                 continue;
-            };
-            if next_non_ws(&tokens, tuple_end_index(&tokens, last_end) + 1) == Some(close) {
+            }
+            let replacement = if layout == ValuesLayout::NestedInline {
                 let rows = tuples.iter().map(|(start, end)| collapse_whitespace(&text[*start..*end])).collect::<Vec<_>>().join(", ");
-                edits.push((token_end(&tokens[previous]), tokens[close].start, format!("values {rows}")));
-            }
-            continue;
-        }
-        if !insert && tuples.len() < 2 {
-            let Some((start, end)) = tuples.first().copied() else {
-                continue;
+                format!("values {rows}")
+            } else {
+                let (start, end) = tuples[0];
+                let close_indent = line_indent_of(text, tokens[previous].start);
+                let values_indent = format!("{close_indent}    ");
+                format!("\n{values_indent}values {}\n{close_indent}", collapse_whitespace(&text[start..end]))
             };
-            let Some(close) = matching_paren(&tokens, previous) else {
-                continue;
-            };
-            if next_non_ws(&tokens, tuple_end_index(&tokens, end) + 1) != Some(close) {
-                continue;
-            }
-            let close_indent = line_indent_of(text, tokens[previous].start);
-            let values_indent = format!("{close_indent}    ");
-            edits.push((
-                token_end(&tokens[previous]),
-                tokens[close].start,
-                format!("\n{values_indent}values {}\n{close_indent}", collapse_whitespace(&text[start..end])),
-            ));
+            edits.push(Edit::new(token_end(&tokens[previous]), tokens[close].start, replacement, owner));
             continue;
         }
 
@@ -217,74 +415,65 @@ fn format_statement_values(text: &str) -> String {
         let line_prefix = &text[line_start..token.start];
         let inline = !line_prefix.trim().is_empty();
         let line_indent = leading_whitespace(line_prefix);
-        let header_indent = if inline { line_indent.to_owned() } else { line_indent_of(text, tokens[previous].start) };
+        let header_indent = if inline { line_indent } else { line_indent_of(text, tokens[previous].start) };
+        let derived_indent;
         let indent = if insert {
-            header_indent.clone()
+            header_indent
         } else if inline {
-            format!("{line_indent}    ")
+            derived_indent = format!("{line_indent}    ");
+            &derived_indent
         } else {
-            line_prefix.to_owned()
+            line_prefix
         };
 
-        if insert {
-            if tuples.len() > 1 {
-                edits.push((token_end(&tokens[previous]), token.start, format!("\n{header_indent}")));
-            } else if !inline {
-                edits.push((token_end(&tokens[previous]), token.start, " ".to_owned()));
+        match layout {
+            ValuesLayout::InsertAligned => edits.push(Edit::new(token_end(&tokens[previous]), token.start, format!("\n{header_indent}"), owner)),
+            ValuesLayout::InsertInline if !inline => edits.push(Edit::new(token_end(&tokens[previous]), token.start, " ".to_owned(), owner)),
+            ValuesLayout::DerivedAligned if inline => edits.push(Edit::new(token_end(&tokens[previous]), token.start, format!("\n{indent}"), owner)),
+            _ => {}
+        }
+
+        let values_end = token_end(token);
+        if layout == ValuesLayout::InsertInline {
+            let (start, end) = tuples[0];
+            let replacement = collapse_whitespace(&text[start..end]);
+            if text[start..end] != replacement {
+                edits.push(Edit::new(start, end, replacement, owner));
             }
-        }
-        if derived && inline {
-            edits.push((token_end(&tokens[previous]), token.start, format!("\n{indent}")));
-        }
-
-        let input = if insert { ValuesInput::CtxInsert } else { ValuesInput::CtxSubquery };
-        let output = layout_values(input, text, token_end(token), &tuples, &indent);
-        let (replacement, span) = match &output {
-            ValuesOutput::Inline { text: replacement, span } => (replacement, *span),
-            ValuesOutput::Exline { text: replacement, span } => (replacement, *span),
-        };
-        if text[span.start..span.end] != *replacement {
-            edits.push((span.start, span.end, replacement.clone()));
-        }
-
-        if insert && tuples.len() == 1 {
-            let (start, _) = tuples[0];
-            let values_end = token_end(token);
             if text[values_end..start].contains('\n') {
-                edits.push((values_end, start, " ".to_owned()));
+                edits.push(Edit::new(values_end, start, " ".to_owned(), owner));
             }
-        }
-
-        if let ValuesOutput::Exline { span, .. } = output {
-            let suffix = next_non_ws(&tokens, tuple_end_index(&tokens, span.end) + 1);
+        } else {
+            let last_end = tuples[tuples.len() - 1].1;
+            let replacement = align_rows(text, &tuples, indent);
+            if text[values_end..last_end] != replacement {
+                edits.push(Edit::new(values_end, last_end, replacement, owner));
+            }
+            let suffix = next_non_ws(&tokens, tuple_end_index(&tokens, last_end) + 1);
             if let Some(suffix) = suffix {
                 if punct(&tokens[suffix], ")") {
                     if let Some(open) = previous_open(&tokens, index) {
                         let close_indent = line_indent_of(text, tokens[open].start);
-                        edits.push((span.end, tokens[suffix].start, format!("\n{close_indent}")));
+                        edits.push(Edit::new(last_end, tokens[suffix].start, format!("\n{close_indent}"), owner));
                     }
                 } else if !punct(&tokens[suffix], ";") {
-                    edits.push((span.end, tokens[suffix].start, " ".to_owned()));
+                    // The conflict pass owns this gap even though VALUES temporarily inlines it.
+                    let owner = owner.filter(|_| {
+                        !(insert
+                            && word(&tokens[suffix], "on")
+                            && next_non_ws(&tokens, suffix + 1).is_some_and(|next| word(&tokens[next], "conflict"))
+                            && text[last_end..tokens[suffix].start].bytes().all(|byte| byte.is_ascii_whitespace()))
+                    });
+                    edits.push(Edit::new(last_end, tokens[suffix].start, " ".to_owned(), owner));
                 }
             }
         }
     }
-    apply(text, edits)
+    apply(text, edits, claims)
 }
 
-/// 把一个 `values` 块渲染为输入/输出枚举；单行元组保持单行，多行元组逐行。
-/// `indent` 在多行 INSERT 中与 `values` 对齐，在派生表中是括号内缩进。
-fn layout_values(input: ValuesInput, text: &str, values_end: usize, tuples: &[(usize, usize)], indent: &str) -> ValuesOutput {
-    if tuples.len() == 1 {
-        let (start, end) = tuples[0];
-        let tuple = &text[start..end];
-        let replacement = match input {
-            ValuesInput::CtxInsert => collapse_whitespace(tuple),
-            ValuesInput::CtxSubquery => tuple.to_owned(),
-        };
-        return ValuesOutput::Inline { text: replacement, span: Span::new(start, end) };
-    }
-
+/// Align cells by display width, including padding at the right edge of each row.
+fn align_rows(text: &str, tuples: &[(usize, usize)], indent: &str) -> String {
     let rows = tuples
         .iter()
         .map(|(start, end)| {
@@ -319,8 +508,7 @@ fn layout_values(input: ValuesInput, text: &str, values_end: usize, tuples: &[(u
         }
         replacement.push(')');
     }
-    let last_end = tuples.last().map_or(values_end, |(_, end)| *end);
-    ValuesOutput::Exline { text: replacement, span: Span::new(values_end, last_end) }
+    replacement
 }
 
 fn display_width(text: &str) -> usize {
@@ -353,8 +541,7 @@ fn tuple_spans(tokens: &[Token<'_>], start: usize) -> Option<Vec<(usize, usize)>
     (!tuples.is_empty()).then_some(tuples)
 }
 
-/// 派生 `values` 是否位于 `insert ... values (...)` 的顶层元组内。
-/// 元组本身按 M3 不折行，顶层 values 渲染会折叠其内容，这里不能再展开。
+/// The enclosing INSERT tuple stays inline, so its nested VALUES must not expand.
 fn inside_insert_values_tuple(tokens: &[Token<'_>], index: usize) -> bool {
     let mut depth = 0usize;
     let mut insert = false;
@@ -457,9 +644,9 @@ fn collapse_whitespace(text: &str) -> String {
     output
 }
 
-fn line_indent_of(text: &str, position: usize) -> String {
+fn line_indent_of(text: &str, position: usize) -> &str {
     let line_start = text[..position].rfind('\n').map_or(0, |offset| offset + 1);
-    leading_whitespace(&text[line_start..position]).to_owned()
+    leading_whitespace(&text[line_start..position])
 }
 
 fn leading_whitespace(text: &str) -> &str {
@@ -478,6 +665,10 @@ fn token_end(token: &Token<'_>) -> usize {
     token.start + token.text.len()
 }
 
+fn token_span(token: &Token<'_>) -> Span {
+    Span::new(token.start, token_end(token))
+}
+
 fn word(token: &Token<'_>, expected: &str) -> bool {
     token.kind == Kind::Word && token.text.eq_ignore_ascii_case(expected)
 }
@@ -490,14 +681,35 @@ fn punct(token: &Token<'_>, expected: &str) -> bool {
     token.kind == Kind::Punct && token.text == expected
 }
 
-fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
-    if edits.is_empty() {
-        return text.to_owned();
-    }
-    edits.sort_by_key(|(start, end, _)| (*start, *end));
+fn apply(text: &str, mut edits: Vec<Edit>, claims: &mut Vec<Claim>) -> String {
+    edits.sort_by_key(|edit| edit.span);
     let mut output = text.to_owned();
-    for (start, end, replacement) in edits.into_iter().rev() {
-        output.replace_range(start..end, &replacement);
+    let first_claim = claims.len();
+    let mut boundary = text.len();
+    for Edit { span, replacement, owner } in edits.into_iter().rev() {
+        // Keep the legacy patch order. A later enclosing patch can erase an earlier one.
+        if span.end > boundary && claims.len() > first_claim {
+            let mut last = claims.len();
+            while last > first_claim && claims[last - 1].span.start < span.end {
+                last -= 1;
+            }
+            let mut kept = last;
+            for index in last..claims.len() {
+                let claim = claims[index];
+                if claim.span.end > span.end {
+                    claims[kept] = claim;
+                    kept += 1;
+                }
+            }
+            claims.truncate(kept);
+        }
+        if let Some(owner) = owner
+            && (text[span.start..span.end] != replacement || span.end > boundary)
+        {
+            claims.push(Claim { span, owner });
+        }
+        output.replace_range(span.start..span.end, &replacement);
+        boundary = span.start;
     }
     output
 }
@@ -506,6 +718,102 @@ fn apply(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
 mod tests {
     fn format(sql: &str) -> String {
         crate::sql::format(sql).expect("format")
+    }
+
+    #[test]
+    fn stage_traces_only_lasting_values_edits() {
+        use super::{Changes, Dialect, ValuesRule, ValuesStrategy, format_traced};
+
+        let source = "insert into accounts (id,\n    balance)\nvalues\n(1, 10),\n(2, 20);";
+        let expected = "insert into accounts (id, balance)\nvalues\n(1, 10),\n(2, 20);";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), expected);
+        let records = changes.into_entries().map(|change| (&source[change.span.start..change.span.end], change.doc.code)).collect::<Vec<_>>();
+        assert_eq!(records, vec![("insert", ValuesRule::InsertHeader.code())]);
+
+        let mut changes = Changes::new(true);
+        assert_eq!(super::format(expected, Dialect::Postgres), expected);
+        assert_eq!(format_traced(expected, Dialect::Postgres, &mut changes), expected);
+        assert!(changes.is_empty());
+
+        let source = "insert into accounts (id)\nvalues (1);";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), "insert into accounts (id) values (1);");
+        let records = changes.into_entries().map(|change| (&source[change.span.start..change.span.end], change.doc.code)).collect::<Vec<_>>();
+        assert_eq!(records, vec![("values", ValuesStrategy::SingleInsertRow.code())]);
+    }
+
+    #[test]
+    fn stage_does_not_claim_restored_boundary_layout() {
+        use super::{Changes, Dialect, format_traced, format_traced_from};
+
+        let source = "insert into accounts (id)\nvalues\n(1),\n(2)\non conflict (id) do nothing;";
+        let mut changes = Changes::new(true);
+        assert_eq!(
+            format_traced(source, Dialect::Postgres, &mut changes),
+            "insert into accounts (id)\nvalues\n(1),\n(2) on conflict (id) do nothing;"
+        );
+        assert!(changes.is_empty());
+
+        let source = "update accounts\nset balance = seed.balance\nfrom (\n    values (10)\n) as seed (balance);";
+        let intermediate = "update accounts\nset balance = seed.balance + 1\nfrom ( values (10) ) as seed (balance);";
+        let expected = "update accounts\nset balance = seed.balance + 1\nfrom (\n    values (10)\n) as seed (balance);";
+        assert_eq!(format_traced_from(intermediate, Dialect::Postgres, &mut changes, source), expected);
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn stage_keeps_restored_row_layout_separate_from_conflict_placement() {
+        use super::{Changes, Dialect, format_traced_from};
+
+        let source = "insert into accounts (id)\nvalues\n(1),\n(2)\non conflict (id) do nothing;";
+        let intermediate = "insert into accounts (id) values (1), (2)\non conflict (id) do nothing;";
+        let expected = "insert into accounts (id)\nvalues\n(1),\n(2) on conflict (id) do nothing;";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced_from(intermediate, Dialect::Postgres, &mut changes, source), expected);
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn stage_preserves_ctas_with_and_parse_gates() {
+        use super::{Changes, Dialect, format_traced};
+
+        let source = "create table accounts as (values (1), (2));\nwith seed (id) as (values (1)) select * from seed;\ninsert into accounts (id) values (1), (2) returning +;";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), source);
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn stage_does_not_claim_overwritten_nested_tuple_edits() {
+        use super::{Changes, Dialect, ValuesStrategy, format_traced};
+
+        let source = "insert into accounts (id) values ((select id from (values\n(1)) seed (id)));";
+        let expected = "insert into accounts (id) values ((select id from (values (1)) seed (id)));";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), expected);
+        let records = changes.into_entries().map(|change| (change.span.start, change.doc.code)).collect::<Vec<_>>();
+        assert_eq!(records, vec![(source.find("values").unwrap(), ValuesStrategy::SingleInsertRow.code())]);
+
+        let source = "insert into accounts (id) values ((select id from ( values (1) ) seed (id)));";
+        let expected = "insert into accounts (id) values ((select id from (values (1)) seed (id)));";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), expected);
+        let records = changes.into_entries().map(|change| (change.span.start, change.doc.code)).collect::<Vec<_>>();
+        assert_eq!(records, vec![(source.rfind("values").unwrap(), ValuesStrategy::NestedInsertTuple.code())]);
+    }
+
+    #[test]
+    fn stage_uses_the_shared_spacing_rule_for_alias_columns() {
+        use super::{Changes, Dialect, TokenRule, format_traced};
+
+        let source = "select * from (\n    values (1)\n) /* seed rows */ as seed(id);";
+        let expected = "select * from (\n    values (1)\n) /* seed rows */ as seed (id);";
+        let mut changes = Changes::new(true);
+        assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), expected);
+        let records = changes.into_entries().map(|change| (change.span.start, change.span.end, change.doc.code)).collect::<Vec<_>>();
+        let gap = source.find("(id)").unwrap();
+        assert_eq!(records, vec![(gap, gap, TokenRule::SpaceKeywordParentheses.code())]);
     }
 
     #[test]

@@ -29,13 +29,13 @@ v0.1 只实现 **SQL 断行与 token 规范化**（规则 `sql-break`）：DQL �
 
 退出码：`0` 干净或修复后无剩余发现；`1` 有 findings，或 dry-run 下会改动，或仍有 skipped；`2` 参数、I/O、解析或修复被拒绝。
 
-`check --json` 输出 `{ "findings": [...], "summary": {...} }`；`fix --json` 输出数组，每项为 `{ "file", "block_range", "fixed_text", "patch", "applied", "skipped", "remaining", "written" }`。
+`check --json` outputs `{ "findings": [...], "summary": {...} }`. `fix --json` outputs an array of edits with `file`, `block_range`, `fixed_text`, `patch`, `applied`, `skipped`, `remaining`, and `written`. When applicable, a finding also has `code` and a fix has `applied_codes`.
 
-查询的 `WHERE`、`HAVING`、`JOIN ... ON` 条件列表可以在诊断里带 `code`，在修复结果里带 `applied_codes`。`rule` 和 `applied` 仍使用规则族 `sql-break`。编码只用于归因、统计和查说明，不能开关规则或按编码选择修复。SQL 文本和 diff 输出不混入编码摘要。
+Query layout, DML, DDL, token normalization, and file edits use named rules. `rule` and `applied` still identify the `sql-break` rule family. Codes describe why an edit was made; use them for statistics or lookup, not to enable, disable, or select fixes. Edits such as stripping comments, grouping table DDL, collapsing blank lines, and normalizing the final newline are reported by `fix` only. The final newline belongs to a file write, not to the formatted SQL block.
 
-规则编码使用英文 kebab-case；命令帮助、诊断和规则说明只提供英文。
+Run `oh-my-lint rules` for the available codes and `oh-my-lint explain <code>` for a rule and its before/after example. Codes use English kebab-case; command help, diagnostics, and rule descriptions are in English.
 
-维护条件规则时，改 [`ConditionStrategy`](source/oh-my-lint-lib/src/sql/postgresql/dql/where.rs) 对应枚举项的 `#[rule(...)]`。`when` 是判据，`output` 是版式；`#[clause_rules]` 按声明顺序选中第一条匹配规则，同时生成 `check`、`fix` 和说明目录使用的规则名。渲染逻辑仍由 `ConditionLayout` 共享。
+Each rule is declared beside the code that applies it. For a layout with competing choices, `#[clause_rules]` selects the first matching `#[rule(...)]` row. An independent edit refers to its own rule at the edit site. Both forms generate the descriptions and examples shown by `rules` and `explain`.
 
 ## 支持范围
 
@@ -47,7 +47,7 @@ v0.1 只实现 **SQL 断行与 token 规范化**（规则 `sql-break`）：DQL �
 
 规则 `sql-break` 覆盖：DQL 的子句断行、布尔组断行与锚点、含子查询的单条件括号断行、独立 `case` 展开、内联/多层标量子查询展开、函数实参递归展开、`from` 的 join 版式与隐式 `cross join` 改写；DML 的 `delete`、`explain`、`update`、`insert ... select` 与 `WITH` CTE 分行；DDL 的 `create table`（列顺序、对齐、表约束、表属性）、`create index`、`alter table`、CTAS，以及同表 DDL 的分组紧排与索引对齐。token 层覆盖大小写、空格、`<>`/`outer`/`asc`、别名 `as`、派生表别名与 CTE 字段列表、`distinct`、`case` 括号与 `not` 改写，以及 R35–R39 的 PG 类型字面量、类型别名、命名参数、默认形式省略与关键字括号；`VALUES` 行构造器按 M3 逐元组断行，`insert` 字段列表收回头行，`on conflict` 另起一行。
 
-所有块按 `--dialect`（`postgres`/`mysql`/`duckdb`/`hive`，默认 `postgres`）交给 sqlparser 做词法与语法分析；字符串、注释、引号按方言识别（`$$`、`E''`、`#` 注释、反引号）。R34 逐语句解析：解析失败的语句逐字节保留，不跑布局与 token 规则、不报 finding、不产出修复，且不影响同一块中其他可解析语句。所有解析成功的语句（包括 `create policy`、`create function`、`grant` 等 `Other` 类型）都执行 R25–R39 token 规范化；DQL/DML/DDL 的对应门类有结构版式。含注释的语句只做 token 规范化、保留注释和原结构；尾部注释不补分号。R35 的 PG 类型字面量改写只在 `postgres` 方言生效。
+所有块按 `--dialect`（`postgres`/`mysql`/`duckdb`/`hive`，默认 `postgres`）交给 sqlparser 做词法与语法分析；字符串、注释、引号按方言识别（`$$`、`E''`、`#` 注释、反引号）。R34 逐语句解析：解析失败的语句正文逐字节保留，不报语句 finding，也不影响其他可解析语句。可解析的语句（含 `create policy`、`create function`、`grant` 等 `Other` 类型）执行 token 规范化；支持的 DQL/DML/DDL 门类还处理结构版式。`check` 对含注释语句只检查 token；`fix` 删除语句周围与可解析正文内的注释。R35 的 PG 类型字面量改写只在 `postgres` 方言生效。
 
 `pg_dump` 输出按 R34a 处理：`\restrict`/`\unrestrict` 等 psql 元命令行原样保留；`COPY ... FROM stdin` 从头部到 `\.` 视为不透明数据块，数据中的分号、Tab 与反斜杠不参与切分，块前后的 SQL 继续格式化。schema-only、`--inserts`/`--column-inserts` 和含 `COPY` 数据块的完整 dump 都走这一入口。官方回归语料的白名单见 [`public/postgres-regress/WHITELIST.md`](public/postgres-regress/WHITELIST.md)，机器可读清单见 [`public/postgres-regress/corpus.json`](public/postgres-regress/corpus.json)。
 

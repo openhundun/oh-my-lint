@@ -8,7 +8,7 @@ use syn::parse::{Parse, Parser};
 use syn::spanned::Spanned;
 use syn::{Attribute, Error, Expr, Fields, Ident, ItemEnum, LitStr, Result, Token, Type, Variant, parenthesized, parse_macro_input};
 
-/// Generates ordered selection and a rule catalog from an enum of clause rules.
+/// Generates a rule catalog and, for strategies, an ordered decision function.
 #[proc_macro_attribute]
 pub fn clause_rules(args: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as ItemEnum);
@@ -19,10 +19,14 @@ pub fn clause_rules(args: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 struct ClauseArgs {
+    decision: Option<DecisionArgs>,
+    applies_to: LitStr,
+}
+
+struct DecisionArgs {
     binding: Ident,
     input: Type,
     output: Type,
-    applies_to: LitStr,
 }
 
 impl ClauseArgs {
@@ -53,13 +57,13 @@ impl ClauseArgs {
         })
         .parse(args)?;
 
-        let (binding, input) = required(input, span, "input")?;
-        Ok(Self {
-            binding,
-            input,
-            output: required(output, span, "output")?,
-            applies_to: required(applies_to, span, "applies_to")?,
-        })
+        let decision = match (input, output) {
+            (Some((binding, input)), Some(output)) => Some(DecisionArgs { binding, input, output }),
+            (None, None) => None,
+            (None, Some(_)) => return Err(Error::new(span, "missing `input` field")),
+            (Some(_), None) => return Err(Error::new(span, "missing `output` field")),
+        };
+        Ok(Self { decision, applies_to: required(applies_to, span, "applies_to")? })
     }
 
     fn expand(self, mut item: ItemEnum) -> Result<TokenStream2> {
@@ -71,13 +75,13 @@ impl ClauseArgs {
         }
         let variant_count = item.variants.len();
         if variant_count == 0 {
-            return Err(Error::new(item.ident.span(), "clause_rules requires at least an `otherwise` variant"));
+            return Err(Error::new(item.ident.span(), "clause_rules requires at least one rule"));
         }
 
         let mut code_set = HashSet::with_capacity(variant_count);
         let mut rule_list = Vec::with_capacity(variant_count);
         for (index, variant) in item.variants.iter_mut().enumerate() {
-            let rule = Rule::from_variant(variant, index == variant_count - 1)?;
+            let rule = Rule::from_variant(variant, self.decision.is_some().then_some(index == variant_count - 1))?;
             let code = rule.code.value();
             if !is_kebab_id(&code) {
                 return Err(Error::new(rule.code.span(), "rule code must be a lowercase ASCII kebab-case ID"));
@@ -88,21 +92,16 @@ impl ClauseArgs {
             rule_list.push(rule);
         }
 
-        let Self { binding, input, output, applies_to } = self;
+        let Self { decision, applies_to } = self;
         let name = &item.ident;
         let variant_list = item.variants.iter().map(|variant| &variant.ident);
-        let selection_list = variant_list.clone().zip(&rule_list).map(|(variant, rule)| rule.selection(variant));
-        let mode_arm_list = variant_list.clone().zip(&rule_list).map(|(variant, rule)| {
-            let output = &rule.output;
-            quote!(Self::#variant => #output,)
-        });
-        let code_arm_list = variant_list.enumerate().map(|(index, variant)| quote!(Self::#variant => const { Self::DOCS[#index].code },));
-        let doc_list = rule_list.iter().map(|rule| rule.doc(&applies_to));
-
-        Ok(quote! {
-            #item
-
-            impl #name {
+        let decision_methods = decision.map(|DecisionArgs { binding, input, output }| {
+            let selection_list = variant_list.clone().zip(&rule_list).map(|(variant, rule)| rule.selection(variant));
+            let mode_arm_list = variant_list.clone().zip(&rule_list).map(|(variant, rule)| {
+                let output = rule.output.as_ref().expect("strategy output");
+                quote!(Self::#variant => #output,)
+            });
+            quote! {
                 fn select(#binding: #input) -> Self {
                     #(#selection_list)*
                 }
@@ -112,11 +111,26 @@ impl ClauseArgs {
                         #(#mode_arm_list)*
                     }
                 }
+            }
+        });
+        let doc_arm_list = variant_list.enumerate().map(|(index, variant)| quote!(Self::#variant => const { &Self::DOCS[#index] },));
+        let doc_list = rule_list.iter().map(|rule| rule.doc(&applies_to));
 
-                pub(crate) const fn code(self) -> &'static str {
+        Ok(quote! {
+            #item
+
+            impl #name {
+                #decision_methods
+
+                pub(crate) const fn doc(self) -> &'static crate::model::RuleDoc {
                     match self {
-                        #(#code_arm_list)*
+                        #(#doc_arm_list)*
                     }
+                }
+
+                #[allow(dead_code)]
+                pub(crate) const fn code(self) -> &'static str {
+                    self.doc().code
                 }
 
                 pub(crate) const DOCS: &'static [crate::model::RuleDoc] = &[
@@ -130,7 +144,7 @@ impl ClauseArgs {
 struct Rule {
     code: LitStr,
     when: Option<Expr>,
-    output: Expr,
+    output: Option<Expr>,
     description: LitStr,
     trigger: LitStr,
     layout: LitStr,
@@ -140,7 +154,7 @@ struct Rule {
 }
 
 impl Rule {
-    fn from_variant(variant: &mut Variant, is_final: bool) -> Result<Self> {
+    fn from_variant(variant: &mut Variant, final_variant: Option<bool>) -> Result<Self> {
         if !matches!(variant.fields, Fields::Unit) {
             return Err(Error::new_spanned(&variant.fields, "clause_rules variants must be unit variants"));
         }
@@ -149,10 +163,10 @@ impl Rule {
         if let Some((_, duplicate)) = rule_attr_list.next() {
             return Err(Error::new_spanned(duplicate, "duplicate #[rule(...)] attribute"));
         }
-        Self::parse(&variant.attrs.remove(index), is_final)
+        Self::parse(&variant.attrs.remove(index), final_variant)
     }
 
-    fn parse(attr: &Attribute, is_final: bool) -> Result<Self> {
+    fn parse(attr: &Attribute, final_variant: Option<bool>) -> Result<Self> {
         let (mut code, mut when, mut otherwise, mut output) = (None, None, None, None);
         let (mut description, mut trigger, mut layout, mut rationale, mut before, mut after) = (None, None, None, None, None, None);
         attr.parse_nested_meta(|meta| {
@@ -187,17 +201,25 @@ impl Rule {
         })?;
 
         let span = attr.span();
-        match (when.is_some(), otherwise) {
-            (true, Some(span)) => return Err(Error::new(span, "`otherwise` cannot be combined with `when`")),
-            (_, Some(span)) if !is_final => return Err(Error::new(span, "only the final rule may have `otherwise`")),
-            (_, None) if is_final => return Err(Error::new(span, "the final rule must have `otherwise`")),
-            (false, None) => return Err(Error::new(span, "missing `when` field")),
-            _ => {}
-        }
+        let output = if let Some(is_final) = final_variant {
+            match (when.is_some(), otherwise) {
+                (true, Some(span)) => return Err(Error::new(span, "`otherwise` cannot be combined with `when`")),
+                (_, Some(span)) if !is_final => return Err(Error::new(span, "only the final rule may have `otherwise`")),
+                (_, None) if is_final => return Err(Error::new(span, "the final rule must have `otherwise`")),
+                (false, None) => return Err(Error::new(span, "missing `when` field")),
+                _ => {}
+            }
+            Some(required(output, span, "output")?)
+        } else {
+            if when.is_some() || otherwise.is_some() || output.is_some() {
+                return Err(Error::new(span, "independent rules do not take `when`, `otherwise`, or `output`"));
+            }
+            None
+        };
         Ok(Self {
             code: required(code, span, "code")?,
             when,
-            output: required(output, span, "output")?,
+            output,
             description: required(description, span, "description")?,
             trigger: required(trigger, span, "trigger")?,
             layout: required(layout, span, "layout")?,

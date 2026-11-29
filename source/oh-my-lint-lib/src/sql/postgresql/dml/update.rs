@@ -1,11 +1,95 @@
 //! `UPDATE`：`set` 按 select 元素规则，其他子句超过 1 个元素即整句分行。
 
+use std::fmt::Write as _;
+
+use super::{Clause, DmlHeaderEdit, Returning, Sources, Word, collapse, format_cte_prefix, leading_gap, render_where, separator, top_words};
+use crate::span::Span;
+use crate::sql::decision;
 use crate::sql::parse::{self, Dialect};
-use crate::sql::postgresql::dml::{Word, collapse, format_cte_prefix, returning_lines, table_lines, top_words, where_lines};
-use crate::sql::{decision, splitter};
+use crate::sql::postgresql::dql::{Mode, r#where};
+use crate::sql::rules::{Changes, TokenMap};
+use crate::sql::splitter::{self, Element};
+
+#[oh_my_lint_macros::clause_rules(input(shape: &UpdateShape), output = Mode, applies_to = "UPDATE clause boundaries")]
+#[derive(Clone, Copy)]
+pub(crate) enum UpdateStatementStrategy {
+    #[rule(
+        code = "inline-simple-update",
+        when = !shape.has_cte && shape.set_inline && shape.from_single && shape.where_single && shape.returning_inline,
+        output = Mode::Inline,
+        description = "Join the main clauses of a simple UPDATE on one line",
+        trigger = "No CTEs; an inline SET list; at most one source without a top-level join; at most one condition; and an inline RETURNING list, if present.",
+        layout = "Separate clause keywords from the preceding clause with one space. Format individual clause bodies independently.",
+        rationale = "Simple updates can be read without a line break between each clause.",
+        before = "update t\nset a = 1\nwhere id = 2;",
+        after = "update t set a = 1 where id = 2;",
+    )]
+    Simple,
+    #[rule(
+        code = "break-update-clauses",
+        otherwise,
+        output = Mode::Break,
+        description = "Put the main clauses of a non-simple UPDATE on separate lines",
+        trigger = "The statement has CTEs, an expanded assignment or RETURNING list, multiple sources or an explicit join, or multiple WHERE conditions.",
+        layout = "Start SET, FROM, WHERE, and RETURNING on separate unindented lines. Format their bodies independently.",
+        rationale = "Clause boundaries distinguish the assignments, sources, conditions, and result list.",
+        before = "update t set a = 1 where id = 2 and flag = true;",
+        after = "update t\nset a = 1\nwhere id = 2 and flag = true;",
+    )]
+    Expanded,
+}
+
+struct UpdateShape {
+    has_cte: bool,
+    set_inline: bool,
+    from_single: bool,
+    where_single: bool,
+    returning_inline: bool,
+}
+
+#[oh_my_lint_macros::clause_rules(input(elements: &[Element]), output = Mode, applies_to = "UPDATE SET assignments")]
+#[derive(Clone, Copy)]
+pub(crate) enum UpdateSetStrategy {
+    #[rule(
+        code = "break-many-update-assignments",
+        when = elements.len() >= 4,
+        output = Mode::Break,
+        description = "Put four or more UPDATE assignments on separate lines",
+        trigger = "At least four top-level assignments, regardless of expression complexity.",
+        layout = "Indent each assignment by four spaces on its own line. Align the equals signs when every item has a top-level equals sign.",
+        rationale = "Separate rows make the assigned column names and values easier to scan.",
+        before = "update t\nset a = 1, longer = 2, b = 3, c = 4;",
+        after = "update t\nset\n    a      = 1,\n    longer = 2,\n    b      = 3,\n    c      = 4;",
+    )]
+    Many,
+    #[rule(
+        code = "break-complex-update-assignments",
+        when = elements.iter().any(|element| decision::is_complex(&element.text, "select")),
+        output = Mode::Break,
+        description = "Expand a short UPDATE assignment list containing a complex expression",
+        trigger = "One to three assignments with a complex item such as a subquery or CASE expression.",
+        layout = "Indent each assignment by four spaces on its own line and align the equals signs when possible.",
+        rationale = "A complex assignment is easier to distinguish from the next assignment on a line of its own.",
+        before = "update t\nset a = (select 1);",
+        after = "update t\nset\n    a = (select 1);",
+    )]
+    Complex,
+    #[rule(
+        code = "inline-simple-update-assignments",
+        otherwise,
+        output = Mode::Inline,
+        description = "Keep a short list of simple UPDATE assignments inline",
+        trigger = "At most three top-level assignments, with no complex expressions.",
+        layout = "Keep the assignments with SET, separated by commas and spaces.",
+        rationale = "Short, simple assignment lists are readable on a single line.",
+        before = "update t\nset\n    a = 1,\n    b = 2\nwhere a = 3 and b = 4;",
+        after = "update t\nset a = 1, b = 2\nwhere a = 3 and b = 4;",
+    )]
+    Inline,
+}
 
 /// `UPDATE`：`set` 按 select 元素规则，其他子句超过 1 个元素即整句分行。
-pub(super) fn layout_update(text: &str, dialect: Dialect) -> Option<String> {
+pub(super) fn layout_update(text: &str, source: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     let words = top_words(text);
     let update = words.iter().position(|word| word.text == "update")?;
     let set = words.iter().enumerate().skip(update + 1).find(|(_, word)| word.text == "set").map(|(index, _)| index)?;
@@ -20,66 +104,80 @@ pub(super) fn layout_update(text: &str, dialect: Dialect) -> Option<String> {
     let after_where = where_clause.map_or(after_from, |index| index + 1);
     let returning = words.iter().enumerate().skip(after_where).find(|(_, word)| word.text == "returning").map(|(index, _)| index);
 
-    let update_head = collapse(&text[words[update].start..words[set].start]);
     let set_end = [from, where_clause, returning].into_iter().flatten().map(|index| words[index].start).min().unwrap_or(text.len());
-    let set_body = &text[words[set].end..set_end];
-    let from_body = from.map(|index| {
+    let clause = |index: usize, end: usize| Clause { keyword: words[index].span(), body: &text[words[index].end..end] };
+    let set = clause(set, set_end);
+    let from = from.map(|index| {
         let end = [where_clause, returning].into_iter().flatten().map(|next| words[next].start).min().unwrap_or(text.len());
-        &text[words[index].end..end]
+        Sources::parse(clause(index, end))
     });
-    let where_body = where_clause.map(|index| {
+    let condition = where_clause.map(|index| {
         let end = returning.map_or(text.len(), |next| words[next].start);
-        &text[words[index].end..end]
+        let clause = clause(index, end);
+        (clause, r#where::parse(clause.body))
     });
-    let returning_body = returning.map(|index| &text[words[index].end..]);
+    let returning = returning.map(|index| Returning::parse(clause(index, text.len()), changes));
 
-    let cte = if words[update].start > 0 {
-        Some(format_cte_prefix(&text[..words[update].start], dialect)?)
-    } else {
-        None
+    let update = &words[update];
+    let has_cte = update.start > 0;
+    let set_elements = splitter::split_elements("select", set.body);
+    let set_strategy = UpdateSetStrategy::select(&set_elements);
+    let shape = UpdateShape {
+        has_cte,
+        set_inline: set_strategy.mode() == Mode::Inline,
+        from_single: from.as_ref().is_none_or(Sources::is_single),
+        where_single: condition.as_ref().is_none_or(|(_, body)| body.elements.len() <= 1),
+        returning_inline: returning.as_ref().is_none_or(|list| list.strategy.mode() == Mode::Inline),
     };
-    let set_elements = splitter::split_elements("select", set_body);
-    let set_inline = set_elements.len() <= 3 && !set_elements.iter().any(|element| decision::is_complex(&element.text, "select"));
-    let from_inline = from_body.is_none_or(|body| splitter::split_elements("from", body).len() <= 1 && !decision::has_join(body));
-    let where_inline = where_body.is_none_or(|body| crate::sql::postgresql::dql::r#where::parse(body).elements.len() <= 1);
-    let returning_lines = returning_body.map(returning_lines);
-    let returning_inline = returning_lines.as_ref().is_none_or(|lines| lines.len() == 1);
+    let strategy = UpdateStatementStrategy::select(&shape);
+    let gap = separator(strategy.mode());
+    if changes.enabled()
+        && [
+            Some(set.keyword.start),
+            from.as_ref().map(|sources| sources.clause.keyword.start),
+            condition.as_ref().map(|(clause, _)| clause.keyword.start),
+            returning.as_ref().map(|items| items.clause.keyword.start),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|start| leading_gap(text, start) != gap)
+    {
+        changes.record(update.span(), strategy.doc());
+    }
 
-    let set_lines = update_set_lines(set_body);
-    let from_lines = from_body.map(|body| table_lines(body, "from"));
-    let where_lines = where_body.map(where_lines);
-    let mut lines = Vec::new();
-    if let Some(cte) = &cte {
-        lines.extend(cte.lines().map(ToOwned::to_owned));
-    }
-    lines.push(update_head.clone());
-    lines.extend(set_lines.clone());
-    if let Some(from_lines) = &from_lines {
-        lines.extend(from_lines.clone());
-    }
-    if let Some(where_lines) = &where_lines {
-        lines.extend(where_lines.clone());
-    }
-    if let Some(returning_lines) = &returning_lines {
-        lines.extend(returning_lines.clone());
-    }
-    let simple = cte.is_none() && set_inline && from_inline && where_inline && returning_inline;
-    let output = if simple {
-        let mut parts = vec![update_head];
-        parts.extend(set_lines);
-        if let Some(from_lines) = from_lines {
-            parts.extend(from_lines);
-        }
-        if let Some(where_lines) = where_lines {
-            parts.extend(where_lines);
-        }
-        if let Some(returning_lines) = returning_lines {
-            parts.extend(returning_lines);
-        }
-        parts.join(" ")
+    let mut output = if has_cte {
+        let mut cte = format_cte_prefix(&text[..update.start], update.span(), dialect, changes)?;
+        cte.push('\n');
+        cte
     } else {
-        lines.join("\n")
+        String::with_capacity(text.len())
     };
+    let header = &text[update.start..set.keyword.start];
+    let rendered = collapse(header);
+    if changes.enabled() && header.trim_end() != rendered {
+        changes.record(update.span(), DmlHeaderEdit::InlineTarget.doc());
+    }
+    output.push_str(&rendered);
+    output.push_str(gap);
+    output.push_str("set");
+    let start = output.len();
+    render_assignments(&set_elements, set_strategy.mode(), &mut output);
+    let rendered = &output[start..];
+    if changes.enabled() && set.body.trim_end() != rendered && (set_strategy.mode() != Mode::Break || !original_alignment_matches(set, rendered, text, source)) {
+        changes.record(set.keyword, set_strategy.doc());
+    }
+    if let Some(from) = from {
+        output.push_str(gap);
+        from.render("from", &mut output, changes);
+    }
+    if let Some((clause, condition)) = condition {
+        output.push_str(gap);
+        render_where(clause, condition, &mut output, changes);
+    }
+    if let Some(returning) = returning {
+        output.push_str(gap);
+        returning.render(gap, &mut output, changes);
+    }
     parse::parse(&output, dialect).ok()?;
     Some(output)
 }
@@ -90,30 +188,67 @@ fn is_distinct_from(words: &[Word], index: usize) -> bool {
 }
 
 /// `set` 赋值：≤3 个简单表达式同行，否则 `set` 独占一行、每项一行，并按 `=` 对齐。
-fn update_set_lines(body: &str) -> Vec<String> {
-    let elements = splitter::split_elements("select", body);
+fn render_assignments(elements: &[Element], mode: Mode, output: &mut String) {
     if elements.is_empty() {
-        return vec!["set".to_owned()];
+        return;
     }
-    let broken = elements.len() >= 4 || elements.iter().any(|element| decision::is_complex(&element.text, "select"));
-    if !broken {
-        let joined = elements.iter().map(|element| collapse(&element.text)).collect::<Vec<_>>().join(", ");
-        return vec![format!("set {joined}")];
+    if mode == Mode::Inline {
+        output.push(' ');
+        for (index, element) in elements.iter().enumerate() {
+            if index > 0 {
+                output.push_str(", ");
+            }
+            output.push_str(&collapse(&element.text));
+        }
+        return;
     }
     let mut assignments = Vec::with_capacity(elements.len());
-    for element in &elements {
+    for element in elements {
         let Some((left, right)) = split_assignment(&element.text) else {
-            return unaligned_set_lines(&elements);
+            for (index, element) in elements.iter().enumerate() {
+                let comma = if index + 1 < elements.len() { "," } else { "" };
+                write!(output, "\n    {}{comma}", collapse(&element.text)).expect("writing to String cannot fail");
+            }
+            return;
         };
         assignments.push((collapse(left), collapse(right)));
     }
     let width = assignments.iter().map(|(left, _)| left.chars().count()).max().unwrap_or(0);
-    let mut lines = vec!["set".to_owned()];
     for (index, (left, right)) in assignments.iter().enumerate() {
         let comma = if index + 1 < assignments.len() { "," } else { "" };
-        lines.push(format!("    {left:<width$} = {right}{comma}"));
+        write!(output, "\n    {left:<width$} = {right}{comma}").expect("writing to String cannot fail");
     }
-    lines
+}
+
+/// token 规范化去掉的对齐空格，用原始等号前的间隔核对。
+fn original_alignment_matches(set: Clause<'_>, rendered: &str, normalized: &str, source: &str) -> bool {
+    let mut input = set.body.trim_end();
+    let mut output = rendered;
+    let mut original = None;
+    while let Some(first_diff) = input.bytes().zip(output.bytes()).position(|(before, after)| before != after) {
+        let before_suffix = &input.as_bytes()[first_diff..];
+        let after_suffix = &output.as_bytes()[first_diff..];
+        let after_spaces = after_suffix.iter().take_while(|&&byte| byte == b' ').count();
+        if !before_suffix.starts_with(b"=") || after_spaces == 0 || after_suffix.get(after_spaces) != Some(&b'=') {
+            return false;
+        }
+        let offset = set.keyword.end + set.body.trim_end().len() - input.len() + first_diff;
+        let gap = leading_gap(normalized, offset);
+        let map = original.get_or_insert_with(|| TokenMap::new(normalized, source));
+        let Some(mapped) = map.gap(Span::new(offset - gap.len(), offset)) else {
+            return false;
+        };
+        let Some(start) = first_diff.checked_sub(gap.len()) else {
+            return false;
+        };
+        let padded = &output.as_bytes()[start..first_diff + after_spaces];
+        if &source.as_bytes()[mapped.start..mapped.end] != padded {
+            return false;
+        }
+        input = &input[first_diff + 1..];
+        output = &output[first_diff + after_spaces + 1..];
+    }
+    input == output
 }
 
 /// 在深度 0 的 `=` 处切分赋值。
@@ -132,13 +267,4 @@ fn split_assignment(text: &str) -> Option<(&str, &str)> {
         }
     }
     None
-}
-
-fn unaligned_set_lines(elements: &[crate::sql::splitter::Element]) -> Vec<String> {
-    let mut lines = vec!["set".to_owned()];
-    for (index, element) in elements.iter().enumerate() {
-        let comma = if index + 1 < elements.len() { "," } else { "" };
-        lines.push(format!("    {}{comma}", collapse(&element.text)));
-    }
-    lines
 }

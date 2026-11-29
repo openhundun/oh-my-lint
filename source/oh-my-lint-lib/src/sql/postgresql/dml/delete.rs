@@ -2,9 +2,42 @@
 
 use sqlparser::ast::{Delete, FromTable};
 
+use super::{Clause, DmlHeaderEdit, Returning, Sources, collapse, format_cte_prefix, leading_gap, render_where, separator, top_words};
+use crate::span::Span;
+
 use crate::sql::lexer::{self, Kind};
-use crate::sql::postgresql::dml::{collapse, format_cte_prefix, returning_lines, table_lines, top_words, where_lines};
+use crate::sql::postgresql::dql::{Mode, r#where};
+use crate::sql::rules::Changes;
 use crate::sql::{decision, splitter};
+
+#[oh_my_lint_macros::clause_rules(input(simple: bool), output = Mode, applies_to = "DELETE clause boundaries")]
+#[derive(Clone, Copy)]
+pub(crate) enum DeleteStatementStrategy {
+    #[rule(
+        code = "inline-simple-delete",
+        when = simple,
+        output = Mode::Inline,
+        description = "Join the clauses of a simple DELETE on one line",
+        trigger = "At most one target and one USING source, no top-level join, at most one WHERE condition, a simple RETURNING list, and only simple CTE bodies if the WITH prefix is kept inline.",
+        layout = "Separate each clause from the preceding clause with one space. Format the clause bodies independently.",
+        rationale = "Simple deletes can be read without a line break between each clause.",
+        before = "delete from t\nwhere id = 2;",
+        after = "delete from t where id = 2;",
+    )]
+    Simple,
+    #[rule(
+        code = "break-delete-clauses",
+        otherwise,
+        output = Mode::Break,
+        description = "Put the main clauses of a non-simple DELETE on separate lines",
+        trigger = "The main statement has multiple targets or sources, a top-level join, multiple conditions, or a RETURNING list that requires separate lines under the projection rules.",
+        layout = "Start USING, WHERE, and RETURNING on separate unindented lines. Format individual clause bodies independently.",
+        rationale = "Separate clause boundaries distinguish the tables, conditions, and result list.",
+        before = "delete from t where id = 2 and flag = true;",
+        after = "delete from t\nwhere id = 2 and flag = true;",
+    )]
+    Expanded,
+}
 
 /// `DELETE` 的顶层子句，顺序固定。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,40 +59,81 @@ struct Part {
 }
 
 impl Part {
-    fn body(self, text: &str) -> &str {
-        &text[self.body..self.end]
+    fn clause(self, text: &str, len: usize) -> Clause<'_> {
+        Clause { keyword: Span::new(self.keyword, self.keyword + len), body: &text[self.body..self.end] }
     }
 }
 
-pub(super) fn layout_delete(text: &str, delete: &Delete) -> Option<String> {
+pub(super) fn layout_delete(text: &str, delete: &Delete, changes: &mut Changes) -> Option<String> {
     if !delete_supported(delete) {
         return None;
     }
     let parts = delete_parts(text)?;
-    let simple = delete_simple(text, &parts);
-    if let Some(with) = parts.iter().find(|part| part.kind == DeletePart::With)
-        && (!cte_bodies_simple(with.body(text)) || !simple)
-    {
-        let words = top_words(text);
-        let delete_word = words.iter().find(|word| word.text == "delete")?;
-        let cte = format_cte_prefix(&text[..delete_word.start], crate::sql::lexer::current_dialect())?;
-        let main = &text[delete_word.start..];
-        let formatted = layout_delete(main, delete)?;
-        return Some(format!("{cte}\n{formatted}"));
-    }
-    let collected: Vec<Vec<String>> = parts.iter().map(|part| render_delete_part(text, *part)).collect();
-    if simple {
-        let mut pieces = Vec::new();
-        for lines in collected {
-            pieces.extend(lines);
+    let part = |kind| parts.iter().find(|part| part.kind == kind).copied();
+    let with = part(DeletePart::With).map(|part| part.clause(text, "with".len()));
+    let target_part = part(DeletePart::DeleteFrom)?;
+    let target = target_part.clause(text, "delete".len());
+    let using = part(DeletePart::Using).map(|part| Sources::parse(part.clause(text, "using".len())));
+    let condition = part(DeletePart::Where).map(|part| {
+        let clause = part.clause(text, "where".len());
+        (clause, r#where::parse(clause.body))
+    });
+    let returning = part(DeletePart::Returning).map(|part| Returning::parse(part.clause(text, "returning".len()), changes));
+    let simple = splitter::split_elements("from", target.body).len() <= 1
+        && !decision::has_join(target.body)
+        && using.as_ref().is_none_or(Sources::is_single)
+        && condition.as_ref().is_none_or(|(_, body)| body.elements.len() <= 1)
+        && returning.as_ref().is_none_or(|list| list.elements.len() <= 3 && !decision::needs_break("select", &list.elements));
+    let strategy = DeleteStatementStrategy::select(simple);
+    let gap = separator(strategy.mode());
+    let mut output = String::with_capacity(text.len());
+    let mut inline_cte = false;
+    if let Some(with) = with {
+        if !cte_bodies_simple(with.body) || !simple {
+            output = format_cte_prefix(&text[..target.keyword.start], target.keyword, lexer::current_dialect(), changes)?;
+            output.push('\n');
+        } else {
+            output.push_str("with ");
+            output.push_str(&collapse(with.body));
+            if changes.enabled() && text[with.keyword.start..target.keyword.start].trim_end() != output.as_str() {
+                changes.record(with.keyword, DmlHeaderEdit::InlineDeleteCte.doc());
+            }
+            output.push_str(gap);
+            inline_cte = true;
         }
-        return Some(pieces.join(" "));
     }
-    let mut lines = Vec::new();
-    for part_lines in collected {
-        lines.extend(part_lines);
+    if changes.enabled()
+        && [
+            inline_cte.then_some(target.keyword.start),
+            using.as_ref().map(|sources| sources.clause.keyword.start),
+            condition.as_ref().map(|(clause, _)| clause.keyword.start),
+            returning.as_ref().map(|items| items.clause.keyword.start),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|start| leading_gap(text, start) != gap)
+    {
+        changes.record(target.keyword, strategy.doc());
     }
-    Some(lines.join("\n"))
+    let start = output.len();
+    output.push_str("delete from ");
+    output.push_str(&collapse(target.body));
+    if changes.enabled() && text[target.keyword.start..target_part.end].trim_end() != &output[start..] {
+        changes.record(target.keyword, DmlHeaderEdit::InlineTarget.doc());
+    }
+    if let Some(using) = using {
+        output.push_str(gap);
+        using.render("using", &mut output, changes);
+    }
+    if let Some((clause, condition)) = condition {
+        output.push_str(gap);
+        render_where(clause, condition, &mut output, changes);
+    }
+    if let Some(returning) = returning {
+        output.push_str(gap);
+        returning.render(gap, &mut output, changes);
+    }
+    Some(output)
 }
 
 /// 只渲染 M1 列出的形态；其他方言扩展（多表、order by、limit 等）交给上层跳过。
@@ -108,56 +182,6 @@ fn delete_parts(text: &str) -> Option<Vec<Part>> {
         parts[index].end = parts.get(index + 1).map_or(text.len(), |next| next.keyword);
     }
     Some(parts)
-}
-
-/// 简单判定同 R11：`returning` ≤3 且不触发 R7，其余子句元素 ≤1，`using` 无 join。
-///
-/// CTE 在调用前已确认各体简单。
-fn delete_simple(text: &str, parts: &[Part]) -> bool {
-    for part in parts {
-        let body = part.body(text);
-        match part.kind {
-            DeletePart::With => {}
-            DeletePart::DeleteFrom => {
-                if splitter::split_elements("from", body).len() > 1 || decision::has_join(body) {
-                    return false;
-                }
-            }
-            DeletePart::Using => {
-                if splitter::split_elements("from", body).len() > 1 || decision::has_join(body) {
-                    return false;
-                }
-            }
-            DeletePart::Where => {
-                if crate::sql::postgresql::dql::r#where::parse(body).elements.len() > 1 {
-                    return false;
-                }
-            }
-            DeletePart::Returning => {
-                let elements = super::returning_elements(body);
-                if elements.len() > 3 || decision::needs_break("select", &elements) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-fn render_delete_part(text: &str, part: Part) -> Vec<String> {
-    let body = part.body(text);
-    match part.kind {
-        DeletePart::With => vec![format!("with {}", collapse(body))],
-        DeletePart::DeleteFrom => vec![format!("delete from {}", collapse(body))],
-        DeletePart::Using => using_lines(body),
-        DeletePart::Where => where_lines(body),
-        DeletePart::Returning => returning_lines(body),
-    }
-}
-
-/// `using` 按 R6/R23：join 随 `using` 缩进独占一行，首表留同行。
-fn using_lines(body: &str) -> Vec<String> {
-    table_lines(body, "using")
 }
 
 /// CTE 正文是否都简单；`as materialized` 等未支持的写法返回 `false`。

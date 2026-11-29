@@ -11,8 +11,8 @@ use crate::sql::parse::Dialect;
 
 /// 一段 SQL 的结构：全部 `Query` 节点（文档序）。
 ///
-/// `Query::span()` 会漏掉表达式外包的括号（例如 `in (select ...)` 的 `)`），
-/// 所以这些区间只当“查询正文”使用，不拿来当语句边界。
+/// `Query::span()` 提供查询正文的结构锚点，外层括号属于调用方的语法。
+/// 布局使用词法边界补齐正文，避免依赖 AST span 覆盖所有 token 和空白。
 pub struct Structure {
     pub queries: Vec<Span>,
     dialect: Dialect,

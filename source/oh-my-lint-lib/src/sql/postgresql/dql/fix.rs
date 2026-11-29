@@ -318,6 +318,39 @@ mod tests {
     }
 
     #[test]
+    fn aligns_cte_with_a_displaced_opening_parenthesis() {
+        use crate::model::{Block, Language, Rule};
+        use crate::span::Span;
+
+        let sql = "select '前置';\n\nwith\nrecursive x (n) as\n   (\n       select 1\n       union all\n       select n + 1 from x where n < 2\n   )\nselect *\nfrom x;";
+        let expected = "select '前置';\n\nwith\nrecursive x (n) as (\n    select 1\n    union all\n    select n + 1 from x where n < 2\n)\nselect *\nfrom x;";
+        let block = Block { span: Span::new(0, sql.len()), text: sql.to_owned(), language: Language::Sql };
+        let open = sql.find("(\n       select").expect("displaced CTE opener");
+
+        let rule = crate::sql::SqlRule::default();
+        let findings = rule.check(&block);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].code.as_deref(), Some("align-subquery-body"));
+        assert_eq!(findings[0].span, Span::new(open, open + 1));
+
+        let fix = rule.fix(&block).expect("fix the CTE frame");
+        assert_eq!(fix.codes, ["align-subquery-body"]);
+        assert_eq!(fix.edits[0].replacement, expected);
+        assert!(crate::sql::check(expected).is_empty());
+        assert_eq!(crate::sql::format(expected).expect("second fix"), expected);
+    }
+
+    #[test]
+    fn aligns_cte_around_derived_values_and_preserves_literal_newlines() {
+        let sql = "with\nrecursive x (n) as\n   (\n       select n from (\n           values\n           (1 ),\n           (20)\n       ) v (n)\n       union all\n       select n + 1 from x where n < 2 and 'a\nb' = 'a\nb'\n   )\nselect *\nfrom x;";
+        let expected = "with\nrecursive x (n) as (\n    select n from (\n        values\n        (1 ),\n        (20)\n    ) v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect *\nfrom x;";
+        let fixed = crate::sql::format(sql).expect("align CTE and format its branches");
+        assert_eq!(fixed, expected);
+        assert!(crate::sql::check(&fixed).is_empty());
+        assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+    }
+
+    #[test]
     fn aligns_cte_closing_paren() {
         let sql = "with\nx as (\n    select a\n    from t\n    where a = 1 and b = 2 and c = 3 and d = 4\n    )\nselect a from x";
         let fixed = crate::sql::fix::format(sql).expect("format");

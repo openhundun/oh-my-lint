@@ -14,7 +14,7 @@ struct Cli {
 enum Command {
     /// Check SQL blocks in files or directories.
     Check(CheckArgs),
-    /// Fix SQL blocks. Defaults to a dry run.
+    /// Fix SQL blocks. File inputs default to a dry run.
     Fix(FixArgs),
     /// List built-in rule families and their rule IDs.
     Rules(RulesArgs),
@@ -76,7 +76,7 @@ struct FixArgs {
     /// Fix only blocks within the L:C-L:C range.
     #[arg(long)]
     range: Option<String>,
-    /// Read code from standard input.
+    /// Read code from standard input and write the fixed document to standard output.
     #[arg(long, conflicts_with_all = ["file", "write"])]
     stdin: bool,
     /// Filename used to detect the language of standard input.
@@ -85,9 +85,8 @@ struct FixArgs {
     /// Set the input language explicitly. Only sql is supported.
     #[arg(long)]
     lang: Option<String>,
-    /// Preview fixes without writing files.
+    /// Preview fixes without writing files; exit with status 1 if changes are needed.
     #[arg(long, conflicts_with = "write")]
-    #[allow(dead_code)]
     dry_run: bool,
     /// Output a unified diff.
     #[arg(long)]
@@ -162,11 +161,9 @@ struct FixOut {
     written: bool,
 }
 
-impl FixOut {
-    fn print_applied_codes(&self) {
-        if !self.applied_codes.is_empty() {
-            eprintln!("{} [{}] applied_codes={:?}", self.file, self.block_range, self.applied_codes);
-        }
+fn print_applied_codes(file: &str, block_range: &str, codes: &[String]) {
+    if !codes.is_empty() {
+        eprintln!("{file} [{block_range}] applied_codes={codes:?}");
     }
 }
 
@@ -276,13 +273,37 @@ fn fix(engine: &oh_my_lint_lib::engine::Engine, args: FixArgs) -> oh_my_lint_lib
 }
 
 fn fix_stdin(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_lint_lib::error::Result<u8> {
+    use std::io::Write as _;
+
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let path = stdin_path(args)?;
     let document = oh_my_lint_lib::source::Document::from_text(path, text)?;
     let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
     let fixes = engine.apply(&document, range, args.unsafe_fixes);
-    emit_fixes(&document, fixes, args, false, true)
+    if args.json || args.diff {
+        return emit_fixes(&document, fixes, args, false, true);
+    }
+
+    let mut stdout = std::io::stdout().lock();
+    let original = document.text.as_bytes();
+    let mut cursor = 0;
+    let mut failed = false;
+    let mut file = None;
+    for fix in fixes {
+        let span = fix.block_span;
+        stdout.write_all(&original[cursor..span.start])?;
+        stdout.write_all(fix.fixed.as_bytes())?;
+        cursor = span.end;
+        failed |= !fix.skipped.is_empty() || !fix.remaining.is_empty() || (args.dry_run && fix.fixed != fix.original);
+        if !fix.applied_codes.is_empty() {
+            let file = file.get_or_insert_with(|| display_path(&document.path));
+            print_applied_codes(file, &block_range(&document, span.start, span.end), &fix.applied_codes);
+        }
+    }
+    stdout.write_all(&original[cursor..])?;
+    stdout.flush()?;
+    Ok(u8::from(failed))
 }
 
 fn fix_file(engine: &oh_my_lint_lib::engine::Engine, file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_my_lint_lib::error::Result<u8> {
@@ -332,7 +353,7 @@ fn emit_fixes(document: &oh_my_lint_lib::source::Document, mut fixes: Vec<oh_my_
     } else if snippet && !args.diff {
         for outcome in &outputs {
             println!("{}", outcome.fixed_text);
-            outcome.print_applied_codes();
+            print_applied_codes(&outcome.file, &outcome.block_range, &outcome.applied_codes);
         }
     } else {
         print_outcomes(&outputs, args);
@@ -364,12 +385,10 @@ fn is_sql_file(document: &oh_my_lint_lib::source::Document) -> bool {
 fn file_end_output(document: &oh_my_lint_lib::source::Document, text: &str, code: &str) -> FixOut {
     let file = display_path(&document.path);
     let patch = oh_my_lint_lib::diff::unified(&file, &document.text, text);
-    let (start_line, start_column) = document.line_col(text.len() - 1);
-    let (end_line, end_column) = document.line_col(document.text.len());
     let rule = oh_my_lint_lib::model::Rule::id(&oh_my_lint_lib::sql::SqlRule::default());
     FixOut {
         file,
-        block_range: format!("{start_line}:{start_column}-{end_line}:{end_column}"),
+        block_range: block_range(document, text.len() - 1, document.text.len()),
         fixed_text: "\n".to_owned(),
         patch,
         applied: vec![rule.to_owned()],
@@ -385,12 +404,10 @@ fn outputs(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint_li
         .into_iter()
         .map(|fix| {
             let fixed_document = oh_my_lint_lib::source::Document { path: fix.path, text: fix.fixed, blocks: Vec::new() };
-            let (start_line, start_column) = document.line_col(fix.block_span.start);
-            let (end_line, end_column) = document.line_col(fix.block_span.end);
             let remaining = fix.remaining.into_iter().map(|finding| finding_output(Some(&fixed_document), finding)).collect();
             FixOut {
                 file: display_path(&document.path),
-                block_range: format!("{start_line}:{start_column}-{end_line}:{end_column}"),
+                block_range: block_range(document, fix.block_span.start, fix.block_span.end),
                 patch: oh_my_lint_lib::diff::unified(&display_path(&document.path), &fix.original, &fixed_document.text),
                 fixed_text: fixed_document.text,
                 applied: fix.applied,
@@ -401,6 +418,12 @@ fn outputs(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint_li
             }
         })
         .collect()
+}
+
+fn block_range(document: &oh_my_lint_lib::source::Document, start: usize, end: usize) -> String {
+    let (start_line, start_column) = document.line_col(start);
+    let (end_line, end_column) = document.line_col(end);
+    format!("{start_line}:{start_column}-{end_line}:{end_column}")
 }
 
 fn finding_output(document: Option<&oh_my_lint_lib::source::Document>, finding: oh_my_lint_lib::model::Finding) -> FindingOut {
@@ -427,7 +450,7 @@ fn print_outcomes(outcomes: &[FixOut], args: &FixArgs) {
     if args.diff {
         for outcome in outcomes {
             print!("{}", outcome.patch);
-            outcome.print_applied_codes();
+            print_applied_codes(&outcome.file, &outcome.block_range, &outcome.applied_codes);
         }
         return;
     }

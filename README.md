@@ -23,11 +23,13 @@ v0.1 只实现 **SQL 断行与 token 规范化**（规则 `sql-break`）：DQL �
 | `oh-my-lint check <paths> [--dialect <name>] [--json] [--statistics] [--max-warnings N]` | 检查 SQL 块；`--max-warnings` 默认 `0`，findings 数超过它才以 `1` 退出 |
 | `oh-my-lint fix <paths> [--dialect <name>] [--dry-run] [--diff] [--write] [--unsafe]` | 修复 SQL 块；默认 dry-run，只有 `--write` 才写回文件 |
 | `oh-my-lint fix --file <path> --range L:C-L:C [--dry-run] [--diff] [--json]`      | 只修复落在指定行列范围内的块                                                  |
-| `oh-my-lint fix --stdin [--stdin-filename <path>] [--lang sql]`                   | 从标准输入读代码，把修复后的块文本写到标准输出                                |
+| `oh-my-lint fix --stdin [--stdin-filename <path>] [--lang sql] [--range L:C-L:C]`  | 从标准输入读取文档，输出修复后的完整文档                                    |
 | `oh-my-lint rules [--json]`                                                       | 列出内置规则名及说明                                                          |
 | `oh-my-lint explain <rule-or-code>`                                               | 按规则族或编码查说明，例如 `oh-my-lint explain break-many-conditions`          |
 
 退出码：`0` 干净或修复后无剩余发现；`1` 有 findings，或 dry-run 下会改动，或仍有 skipped；`2` 参数、I/O、解析或修复被拒绝。
+
+普通 `fix --stdin` 可作为管道过滤器。修复成功退出 `0`，并保留选中块之外的字节和文件尾换行。用 `--dry-run`、`--diff` 或 `--json` 预览 stdin 修复时，有改动则退出 `1`。
 
 `check --json` outputs `{ "findings": [...], "summary": {...} }`. `fix --json` outputs an array of edits with `file`, `block_range`, `fixed_text`, `patch`, `applied`, `skipped`, `remaining`, and `written`. When applicable, a finding also has `code` and a fix has `applied_codes`.
 

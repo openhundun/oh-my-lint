@@ -38,13 +38,12 @@ pub(crate) enum ExplainEdit {
 const BOOLEAN_OPTIONS: [&str; 11] = ["analyze", "analyse", "verbose", "costs", "settings", "buffers", "wal", "timing", "summary", "generic_plan", "memory"];
 
 pub(super) fn layout_explain(text: &str, statement: &Statement, dialect: Dialect, changes: &mut Changes) -> Option<String> {
-    let index = lexer::LineIndex::new(text);
-    let span = index.span(text, statement.span())?;
-    let original_header = &text[..span.start];
+    let start = explained_statement_start(text, statement)?;
+    let original_header = &text[..start];
     let header = explain_header(original_header)?;
-    let query_slice = &text[span.start..];
+    let query_slice = &text[start..];
     let query_text = query_slice.trim();
-    let query_start = span.start + query_slice.len() - query_slice.trim_start().len();
+    let query_start = start + query_slice.len() - query_slice.trim_start().len();
     if query_text.is_empty() {
         return None;
     }
@@ -76,6 +75,25 @@ pub(super) fn layout_explain(text: &str, statement: &Statement, dialect: Dialect
         }
     }
     Some(format!("{header}\n{rendered}"))
+}
+
+fn explained_statement_start(text: &str, statement: &Statement) -> Option<usize> {
+    let start = lexer::LineIndex::new(text).span(text, statement.span())?.start;
+    if !matches!(statement, Statement::Query(_)) || !text[start..].starts_with('(') {
+        return Some(start);
+    }
+
+    // sqlparser 0.64 starts a VALUES span at the first row, after VALUES or VALUE.
+    let mut preceding = lexer::tokens(&text[..start]).into_iter().rev().filter(|token| token.kind != lexer::Kind::Whitespace);
+    let keyword = match preceding.next() {
+        Some(token) if token.kind == lexer::Kind::Word && token.text == "row" => preceding.next(),
+        token => token,
+    };
+    Some(
+        keyword
+            .filter(|token| token.kind == lexer::Kind::Word && matches!(token.text, "values" | "value"))
+            .map_or(start, |token| token.start),
+    )
 }
 
 /// `explain` 头一行：选项以 `, ` 连接，布尔值统一 `true`/`false`。
@@ -127,4 +145,20 @@ fn starts_with_word(text: &str, word: &str) -> bool {
         return false;
     };
     rest.chars().next().is_none_or(|character| !(character.is_alphanumeric() || character == '_' || character == '$'))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keeps_values_keyword_with_the_explained_query() {
+        let source = "explain values (1);";
+        let expected = "explain\nvalues (1);";
+        let findings = crate::sql::check(source);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].code.as_deref(), Some("break-explain-statement"));
+        assert_eq!(&source[findings[0].span.start..findings[0].span.end], "explain");
+        assert_eq!(crate::sql::format(source).unwrap(), expected);
+        assert!(crate::sql::check(expected).is_empty());
+        assert_eq!(crate::sql::format(expected).unwrap(), expected);
+    }
 }

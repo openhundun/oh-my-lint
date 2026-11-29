@@ -65,7 +65,7 @@ pub(crate) enum WithShapeRule {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WithEdit {
     Header(Mode),
-    Close,
+    Open,
     Shape(WithShapeRule),
 }
 
@@ -86,13 +86,12 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, f
     let expected = strategy.mode();
     match expected {
         Mode::Break => {
-            let multiline = matches!(tokens.get(1), Some(token) if token.kind == Kind::Whitespace && token.text.contains('\n'));
-            if !multiline {
-                let mut end = first.text.len();
-                let bytes = text.as_bytes();
-                while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
-                    end += 1;
-                }
+            let with_end = first.text.len();
+            let end = text.len() - text[with_end..].trim_start().len();
+            let aligned = text[with_end..end]
+                .rsplit_once('\n')
+                .is_some_and(|(_, padding)| padding.len() == indent && padding.bytes().all(|byte| byte == b' '));
+            if !aligned {
                 found.push(Violation {
                     expected,
                     span: Span::new(base, base + end),
@@ -118,19 +117,34 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, f
     }
     if expected == Mode::Break {
         for inner in bodies {
-            let before = &text[..inner.start];
-            let trimmed = before.trim_end();
-            if !trimmed.ends_with('(') {
+            let before_body = text[..inner.start].trim_end();
+            let Some(before_open) = before_body.strip_suffix('(') else {
+                continue;
+            };
+            let open = before_open.len();
+            let previous = tokens.partition_point(|token| token.start < open);
+            let Some(as_token) = tokens[..previous].iter().rfind(|token| token.kind != Kind::Whitespace) else {
+                continue;
+            };
+            if as_token.kind != Kind::Word || !as_token.text.eq_ignore_ascii_case("as") {
                 continue;
             }
-            let before_paren = trimmed[..trimmed.len() - 1].trim_end();
-            if !before_paren.to_ascii_lowercase().ends_with("as") {
-                continue;
+            let as_end = as_token.start + as_token.text.len();
+            if text[as_end..open].contains('\n') {
+                // Place the opener before the subquery decides the body's and closer's indentation.
+                found.push(Violation {
+                    expected: Mode::Inline,
+                    span: Span::new(base + as_end, base + open),
+                    indent,
+                    next_indent: None,
+                    layout: ClausePlan::Local {
+                        doc: SubqueryShapeRule::AlignBody.doc(),
+                        anchor: Span::new(base + open, base + open + 1),
+                        edit: QueryEdit::With(WithEdit::Open),
+                    },
+                });
             }
             let close = inner.end;
-            if close >= text.len() {
-                continue;
-            }
             if text.as_bytes().get(close) == Some(&b')') {
                 let mut comma = close + 1;
                 while text.as_bytes().get(comma).is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
@@ -165,28 +179,6 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, f
                     }
                 }
             }
-            if !crate::sql::splitter::has_top_level_newline(&text[inner.start..inner.end]) {
-                continue;
-            }
-            let line_start = text[..close].rfind('\n').map_or(0, |index| index + 1);
-            let prefix = &text[line_start..close];
-            let aligned = prefix.chars().all(|character| character == ' ' || character == '\t') && prefix.len() == indent;
-            if aligned {
-                continue;
-            }
-            let same_line = !prefix.chars().all(|character| character == ' ' || character == '\t');
-            let span_start = if same_line { close } else { line_start };
-            found.push(Violation {
-                expected: Mode::Break,
-                span: Span::new(base + span_start, base + close + 1),
-                indent,
-                next_indent: None,
-                layout: ClausePlan::Local {
-                    doc: SubqueryShapeRule::AlignBody.doc(),
-                    anchor: Span::new(base + close, base + close + 1),
-                    edit: QueryEdit::With(WithEdit::Close),
-                },
-            });
         }
     }
     let clauses = crate::sql::splitter::clause_spans(text);
@@ -274,15 +266,7 @@ pub(super) fn render(text: &str, violation: &Violation, edit: WithEdit) -> Optio
             Some(format!("with {} ({})", collapse(cte.header), collapse(cte.body)))
         }
         WithEdit::Header(Mode::Break) => Some(format!("with\n{}", " ".repeat(violation.indent))),
-        WithEdit::Close => {
-            let pad = " ".repeat(violation.indent);
-            let original = &text[violation.span.start..violation.span.end];
-            Some(if original.starts_with(' ') || original.starts_with('\t') {
-                format!("{pad})")
-            } else {
-                format!("\n{pad})")
-            })
-        }
+        WithEdit::Open => Some(" ".to_owned()),
         WithEdit::Shape(WithShapeRule::Separator) => Some(format!("\n{}", " ".repeat(violation.indent))),
         WithEdit::Shape(WithShapeRule::Query) => {
             let keyword = text[violation.span.start..violation.span.end].trim();

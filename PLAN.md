@@ -186,7 +186,7 @@ git diff --check
 - `astmap` 目前只有 Query span；子句级 span 是 P1/P3 的主要基础工作。
 - 旧 `checker/fix` 作为 renderer 内部 planner/renderer 保留；check 已不再走独立违规检测路径。
 - 文件层重排风险最高，必须最后接入并有公司语料差分。
-- 白名单当前 2 findings（`collate.sql` 的 CTE 闭括号与主查询 `from`），作为已知布局缺口记录。
+- PostgreSQL 白名单曾在 `collate.sql` 留下两条布局诊断。P10 已验证对应的最小样例，历史快照见 [`WHITELIST.md`](public/postgres-regress/WHITELIST.md#验证快照)。
 
 ## 进度
 
@@ -205,6 +205,7 @@ git diff --check
 | P9.2 SELECT 投影策略编码 | done | — | 投影列表共用有序策略、归因与说明 |
 | P9.3 FROM / JOIN 策略编码 | done | — | `FROM` 来源列表与显式 `JOIN` 版式共用策略、归因与说明；逗号改写仍按原版式生效 |
 | P9.4 其余 SQL 规则 | done | — | 查询、DML、DDL、token 和文件编辑均可按 ID 查说明；保留原版式与检查边界 |
+| P10 SQL 健壮性与 CLI 体验 | done | — | UTF-8、嵌套 `VALUES`、递归 CTE、`EXPLAIN VALUES` 与 stdin 过滤器的定向回归 |
 
 ## P8 条件块
 
@@ -242,3 +243,9 @@ git diff --check
 - 每个 `#[rule(...)]` 声明英文 kebab-case ID、判据说明、版式、理由和示例。互斥策略另外声明 `when` / `output`，由 `#[clause_rules]` 按顺序选择；独立编辑在实际修改点引用规则，不增加选择器。两者都生成供 `check`、`fix`、`rules --json` 和 `explain` 使用的同一份元数据。
 - 新行为优先挂在有明确职责的类型上：例如 `ConditionStrategy` 选版式，`ConditionLayout` 规划和渲染，`ConditionBody` 判断合规。只为命名不空造结构体，不批量搬迁无关函数。
 - 覆盖剩余查询子句、子查询和表达式、DML/DDL、token 及文件级编辑。归因使用原文锚点，忽略父级重建或后续阶段恢复的临时修改；解析门禁和输出复验不变。`sql-break` 保持为规则族，不增加开关或扩大 `check` 的覆盖范围。
+
+## P10 sqlparser 兼容边界
+
+- Cargo 使用发行版 `sqlparser 0.64.0`。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
+- `postgresql/dml/explain.rs` 在 AST span 落在首个 `VALUES` 行括号时，用前方 token 找回查询关键字。`VALUES (1), (2)` 在 `0.64.0` 和[上游 `3ac3cc3`](https://github.com/apache/datafusion-sqlparser-rs/commit/3ac3cc33ffe6b211f03e6f0cad9897c5259e6ac2) 的 span 都是 `1:8..1:16`，预期 `1:1..1:16`。上游可单独评审关键字 span（[#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)）。依赖版本能提供完整 span 时，可删除这段回退。
+- 已用这两个版本逐项验证 [PostgreSQL 语法缺口](public/sqlfluff/SOURCES.md#parser-coverage-gaps)。每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。

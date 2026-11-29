@@ -45,9 +45,9 @@ pub(crate) enum SubqueryStrategy {
 pub(crate) enum SubqueryShapeRule {
     #[rule(
         code = "align-subquery-body",
-        description = "Align a multiline subquery body with its parentheses",
-        trigger = "A multiline non-simple nested query does not start or end at the required indentation. A multiline CTE can also have a closing parenthesis misaligned with WITH.",
-        layout = "Start the query four spaces in on its own line. In a WITH list, align its closing parenthesis with the WITH header; otherwise align it with the opening line.",
+        description = "Align the parentheses and body of a multiline subquery",
+        trigger = "A multiline non-simple nested query has a misaligned body or closing parenthesis, or a CTE opening parenthesis is on a different line from AS.",
+        layout = "Keep the opening parenthesis on the CTE header line. Start the body four spaces in on its own line and align the closing parenthesis with the opening line.",
         rationale = "Consistent body and closing indentation marks the limits of the nested query.",
         before = "select a\nfrom (select a\n    from t\n    where a = 1 and b = 2) s;",
         after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) s;"
@@ -82,10 +82,9 @@ pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, f
             };
             let indent = line_indent(statement_text, open);
             let actual = &statement_text[open + 1..close];
-            let starts = actual
+            let starts = statement_text[open + 1..block.start]
                 .strip_prefix('\n')
-                .and_then(|rest| rest.as_bytes().get(..indent + 4))
-                .is_some_and(|prefix| prefix.iter().all(|&byte| byte == b' '));
+                .is_some_and(|padding| padding.len() == indent + 4 && padding.bytes().all(|byte| byte == b' '));
             let ends = actual.rsplit_once('\n').is_some_and(|(_, suffix)| suffix.len() == indent && suffix.bytes().all(|byte| byte == b' '));
             if starts && ends {
                 return false;
@@ -180,18 +179,29 @@ pub(crate) fn format_nested_traced(block: &str, indent: usize, dialect: Dialect,
 fn indent_block(body: &str, indent: usize) -> String {
     let padding = " ".repeat(indent + 4);
     let pad = " ".repeat(indent);
-    let trimmed = body.trim_start();
-    let mut lines = trimmed.lines();
-    let Some(first) = lines.next() else {
-        return String::new();
-    };
-    let mut rendered = format!("\n{padding}{}", first.trim_end());
-    for line in lines {
-        rendered.push('\n');
-        if !line.trim().is_empty() {
-            rendered.push_str(&padding);
-            rendered.push_str(line.trim_end());
+    let body = body.trim();
+    let mut rendered = String::new();
+    let mut start = 0;
+    // Only indent at whitespace token boundaries. A literal or quoted name can span lines.
+    for token in lexer::tokens(body).into_iter().filter(|token| token.kind == Kind::Whitespace) {
+        for (offset, _) in token.text.match_indices('\n') {
+            let end = token.start + offset;
+            let line = body[start..end].trim_end();
+            rendered.push('\n');
+            if !line.is_empty() {
+                rendered.push_str(&padding);
+                rendered.push_str(line);
+            }
+            start = end + 1;
         }
+    }
+    if start < body.len() {
+        rendered.push('\n');
+        rendered.push_str(&padding);
+        rendered.push_str(&body[start..]);
+    }
+    if rendered.is_empty() {
+        return rendered;
     }
     rendered.push('\n');
     rendered.push_str(&pad);

@@ -40,8 +40,7 @@ pub struct Element {
 /// 切出深度 0 的子句；正文包含关键字后的空白，直到下一个子句或文本结束。
 pub fn clause_spans(text: &str) -> Vec<Clause> {
     let masked = crate::sql::lexer::mask(text);
-    let low = masked.to_ascii_lowercase();
-    let bytes = low.as_bytes();
+    let bytes = masked.as_bytes();
     let mut marks: Vec<(usize, &'static str)> = Vec::new();
     let mut depth: i32 = 0;
     let mut index = 0;
@@ -58,13 +57,12 @@ pub fn clause_spans(text: &str) -> Vec<Clause> {
             index += 1;
             continue;
         }
-        if depth == 0 && (index == 0 || !is_word(bytes[index - 1])) {
+        if depth == 0 && (index == 0 || !is_identifier_byte(bytes[index - 1])) {
             let matched = CLAUSE_KEYWORDS.iter().copied().find(|kind| {
-                if *kind == "from" && previous_word(&low, index).is_some_and(|word| word == "distinct") {
-                    return false;
-                }
-                low.get(index..)
-                    .is_some_and(|rest| rest.starts_with(kind) && !rest.as_bytes().get(kind.len()).is_some_and(|byte| is_word(*byte)))
+                let end = index + kind.len();
+                bytes.get(index..end).is_some_and(|word| word.eq_ignore_ascii_case(kind.as_bytes()))
+                    && !bytes.get(end).is_some_and(|&byte| is_identifier_byte(byte))
+                    && (*kind != "from" || !previous_word(bytes, index).eq_ignore_ascii_case(b"distinct"))
             });
             if let Some(kind) = matched {
                 marks.push((index, kind));
@@ -330,8 +328,7 @@ fn neutralize_pg_dump(text: &str) -> std::borrow::Cow<'_, str> {
                 in_copy = false;
             }
         } else if starts_copy_from_stdin(trimmed) {
-            // 连 COPY 头一起抹掉：词法器看到 `COPY ... FROM stdin` 会把余下文本
-            // 全部当成 CopyData，后续语句也会被吞掉。
+            // COPY 的头部和数据属于同一个不透明区间，均不参与 SQL 布局。
             ranges.push((offset, end));
             in_copy = true;
         } else if trimmed.starts_with('\\') {
@@ -557,18 +554,22 @@ pub fn is_join_modifier(word: &str) -> bool {
     matches!(word.to_ascii_lowercase().as_str(), "left" | "right" | "full" | "inner" | "cross" | "natural" | "outer")
 }
 
-/// 关键字前最近的单词（小写文本）。
-fn previous_word(text: &str, index: usize) -> Option<&str> {
-    let bytes = text.as_bytes();
+/// 关键字前最近的未加引号的单词；没有单词时返回空切片。
+fn previous_word(bytes: &[u8], index: usize) -> &[u8] {
     let mut end = index;
     while end > 0 && bytes[end - 1].is_ascii_whitespace() {
         end -= 1;
     }
     let mut start = end;
-    while start > 0 && is_word(bytes[start - 1]) {
+    while start > 0 && is_identifier_byte(bytes[start - 1]) {
         start -= 1;
     }
-    (start < end).then_some(&text[start..end])
+    &bytes[start..end]
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    // PostgreSQL treats high bytes and '$' as identifier continuations.
+    is_word(byte) || !byte.is_ascii() || byte == b'$'
 }
 
 fn is_word(byte: u8) -> bool {
@@ -629,6 +630,37 @@ mod tests {
         assert_eq!(clauses.len(), 3);
         assert_eq!(clauses[2].kind, "where");
         assert_eq!(&sql[clauses[2].body_start..clauses[2].body_end], " b is distinct from 'x' and c is not distinct from 'y'");
+    }
+
+    #[test]
+    fn checks_and_formats_bare_unicode_identifier() {
+        let sql = "select Ä from t;";
+        assert!(!crate::sql::check(sql).is_empty());
+
+        let formatted = crate::sql::format(sql).expect("format Unicode identifier");
+        assert_eq!(formatted, "select ä from t;");
+        assert!(crate::sql::check(&formatted).is_empty());
+        assert_eq!(crate::sql::format(&formatted).expect("reformat Unicode identifier"), formatted);
+    }
+
+    #[test]
+    fn checks_and_formats_mixed_case_clauses_without_splitting_identifiers() {
+        let sql = "SeLeCt äFrOm, FrOmé, x$FrOm, édIsTiNcT FrOm t WhErE é Is NoT DiStInCt FrOm 'ÄFrOm';";
+        let clauses = crate::sql::splitter::clause_spans(sql);
+        assert_eq!(clauses.len(), 3);
+        assert_eq!(&sql[clauses[0].body_start..clauses[0].body_end], " äFrOm, FrOmé, x$FrOm, édIsTiNcT ");
+        assert_eq!(clauses[1].kind, "from");
+        assert_eq!(&sql[clauses[1].keyword_start..clauses[1].body_end], "FrOm t ");
+        assert_eq!(clauses[2].kind, "where");
+        assert_eq!(&sql[clauses[2].body_start..clauses[2].body_end], " é Is NoT DiStInCt FrOm 'ÄFrOm';");
+
+        assert!(!crate::sql::check(sql).is_empty());
+        let formatted = crate::sql::format(sql).expect("format mixed-case SQL");
+        for preserved in ["äfrom", "fromé", "x$from", "édistinct", "from t", "é is not distinct from 'ÄFrOm'"] {
+            assert!(formatted.contains(preserved), "missing {preserved:?} in {formatted}");
+        }
+        assert!(crate::sql::check(&formatted).is_empty());
+        assert_eq!(crate::sql::format(&formatted).expect("reformat mixed-case SQL"), formatted);
     }
 
     #[test]

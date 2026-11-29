@@ -40,21 +40,20 @@ Skipped because of comments: `cast_with_whitespaces.sql`, `hash_operators.sql`,
 
 ## Parser coverage gaps
 
-Planned formatter policy: a statement that cannot be parsed is skipped and kept
-byte-for-byte; it is not rewritten and not reported as a corpus error. This also
-lets handlebars-like syntax pass through untouched for now.
-
-Observed `sqlparser 0.64.0` gaps, to report upstream:
+A statement that the parser rejects is preserved byte for byte and produces no
+statement finding (R34). The following PostgreSQL syntax gaps reproduce with
+both the published `sqlparser 0.64.0` and upstream [`3ac3cc3`](https://github.com/apache/datafusion-sqlparser-rs/commit/3ac3cc33ffe6b211f03e6f0cad9897c5259e6ac2).
 
 | Construct | Example | Parser error |
 | --- | --- | --- |
 | `ALTER TABLE ... SET TABLESPACE` | `alter table distributors set tablespace fasttablespace;` | `Expected: (, found: tablespace` |
 | index tablespace | `create index code_idx on films (code) tablespace indexspace;` | `Expected: end of statement, found: tablespace` |
-| CTAS `USING method` | `create table t1 using method as (select ...);` | `Expected: end of statement, found: using` |
-| column `STORAGE` / `COMPRESSION` | `a text storage plain` | `Expected: ',' or ')' after column definition, found: storage` |
-| `EXPLAIN ANALYZE VERBOSE` | `explain analyze verbose select 1;` | `Expected: end of statement, found: verbose` |
+| CTAS `USING method` | `create table t using heap as select 1;` | `Expected: end of statement, found: using` |
+| column `STORAGE` | `create table t (s text storage plain);` | `Expected: ',' or ')' after column definition, found: storage` |
+| column `COMPRESSION` | `create table t (s text compression pglz);` | `Expected: ',' or ')' after column definition, found: compression` |
 | `DELETE ... WHERE CURRENT OF` | `delete from tasks where current of c_tasks;` | `Expected: end of statement, found: of` |
-| table constraint `UNIQUE ... WITH (...)` | `unique (name) with (fillfactor=70)` | `Expected: ',' or ')' after column definition, found: with` |
+| table constraint `UNIQUE ... WITH (...)` | `create table t (id int, unique (id) with (fillfactor = 70));` | `Expected: ',' or ')' after column definition, found: with` |
+| `COLLATION FOR` | `select collation for ('abc'::text);` | `Expected: end of statement, found: (` |
 
 ## Phase-3 corpus
 

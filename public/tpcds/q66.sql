@@ -159,7 +159,7 @@ from (
         w_state,
         w_country,
         d_year
-) x
+) as x
 group by
     w_warehouse_name,
     w_warehouse_sq_ft,

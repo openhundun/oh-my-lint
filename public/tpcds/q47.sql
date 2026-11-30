@@ -47,7 +47,7 @@ v2 as (
         v1.sum_sales,
         v1_lag.sum_sales as psum,
         v1_lead.sum_sales as nsum
-    from v1, v1 v1_lag, v1 v1_lead
+    from v1, v1 as v1_lag, v1 as v1_lead
     where (
         1 = 1
         and v1.i_category = v1_lag.i_category

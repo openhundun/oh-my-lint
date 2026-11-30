@@ -1,4 +1,3 @@
--- More thorough testing of the PublicationObjectsSegment is in postgres_create_publication.sql.
 
 ALTER PUBLICATION abc ADD TABLE def;
 
@@ -19,8 +18,6 @@ ALTER PUBLICATION abc OWNER TO CURRENT_USER;
 ALTER PUBLICATION abc OWNER TO SESSION_USER;
 
 ALTER PUBLICATION abc RENAME TO def;
-
--- examples from https://www.postgresql.org/docs/15/sql-alterpublication.html
 
 ALTER PUBLICATION noinsert SET (publish = 'update, delete');
 

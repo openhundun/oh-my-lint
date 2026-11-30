@@ -1,10 +1,8 @@
--- Some more complicated Postgres function creations.
 
 create function add(integer, integer) returns integer
     as 'select $1 + $2;'
     language sql;
 
--- Quoted language options are deprecated but still supported
 create function add(integer, integer) returns integer
     as 'select $1 + $2;'
     language 'sql';
@@ -44,13 +42,11 @@ create or replace function increment(i integer) returns integer as $$
         END;
 $$ language plpgsql;
 
-
 create function dup(in int, out f1 int, out f2 text)
     as $$ SELECT $1, CAST($1 AS text) || ' is text' $$
     language sql;
 
 select * from dup(42);
-
 
 create type dup_result as (f1 int, f2 text);
 
@@ -68,7 +64,6 @@ create function dup(int) returns table("f1" int, "f2" text)
     as $$ SELECT $1, CAST($1 AS text) || ' is text' $$
     language sql;
 
-
 select * from dup(42);
 
 create function check_password(uname text, pass text)
@@ -84,7 +79,6 @@ END;
 $$  language plpgsql
     security definer
     set search_path = admin, pg_temp;
-
 
 begin;
 create function check_password(uname text, pass text)
@@ -162,8 +156,7 @@ begin atomic
   select 1
 
   union all
-
-  select 2;
+select 2;
 end;
 
 create or replace function tz_date(timestamp with time zone, text) returns date
@@ -180,12 +173,7 @@ BEGIN ATOMIC
        SET ordinality = ordinality + 1
      WHERE ordinality >= in_ordinality;
 
-    insert into storage.dimensions
-                (ordinality, fieldname, default_val, valid_from, valid_until)
-         values (in_ordinality, in_fieldname,
-                coalesce(in_default_val, 'notexist'),
-                coalesce(in_valid_from, '-infinity'),
-                coalesce(in_valid_until, 'infinity'))
+insert into storage.dimensions (ordinality, fieldname, default_val, valid_from, valid_until) values (in_ordinality, in_fieldname, coalesce(in_default_val, 'notexist'), coalesce(in_valid_from, '-infinity'), coalesce(in_valid_until, 'infinity'))
     returning *;
 end;
 

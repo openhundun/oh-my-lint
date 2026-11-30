@@ -1,7 +1,7 @@
 with
 ws_wh as (
     select ws1.ws_order_number, ws1.ws_warehouse_sk as wh1, ws2.ws_warehouse_sk as wh2
-    from web_sales ws1, web_sales ws2
+    from web_sales as ws1, web_sales as ws2
     where ws1.ws_order_number = ws2.ws_order_number and ws1.ws_warehouse_sk != ws2.ws_warehouse_sk
 )
 select
@@ -9,7 +9,7 @@ select
     sum(ws_ext_ship_cost) as "total shipping cost",
     sum(ws_net_profit) as "total net profit"
 from
-    web_sales ws1,
+    web_sales as ws1,
     date_dim,
     customer_address,
     web_site

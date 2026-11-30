@@ -33,7 +33,7 @@ inv as (
             w_warehouse_sk,
             i_item_sk,
             d_moy
-    ) foo
+    ) as foo
     where (case mean when 0 then 0 else stdev / mean end) > 1
 )
 select
@@ -47,7 +47,7 @@ select
     inv2.d_moy,
     inv2.mean,
     inv2.cov
-from inv inv1, inv inv2
+from inv as inv1, inv as inv2
 where (
     1 = 1
     and inv1.i_item_sk = inv2.i_item_sk

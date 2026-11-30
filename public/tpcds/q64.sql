@@ -31,20 +31,20 @@ cross_sales as (
         store_sales,
         store_returns,
         cs_ui,
-        date_dim d1,
-        date_dim d2,
-        date_dim d3,
+        date_dim as d1,
+        date_dim as d2,
+        date_dim as d3,
         store,
         customer,
-        customer_demographics cd1,
-        customer_demographics cd2,
+        customer_demographics as cd1,
+        customer_demographics as cd2,
         promotion,
-        household_demographics hd1,
-        household_demographics hd2,
-        customer_address ad1,
-        customer_address ad2,
-        income_band ib1,
-        income_band ib2,
+        household_demographics as hd1,
+        household_demographics as hd2,
+        customer_address as ad1,
+        customer_address as ad2,
+        income_band as ib1,
+        income_band as ib2,
         item
     where (
         1 = 1
@@ -110,7 +110,7 @@ select
     cs2.s3 as s32,
     cs2.syear,
     cs2.cnt
-from cross_sales cs1, cross_sales cs2
+from cross_sales as cs1, cross_sales as cs2
 where (
     1 = 1
     and cs1.item_sk = cs2.item_sk

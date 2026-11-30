@@ -1,4 +1,3 @@
--- Issue:2089
 alter function fn owner to auser;
 alter function fn(int, arg2 text) owner to auser;
 alter function fn owner to auser;

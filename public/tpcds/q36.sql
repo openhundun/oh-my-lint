@@ -10,7 +10,7 @@ results as (
         0 as g_class
     from
         store_sales,
-        date_dim d1,
+        date_dim as d1,
         item,
         store
     where (

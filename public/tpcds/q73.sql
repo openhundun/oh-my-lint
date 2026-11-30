@@ -26,7 +26,7 @@ from
             and store.s_county in ('Orange County', 'Bronx County', 'Franklin Parish', 'Williamson County')
         )
         group by ss_ticket_number, ss_customer_sk
-    ) dj,
+    ) as dj,
     customer
 where ss_customer_sk = c_customer_sk and (cnt between 1 and 5)
 order by

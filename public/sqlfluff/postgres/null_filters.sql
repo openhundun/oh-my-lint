@@ -1,4 +1,3 @@
--- Check nullability tests with standard and non-standard syntax
 SELECT
     nullable_field IS NULL as standard_is_null,
     nullable_field ISNULL as non_standard_is_null,

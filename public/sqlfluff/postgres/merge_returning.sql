@@ -1,5 +1,3 @@
--- PostgreSQL 17 added a RETURNING clause to MERGE.
--- https://www.postgresql.org/docs/17/sql-merge.html
 
 merge into customer_account ca
 using recent_transactions t

@@ -3,7 +3,7 @@ select
     item.i_brand_id as brand_id,
     item.i_brand as brand,
     sum(ss_ext_sales_price) as sum_agg
-from date_dim dt, store_sales, item
+from date_dim as dt, store_sales, item
 where (
     1 = 1
     and dt.d_date_sk = store_sales.ss_sold_date_sk

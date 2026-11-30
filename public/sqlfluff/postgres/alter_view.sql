@@ -1,4 +1,3 @@
--- issue:2094
 alter view myview alter date_column set default now();
 alter view myview alter int_column set default 1;
 alter view myview alter text_column set default 'value';

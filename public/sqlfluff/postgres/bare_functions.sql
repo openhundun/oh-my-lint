@@ -10,4 +10,3 @@ select
   session_user as col9,
   system_user as col10,
   user as col11;
-

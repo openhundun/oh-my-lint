@@ -1,19 +1,13 @@
-with
-w as materialized (
-    select * from other_table
-)
+with w as materialized (select * from other_table)
 select *
-from w w1
-join w w2 on w1.key = w2.ref
+from w as w1
+join w as w2 on w1.key = w2.ref
 where w2.key = 123;
 
-with
-w as not materialized (
-    select * from big_table
-)
+with w as not materialized (select * from big_table)
 select *
-from w w1
-join w w2 on w1.key = w2.ref
+from w as w1
+join w as w2 on w1.key = w2.ref
 where w2.key = 123;
 
 WITH RECURSIVE search_tree(id, link, data) AS (
@@ -46,11 +40,12 @@ WITH RECURSIVE search_graph(id, link, data, depth) AS (
 ) CYCLE id SET is_cycle USING path
 SELECT * FROM search_graph;
 
--- test that DML queries are also selectable
-with tbl as (
+with
+tbl as (
     insert into a values (5) returning *
 )
-select * from tbl;
+select *
+from tbl;
 
 with
 tbl as (

@@ -10,7 +10,6 @@ create domain mystr as text
 constraint not_empty check (length(value) > 0)
 constraint too_big check (length(value) <= 50000);
 
--- COLLATE and DEFAULT can come after the constraints, as pg_dump writes them.
 CREATE DOMAIN public.posint AS integer NOT NULL DEFAULT 1
 CONSTRAINT positive CHECK ((value > 0));
 

@@ -7,5 +7,5 @@ select json_value(raw_data, '$."id"');
 create table audit_log_entries (
     id          bigint   not null,
     action_type smallint not null generated always as (json_value(raw_data, '$."action_type"' returning smallint)) stored,
-    target_id   bigint            generated always as (json_value(raw_data, '$."target_id"' returning bigint)) stored
+    target_id   bigint generated always as (json_value(raw_data, '$."target_id"' returning bigint)) stored
 );

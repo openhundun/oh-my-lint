@@ -34,7 +34,6 @@ fetch backward 1 in c1;
 
 fetch backward all from c1;
 
--- A cursor named like a direction keyword
 FETCH next;
 
 FETCH next next;

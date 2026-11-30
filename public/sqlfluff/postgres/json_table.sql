@@ -1,14 +1,10 @@
--- PostgreSQL 17 JSON_TABLE syntax tests
--- Based on: https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-TABLE
 
--- FOR ORDINALITY and typed PATH columns, joined to the source table
 select
     o.order_id,
     li.line_no,
     li.sku,
     li.qty
-from orders o,
-    json_table(
+from orders as o, json_table(
         o.doc,
         '$.line_items[*]'
         columns(
@@ -16,9 +12,8 @@ from orders o,
             sku text path '$.sku',
             qty integer path '$.qty'
         )
-    ) li;
+    ) as li;
 
--- Lowercase function name, literal context item, implicit column path
 SELECT jt.*
 FROM json_table(
     '[{"a": 1, "b": "x"}]'::jsonb,
@@ -26,7 +21,6 @@ FROM json_table(
     COLUMNS (a int, b text)
 ) AS jt;
 
--- Named row path, ON EMPTY and ON ERROR behaviours on regular columns
 SELECT jt.*
 FROM products AS p,
     JSON_TABLE(
@@ -41,7 +35,6 @@ FROM products AS p,
         )
     ) AS jt;
 
--- EXISTS columns, with and without PATH
 SELECT jt.*
 FROM products AS p,
     JSON_TABLE(
@@ -55,7 +48,6 @@ FROM products AS p,
         )
     ) AS jt;
 
--- NESTED columns, with and without the PATH keyword, named and multi-level
 SELECT jt.*
 FROM shipments AS s,
     JSON_TABLE(
@@ -74,7 +66,6 @@ FROM shipments AS s,
         )
     ) AS jt;
 
--- Table-level ON ERROR behaviours
 SELECT jt.* FROM JSON_TABLE(
     '[1, 2]'::jsonb, '$[*]' COLUMNS (v int PATH '$') ERROR ON ERROR
 ) AS jt;
@@ -87,8 +78,6 @@ SELECT jt.* FROM JSON_TABLE(
     '[1, 2]'::jsonb, '$[*]' COLUMNS (v int PATH '$') EMPTY ARRAY ON ERROR
 ) AS jt;
 
--- Any behaviour in each ON ERROR position. PostgreSQL's grammar accepts these and
--- only rejects unsupported combinations when the query is analysed.
 SELECT jt.* FROM JSON_TABLE(
     '[1]'::jsonb,
     '$[*]'
@@ -99,7 +88,6 @@ SELECT jt.* FROM JSON_TABLE(
     NULL ON ERROR
 ) AS jt;
 
--- LATERAL JSON_TABLE in an explicit join
 SELECT
     o.order_id,
     li.sku

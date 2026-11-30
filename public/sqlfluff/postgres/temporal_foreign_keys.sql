@@ -1,4 +1,3 @@
--- PostgreSQL 18 temporal foreign keys.
 CREATE TABLE bookings (
     room_id integer,
     valid_at tstzrange,
@@ -19,10 +18,8 @@ ALTER TABLE bookings ADD CONSTRAINT bookings_room_fk
     REFERENCES public.rooms (room_id, PERIOD valid_at)
     ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED;
 
--- The referenced columns may be omitted, using the parent's primary key.
 ALTER TABLE bookings ADD FOREIGN KEY (room_id, PERIOD valid_at) REFERENCES rooms;
 
--- PERIOD remains usable as an ordinary, unquoted column name.
 CREATE TABLE period_references (
     period integer REFERENCES periods (period),
     valid_at daterange,

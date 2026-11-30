@@ -1,8 +1,6 @@
--- MERGE in EXPLAIN, and in COPY with RETURNING (PostgreSQL 17).
--- https://www.postgresql.org/docs/17/sql-explain.html
--- https://www.postgresql.org/docs/17/sql-copy.html
 
-explain merge into t using s on t.id = s.id
+explain
+merge into t using s on t.id = s.id
 when matched then delete;
 
 explain (analyze, costs false)

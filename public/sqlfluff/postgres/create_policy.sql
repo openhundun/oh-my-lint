@@ -21,6 +21,5 @@ create policy account_managers on accounts
         col > 10
     );
 
-
 create policy account_managers on accounts
     using (username = current_user);

@@ -30,7 +30,7 @@ from
             ss_sold_time_sk as time_sk
         from store_sales, date_dim
         where d_date_sk = ss_sold_date_sk and d_moy = 11 and d_year = 1999
-    ) tmp,
+    ) as tmp,
     time_dim
 where (
     1 = 1

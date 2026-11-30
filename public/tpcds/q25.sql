@@ -10,9 +10,9 @@ from
     store_sales,
     store_returns,
     catalog_sales,
-    date_dim d1,
-    date_dim d2,
-    date_dim d3,
+    date_dim as d1,
+    date_dim as d2,
+    date_dim as d3,
     store,
     item
 where (

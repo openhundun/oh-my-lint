@@ -19,7 +19,7 @@ from (
         and (d_date between cast('2000-02-10' as date) and cast('2000-04-10' as date))
     )
     group by w_warehouse_name, i_item_id
-) x
+) as x
 where ((case when inv_before > 0 then (inv_after * 1.000) / inv_before else null end) between 2.000 / 3.000 and 3.000 / 2.000)
 order by w_warehouse_name nulls first, i_item_id nulls first
 limit 100;

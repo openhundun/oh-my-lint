@@ -9,7 +9,7 @@ from (
     left join store_returns on sr_item_sk = ss_item_sk and sr_ticket_number = ss_ticket_number
     cross join reason
     where sr_reason_sk = r_reason_sk and r_reason_desc = 'reason 28'
-) t
+) as t
 group by ss_customer_sk
 order by sumsales nulls first, ss_customer_sk nulls first
 limit 100;

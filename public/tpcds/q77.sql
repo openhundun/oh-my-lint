@@ -67,7 +67,7 @@ from (
         (profit - coalesce(profit_loss, 0)) as profit
     from ws
     left join wr on ws.wp_web_page_sk = wr.wp_web_page_sk
-) x
+) as x
 group by rollup(channel, id)
 order by channel nulls first, id nulls first, returns_ desc
 limit 100;

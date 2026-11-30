@@ -9,7 +9,7 @@ select
     sum(case when (cs_ship_date_sk - cs_sold_date_sk > 120) then 1 else 0 end) as ">120 days"
 from
     catalog_sales,
-    (select substring(w_warehouse_name, 1, 20) as w_substr, * from warehouse) sq1,
+    (select substring(w_warehouse_name, 1, 20) as w_substr, * from warehouse) as sq1,
     ship_mode,
     call_center,
     date_dim

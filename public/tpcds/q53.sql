@@ -29,7 +29,7 @@ from (
         )
     )
     group by i_manufact_id, d_qoy
-) tmp1
+) as tmp1
 where (case
     when avg_quarterly_sales > 0
     then abs(sum_sales - avg_quarterly_sales) / avg_quarterly_sales

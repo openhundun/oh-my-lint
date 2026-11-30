@@ -17,7 +17,7 @@ select
     min(cd_dep_college_count),
     max(cd_dep_college_count),
     avg(cd_dep_college_count)
-from customer c, customer_address ca, customer_demographics
+from customer as c, customer_address as ca, customer_demographics
 where (
     1 = 1
     and c.c_current_addr_sk = ca.ca_address_sk

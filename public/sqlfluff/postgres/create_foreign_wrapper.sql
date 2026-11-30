@@ -6,7 +6,6 @@ create foreign data wrapper dummy;
 
 create foreign data wrapper no_functions no handler no validator;
 
--- The clauses can come in any order, and the functions can be schema-qualified
 create foreign data wrapper qualified
     validator ext.my_validator
     handler ext.my_handler;

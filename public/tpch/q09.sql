@@ -21,6 +21,6 @@ from (
         and s_nationkey = n_nationkey
         and p_name like '%green%'
     )
-) profit
+) as profit
 group by nation, o_year
 order by nation, o_year desc;

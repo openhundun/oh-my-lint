@@ -52,10 +52,10 @@ select
     t_s_secyear.customer_last_name,
     t_s_secyear.customer_preferred_cust_flag
 from
-    year_total t_s_firstyear,
-    year_total t_s_secyear,
-    year_total t_w_firstyear,
-    year_total t_w_secyear
+    year_total as t_s_firstyear,
+    year_total as t_s_secyear,
+    year_total as t_w_firstyear,
+    year_total as t_w_secyear
 where (
     1 = 1
     and t_s_secyear.customer_id = t_s_firstyear.customer_id

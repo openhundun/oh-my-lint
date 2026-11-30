@@ -7,8 +7,8 @@ from
     lineitem,
     orders,
     customer,
-    nation n1,
-    nation n2,
+    nation as n1,
+    nation as n2,
     region
 where (
     1 = 1

@@ -26,10 +26,10 @@ from (
             (case when web.d_date is not null then web.d_date else store.d_date end) as d_date,
             web.cume_sales as web_sales,
             store.cume_sales as store_sales
-        from web_v1 web
-        full join store_v1 store on web.item_sk = store.item_sk and web.d_date = store.d_date
-    ) x
-) y
+        from web_v1 as web
+        full join store_v1 as store on web.item_sk = store.item_sk and web.d_date = store.d_date
+    ) as x
+) as y
 where web_cumulative > store_cumulative
 order by item_sk nulls first, d_date nulls first
 limit 100;

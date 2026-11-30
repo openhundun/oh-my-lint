@@ -7,8 +7,8 @@ from
     web_sales,
     web_returns,
     web_page,
-    customer_demographics cd1,
-    customer_demographics cd2,
+    customer_demographics as cd1,
+    customer_demographics as cd2,
     customer_address,
     date_dim,
     reason

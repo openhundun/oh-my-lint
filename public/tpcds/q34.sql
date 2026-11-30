@@ -26,7 +26,7 @@ from
             and store.s_county = 'Williamson County'
         )
         group by ss_ticket_number, ss_customer_sk
-    ) dn,
+    ) as dn,
     customer
 where ss_customer_sk = c_customer_sk and (cnt between 15 and 20)
 order by

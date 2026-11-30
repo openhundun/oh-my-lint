@@ -3,7 +3,7 @@ select
     item.i_category_id,
     item.i_category,
     sum(ss_ext_sales_price)
-from date_dim dt, store_sales, item
+from date_dim as dt, store_sales, item
 where (
     1 = 1
     and dt.d_date_sk = store_sales.ss_sold_date_sk

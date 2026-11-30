@@ -11,7 +11,7 @@ from
         from lineitem
         where l_shipdate >= '1996-01-01'::date and l_shipdate < '1996-04-01'::date
         group by l_suppkey
-    ) revenue0
+    ) as revenue0
 where (
     1 = 1
     and s_suppkey = l_suppkey
@@ -22,7 +22,7 @@ where (
             from lineitem
             where l_shipdate >= '1996-01-01'::date and l_shipdate < '1996-04-01'::date
             group by l_suppkey
-        ) revenue1
+        ) as revenue1
     )
 )
 order by s_suppkey;

@@ -6,7 +6,6 @@ set transaction isolation level read committed, read write;
 
 SET TRANSACTION READ ONLY, DEFERRABLE;
 
--- PostgreSQL also accepts the modes without commas
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED READ ONLY NOT DEFERRABLE;
 
 set transaction snapshot '00000003-0000001B-1';

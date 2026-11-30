@@ -16,6 +16,6 @@ from (
         )
         and not exists (select 1 from orders where o_custkey = c_custkey)
     )
-) custsale
+) as custsale
 group by cntrycode
 order by cntrycode;

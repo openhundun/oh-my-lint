@@ -1,4 +1,3 @@
--- Old-style vacuum commands
 
 vacuum;
 vacuum full;
@@ -13,8 +12,6 @@ VACUUM tbl1, tbl2;
 VACUUM FULL FREEZE VERBOSE ANALYSE tbl1, tbl2;
 VACUUM FULL tbl1 (col1, col2), tbl2;
 VACUUM FULL tbl1 (col1), tbl2 (col1, col2);
-
--- New-style vacuum commands
 
 VACUUM (FULL);
 VACUUM (FULL, FREEZE) tbl1;

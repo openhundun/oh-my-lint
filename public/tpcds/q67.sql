@@ -44,8 +44,8 @@ from (
             d_moy,
             s_store_id
         )
-    ) dw1
-) dw2
+    ) as dw1
+) as dw2
 where rk <= 100
 order by
     i_category nulls first,

@@ -3,7 +3,7 @@ select
     sum(ws_ext_ship_cost) as "total shipping cost",
     sum(ws_net_profit) as "total net profit"
 from
-    web_sales ws1,
+    web_sales as ws1,
     date_dim,
     customer_address,
     web_site
@@ -17,10 +17,10 @@ where (
     and web_company_name = 'pri'
     and exists (
         select *
-        from web_sales ws2
+        from web_sales as ws2
         where ws1.ws_order_number = ws2.ws_order_number and ws1.ws_warehouse_sk != ws2.ws_warehouse_sk
     )
-    and not exists (select * from web_returns wr1 where ws1.ws_order_number = wr1.wr_order_number)
+    and not exists (select * from web_returns as wr1 where ws1.ws_order_number = wr1.wr_order_number)
 )
 order by count(distinct ws_order_number)
 limit 100;

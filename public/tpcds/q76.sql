@@ -36,7 +36,7 @@ from (
         cs_ext_sales_price as ext_sales_price
     from catalog_sales, item, date_dim
     where cs_ship_addr_sk is null and cs_sold_date_sk = d_date_sk and cs_item_sk = i_item_sk
-) foo
+) as foo
 group by
     channel,
     col_name,

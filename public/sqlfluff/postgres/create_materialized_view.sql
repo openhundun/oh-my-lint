@@ -48,7 +48,6 @@ create materialized view if not exists my_mat_view as
     where y = 'value'
 );
 
-
 create materialized view my_mat_view as
 select
     a,
@@ -65,7 +64,6 @@ from
     my_table
 where y = 'value';
 
-
 create materialized view my_mat_view as
 select
     a,
@@ -80,7 +78,6 @@ select
 from
     my_table;
 
--- SQL from issue #2039
 CREATE MATERIALIZED VIEW bar
 AS
 (
@@ -96,7 +93,6 @@ AS
     FROM my_table
 )
 WITH NO DATA;
-
 
 CREATE MATERIALIZED VIEW my_mat_view
 USING heap

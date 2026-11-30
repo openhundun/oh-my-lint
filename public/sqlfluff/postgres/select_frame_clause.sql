@@ -16,7 +16,6 @@ SELECT rank () OVER (ORDER BY my_column RANGE BETWEEN
         INTERVAL '1 YEAR - 1 DAYS' PRECEDING AND
         INTERVAL '15 DAYS' PRECEDING);
 
--- Frame clauses without ORDER BY
 select sum(x) over(rows between unbounded preceding and current row) from t;
 
 select sum(x) over(rows unbounded preceding) from t;

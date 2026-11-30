@@ -30,7 +30,7 @@ SELECT 'foo'
 SELECT 'foo' -- some comment
 'bar';
 
-COMMENT ON TABLE "some_table" IS E''
+comment on table  "some_table" is E''
 'This is a valid comment style'
 '\n\n'
 'which is escaped';

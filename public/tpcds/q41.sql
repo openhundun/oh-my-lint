@@ -1,5 +1,5 @@
 select distinct i_product_name
-from item i1
+from item as i1
 where (
     1 = 1
     and (i_manufact_id between 738 and 738 + 40)

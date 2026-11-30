@@ -1,5 +1,3 @@
--- Temporal PRIMARY KEY / UNIQUE constraints (PostgreSQL 18)
--- https://www.postgresql.org/docs/18/sql-createtable.html
 CREATE TABLE reservations (
     room_id int,
     during tstzrange,

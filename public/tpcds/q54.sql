@@ -14,7 +14,7 @@ my_customers as (
                 ws_bill_customer_sk as customer_sk,
                 ws_item_sk as item_sk
             from web_sales
-        ) cs_or_ws_sales,
+        ) as cs_or_ws_sales,
         item,
         date_dim,
         customer

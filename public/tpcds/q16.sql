@@ -3,7 +3,7 @@ select
     sum(cs_ext_ship_cost) as "total shipping cost",
     sum(cs_net_profit) as "total net profit"
 from
-    catalog_sales cs1,
+    catalog_sales as cs1,
     date_dim,
     customer_address,
     call_center
@@ -17,10 +17,10 @@ where (
     and cc_county = 'Williamson County'
     and exists (
         select *
-        from catalog_sales cs2
+        from catalog_sales as cs2
         where cs1.cs_order_number = cs2.cs_order_number and cs1.cs_warehouse_sk != cs2.cs_warehouse_sk
     )
-    and not exists (select * from catalog_returns cr1 where cs1.cs_order_number = cr1.cr_order_number)
+    and not exists (select * from catalog_returns as cr1 where cs1.cs_order_number = cr1.cr_order_number)
 )
 order by count(distinct cs_order_number)
 limit 100;

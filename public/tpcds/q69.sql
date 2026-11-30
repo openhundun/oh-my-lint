@@ -7,7 +7,7 @@ select
     count(*) as cnt2,
     cd_credit_rating,
     count(*) as cnt3
-from customer c, customer_address ca, customer_demographics
+from customer as c, customer_address as ca, customer_demographics
 where (
     1 = 1
     and c.c_current_addr_sk = ca.ca_address_sk

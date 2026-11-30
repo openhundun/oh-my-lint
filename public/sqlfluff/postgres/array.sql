@@ -12,20 +12,17 @@ create table tictactoe (squares int[3][3]);
 
 select *
 from sal_emp
-where pay_by_quarter[1] = 10000 or
-                            pay_by_quarter[2] = 10000 or
-                            pay_by_quarter[3] = 10000 or
-                            pay_by_quarter[4] = 10000;
+where (
+    1 = 0
+    or pay_by_quarter[1] = 10000
+    or pay_by_quarter[2] = 10000
+    or pay_by_quarter[3] = 10000
+    or pay_by_quarter[4] = 10000
+);
 
-insert into sal_emp
-    values ('Bill',
-    array[10000, 10000, 10000, 10000],
-    array[['meeting', 'lunch'], ['training', 'presentation']]);
+insert into sal_emp values ('Bill', array[10000, 10000, 10000, 10000], array[['meeting', 'lunch'], ['training', 'presentation']]);
 
-insert into sal_emp
-    values ('Carol',
-    array[20000, 25000, 25000, 25000],
-    array[['breakfast', 'consulting'], ['meeting', 'lunch']]);
+insert into sal_emp values ('Carol', array[20000, 25000, 25000, 25000], array[['breakfast', 'consulting'], ['meeting', 'lunch']]);
 
 select name from sal_emp where pay_by_quarter[1] != pay_by_quarter[2];
 
@@ -46,7 +43,7 @@ select array[1, 2] || '{3, 4}';
 select array_position(array['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'], 'mon');
 
 select f1[1][-2][3] as e1, f1[1][-1][5] as e2
- from (select '[1:1][-2:-1][3:5]={{{1,2,3},{4,5,6}}}'::int[] as f1) ss;
+ from (select '[1:1][-2:-1][3:5]={{{1,2,3},{4,5,6}}}'::int[] as f1) as ss;
 
 select '{Hello,World}'::_text as text_array;
 
@@ -58,8 +55,6 @@ select sum(case
         end
     ) * (max(array[id, vertical]))[2]
 from direction_with_vertical_change;
-
--- More advanced cases with expressions and missing slice start/end when accessing
 
 select
     a[:],

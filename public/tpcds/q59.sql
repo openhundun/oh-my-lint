@@ -38,9 +38,9 @@ from
             thu_sales as thu_sales1,
             fri_sales as fri_sales1,
             sat_sales as sat_sales1
-        from wss, store, date_dim d
+        from wss, store, date_dim as d
         where d.d_week_seq = wss.d_week_seq and ss_store_sk = s_store_sk and (d_month_seq between 1212 and 1212 + 11)
-    ) y,
+    ) as y,
     (
         select
             s_store_name as s_store_name2,
@@ -53,9 +53,9 @@ from
             thu_sales as thu_sales2,
             fri_sales as fri_sales2,
             sat_sales as sat_sales2
-        from wss, store, date_dim d
+        from wss, store, date_dim as d
         where d.d_week_seq = wss.d_week_seq and ss_store_sk = s_store_sk and (d_month_seq between 1212 + 12 and 1212 + 23)
-    ) x
+    ) as x
 where s_store_id1 = s_store_id2 and d_week_seq1 = d_week_seq2 - 52
 order by s_store_name1 nulls first, s_store_id1 nulls first, d_week_seq1 nulls first
 limit 100;

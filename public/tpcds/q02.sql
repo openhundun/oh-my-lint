@@ -2,12 +2,10 @@ with
 wscs as (
     select sold_date_sk, sales_price
     from (
-        select ws_sold_date_sk as sold_date_sk, ws_ext_sales_price as sales_price
-        from web_sales
+        select ws_sold_date_sk as sold_date_sk, ws_ext_sales_price as sales_price from web_sales
         union all
-        select cs_sold_date_sk as sold_date_sk, cs_ext_sales_price as sales_price
-        from catalog_sales
-    ) sq1
+        select cs_sold_date_sk as sold_date_sk, cs_ext_sales_price as sales_price from catalog_sales
+    ) as sq1
 ),
 wswscs as (
     select
@@ -45,7 +43,7 @@ from
             sat_sales as sat_sales1
         from wswscs, date_dim
         where date_dim.d_week_seq = wswscs.d_week_seq and d_year = 2001
-    ) y,
+    ) as y,
     (
         select
             wswscs.d_week_seq as d_week_seq2,
@@ -58,6 +56,6 @@ from
             sat_sales as sat_sales2
         from wswscs, date_dim
         where date_dim.d_week_seq = wswscs.d_week_seq and d_year = 2001 + 1
-    ) z
+    ) as z
 where d_week_seq1 = d_week_seq2 - 53
 order by d_week_seq1 nulls first;

@@ -101,7 +101,7 @@ from (
         returns_,
         profit
     from wsr
-) x
+) as x
 group by rollup(channel, id)
 order by channel nulls first, id nulls first
 limit 100;

@@ -67,6 +67,6 @@ from (
         avg(agg3) as agg3,
         avg(agg4) as agg4
     from results
-) foo
+) as foo
 order by i_item_id nulls first, s_state nulls first
 limit 100;

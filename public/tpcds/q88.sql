@@ -22,7 +22,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s1,
+    ) as s1,
     (
         select count(*) as h9_to_9_30
         from
@@ -45,7 +45,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s2,
+    ) as s2,
     (
         select count(*) as h9_30_to_10
         from
@@ -68,7 +68,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s3,
+    ) as s3,
     (
         select count(*) as h10_to_10_30
         from
@@ -91,7 +91,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s4,
+    ) as s4,
     (
         select count(*) as h10_30_to_11
         from
@@ -114,7 +114,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s5,
+    ) as s5,
     (
         select count(*) as h11_to_11_30
         from
@@ -137,7 +137,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s6,
+    ) as s6,
     (
         select count(*) as h11_30_to_12
         from
@@ -160,7 +160,7 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s7,
+    ) as s7,
     (
         select count(*) as h12_to_12_30
         from
@@ -183,4 +183,4 @@ from
             )
             and store.s_store_name = 'ese'
         )
-    ) s8;
+    ) as s8;

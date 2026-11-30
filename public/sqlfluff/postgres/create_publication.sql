@@ -38,8 +38,6 @@ CREATE PUBLICATION abc FOR TABLE a, b
 
 CREATE PUBLICATION abc WITH (publish = 'insert,update');
 
--- examples from https://www.postgresql.org/docs/15/sql-createpublication.html
-
 CREATE PUBLICATION mypublication FOR TABLE users, departments;
 
 CREATE PUBLICATION active_departments FOR TABLE departments WHERE (active IS TRUE);

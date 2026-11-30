@@ -1,5 +1,3 @@
--- SET EXPRESSION was added in PostgreSQL 17 to modify generated column expressions.
--- https://www.postgresql.org/docs/17/sql-altertable.html
 
 ALTER TABLE message_events
 ALTER COLUMN guild_id

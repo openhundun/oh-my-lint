@@ -1,4 +1,3 @@
--- https://www.postgresql.org/docs/current/sql-altertype.html
 alter type foo rename to bar;
 ALTER TYPE foo OWNER TO CURRENT_USER;
 ALTER TYPE foo OWNER TO new_owner;

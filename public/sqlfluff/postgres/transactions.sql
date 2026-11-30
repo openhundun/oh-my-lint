@@ -7,7 +7,6 @@ commit work;
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY, DEFERRABLE;
 commit transaction;
 
--- PostgreSQL also accepts transaction modes without commas
 BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE;
 end;
 

@@ -25,10 +25,10 @@ select
     ca_gmt_offset,
     ca_location_type,
     ctr_total_return
-from customer_total_return ctr1, customer_address, customer
+from customer_total_return as ctr1, customer_address, customer
 where (
     1 = 1
-    and ctr1.ctr_total_return > (select avg(ctr_total_return) * 1.2 from customer_total_return ctr2 where ctr1.ctr_state = ctr2.ctr_state)
+    and ctr1.ctr_total_return > (select avg(ctr_total_return) * 1.2 from customer_total_return as ctr2 where ctr1.ctr_state = ctr2.ctr_state)
     and ca_address_sk = c_current_addr_sk
     and ca_state = 'GA'
     and ctr1.ctr_customer_sk = c_customer_sk

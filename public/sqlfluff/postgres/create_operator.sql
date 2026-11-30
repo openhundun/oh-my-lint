@@ -16,7 +16,6 @@ CREATE OPERATOR === (
     HASHES, MERGES
 );
 
--- pg_dump writes the schema of the operator, and `OPERATOR(schema.name)`
 CREATE OPERATOR app.=== (
     FUNCTION = app.int_eq,
     LEFTARG = integer,

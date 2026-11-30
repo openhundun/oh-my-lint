@@ -1,7 +1,3 @@
--- A WITH clause before MERGE, and MERGE as a data-modifying statement inside
--- a WITH clause (the latter needs RETURNING, added in PostgreSQL 17).
--- https://www.postgresql.org/docs/17/sql-merge.html
--- https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-MODIFYING
 
 with src as (
     select id, v from s where id > 0

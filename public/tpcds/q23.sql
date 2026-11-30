@@ -8,7 +8,7 @@ frequent_ss_items as (
     from
         store_sales,
         date_dim,
-        (select substring(i_item_desc, 1, 30) as itemdesc, * from item) sq1
+        (select substring(i_item_desc, 1, 30) as itemdesc, * from item) as sq1
     where (
         1 = 1
         and ss_sold_date_sk = d_date_sk
@@ -30,7 +30,7 @@ max_store_sales as (
             and d_year in (2000, 2000 + 1, 2000 + 2, 2000 + 3)
         )
         group by c_customer_sk
-    ) sq2
+    ) as sq2
 ),
 best_ss_customer as (
     select c_customer_sk, sum(ss_quantity * ss_sales_price) as ssales
@@ -74,6 +74,6 @@ from (
         and ws_item_sk in (select item_sk from frequent_ss_items)
     )
     group by c_last_name, c_first_name
-) sq3
+) as sq3
 order by c_last_name nulls first, c_first_name nulls first, sales nulls first
 limit 100;

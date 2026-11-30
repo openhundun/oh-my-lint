@@ -50,7 +50,7 @@ all_sales as (
         join date_dim on d_date_sk = ws_sold_date_sk
         left join web_returns on ws_order_number = wr_order_number and ws_item_sk = wr_item_sk
         where i_category = 'Books'
-    ) sales_detail
+    ) as sales_detail
     group by
         d_year,
         i_brand_id,
@@ -69,7 +69,7 @@ select
     curr_yr.sales_cnt as curr_yr_cnt,
     curr_yr.sales_cnt - prev_yr.sales_cnt as sales_cnt_diff,
     curr_yr.sales_amt - prev_yr.sales_amt as sales_amt_diff
-from all_sales curr_yr, all_sales prev_yr
+from all_sales as curr_yr, all_sales as prev_yr
 where (
     1 = 1
     and curr_yr.i_brand_id = prev_yr.i_brand_id

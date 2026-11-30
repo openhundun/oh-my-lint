@@ -2,8 +2,7 @@ create rule protect_orders as on delete to orders do instead nothing;
 
 create or replace rule notify_orders as on update to orders do also notify orders_changed;
 
-create rule log_order_insert as on insert to orders
-    do insert into order_log values (new.id, 'inserted');
+create rule log_order_insert as on insert to orders do insert into order_log values (new.id, 'inserted');
 
 create rule archive_order as on delete to sales.orders
     where old.status = 'closed'
@@ -24,6 +23,8 @@ create rule log_order_delete as on delete to order_totals
     insert into order_log select old.customer_id, txt from note;
 
 create rule soft_delete as on delete to customers
-    do instead update customers set deleted = true where id = old.id returning *;
+    do instead update set
+    deleted = true
+where id = old.id returning *;
 
 CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO order_view DO INSTEAD SELECT 2 AS a;

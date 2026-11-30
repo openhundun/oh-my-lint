@@ -1,4 +1,3 @@
--- https://www.postgresql.org/docs/current/sql-createtype.html
 create type foo;
 create type bar as enum();
 create type bar as enum('foo', 'bar');

@@ -1,7 +1,4 @@
--- postgres_do.sql
-/* Postgres DO statements (https://www.postgresql.org/docs/14/sql-do.html). */
 
--- From Issue #2018 (https://github.com/sqlfluff/sqlfluff/issues/2018)
 DO $$DECLARE r record;
 BEGIN
     FOR r IN SELECT table_schema, table_name FROM information_schema.tables
@@ -11,7 +8,6 @@ BEGIN
     END LOOP;
 END$$;
 
--- can put language before code block
 DO LANGUAGE plpgsql $$
 DECLARE r record;
 BEGIN
@@ -22,7 +18,6 @@ BEGIN
     END LOOP;
 END$$;
 
--- can put language after code block
 DO $$
 DECLARE r record;
 BEGIN
@@ -34,7 +29,6 @@ BEGIN
 END$$
 LANGUAGE plpgsql;
 
--- code block can be any string literal
 DO E'
 DECLARE r record;
 BEGIN

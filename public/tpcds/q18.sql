@@ -12,8 +12,8 @@ select
     avg(cast(cd1.cd_dep_count as decimal(12, 2))) as agg7
 from
     catalog_sales,
-    customer_demographics cd1,
-    customer_demographics cd2,
+    customer_demographics as cd1,
+    customer_demographics as cd2,
     customer,
     customer_address,
     date_dim,

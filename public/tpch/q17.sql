@@ -1,5 +1,5 @@
 select sum(l_extendedprice) / 7.0 as avg_yearly
-from lineitem l, part p
+from lineitem as l, part as p
 where (
     1 = 1
     and p_partkey = l_partkey

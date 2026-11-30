@@ -29,7 +29,7 @@ from (
         )
     )
     group by i_manager_id, d_moy
-) tmp1
+) as tmp1
 where (case
     when avg_monthly_sales > 0
     then abs(sum_sales - avg_monthly_sales) / avg_monthly_sales

@@ -27,12 +27,12 @@ select
     (ws3.web_sales * 1.0000) / ws2.web_sales as web_q2_q3_increase,
     (ss3.store_sales * 1.0000) / ss2.store_sales as store_q2_q3_increase
 from
-    ss ss1,
-    ss ss2,
-    ss ss3,
-    ws ws1,
-    ws ws2,
-    ws ws3
+    ss as ss1,
+    ss as ss2,
+    ss as ss3,
+    ws as ws1,
+    ws as ws2,
+    ws as ws3
 where (
     1 = 1
     and ss1.d_qoy = 1

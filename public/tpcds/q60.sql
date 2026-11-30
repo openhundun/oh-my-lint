@@ -63,7 +63,7 @@ from (
     select * from cs
     union all
     select * from ws
-) tmp1
+) as tmp1
 group by i_item_id
 order by i_item_id, total_sales
 limit 100;

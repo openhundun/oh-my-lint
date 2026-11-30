@@ -16,7 +16,7 @@ from
             and household_demographics.hd_dep_count = 6
             and (web_page.wp_char_count between 5000 and 5200)
         )
-    ) at_,
+    ) as at_,
     (
         select count(*) as pmc
         from
@@ -33,6 +33,6 @@ from
             and household_demographics.hd_dep_count = 6
             and (web_page.wp_char_count between 5000 and 5200)
         )
-    ) pt
+    ) as pt
 order by am_pm_ratio
 limit 100;

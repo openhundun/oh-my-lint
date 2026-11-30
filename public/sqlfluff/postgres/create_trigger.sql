@@ -40,12 +40,6 @@ create trigger check_update
     when (old.balance is distinct from new.balance)
     execute function check_account_update();
 
---CREATE TRIGGER log_update
---    AFTER UPDATE ON accounts
---    FOR EACH ROW
---    WHEN (OLD.* IS DISTINCT FROM NEW.*)
---    EXECUTE FUNCTION log_account_update();
-
 create trigger view_insert
     instead of insert on my_view
     for each row

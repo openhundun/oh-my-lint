@@ -134,7 +134,6 @@ create foreign table foreign_table_partition_with_with_columns
     for values with ( modulus 2, remainder 0)
     server a_server;
 
--- `null` is a reserved word, which pg_dump writes quoted
 create foreign table measurements (
     city text options ("force_not_null" 'true'),
     peak int

@@ -28,7 +28,6 @@ select
 from location_data
 group by cube( (region), (city) );
 
--- GROUP BY DISTINCT / ALL (PostgreSQL 14+)
 SELECT a, b, c, count(*)
 FROM tbl
 GROUP BY DISTINCT ROLLUP (a, b), ROLLUP (a, c);

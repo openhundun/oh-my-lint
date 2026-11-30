@@ -8,7 +8,6 @@ declare c4 binary insensitive no scroll cursor for select id from t;
 
 declare c5 asensitive scroll cursor for select id from t;
 
--- The options can come in any order
 DECLARE c6 SCROLL BINARY CURSOR FOR SELECT id FROM t;
 
 declare c7 cursor for values (1, 'a'), (2, 'b');
@@ -21,7 +20,6 @@ declare c9 cursor for select id from t union all select 2;
 
 declare c10 cursor for(select id from t);
 
--- The query can be in any number of brackets
 declare c11 cursor for((select id from t));
 
 declare c12 cursor for(((values (1, 'a'))));

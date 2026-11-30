@@ -22,7 +22,7 @@ create operator class gist__int_ops
 create operator class myschema.int4_custom_ops
     for type int4 using btree family integer_ops as
         operator 1 < (int4, int4) for search,
-        function 1 (int4, int4) btint4cmp(int4, int4);
+        function 1 (int4, int4) btint4cmp (int4, int4);
 
 create operator class point_knn_ops
     for type point using gist as

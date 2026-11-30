@@ -18,8 +18,8 @@ from
     store_sales,
     store_returns,
     store,
-    date_dim d1,
-    date_dim d2
+    date_dim as d1,
+    date_dim as d2
 where (
     1 = 1
     and d2.d_year = 2001

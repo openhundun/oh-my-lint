@@ -108,27 +108,17 @@ create table p (
     f money array[7]
 );
 
--- user defined data types
 create type bar as enum('foo', 'bar');
 
 create table q (a bar);
 
--- data type with schema
 create type public.c as enum('foo', 'bar');
 
 create table r (a public.c);
 
--- DATETIME is a valid datatype, but is not a date_time_identifier; it is only
--- potentially a user-defined type (i.e. a data_type_identifier).
-create table a (
-    b date,
-    c datetime
-);
+create table a (b date, c datetime);
 
--- from https://github.com/sqlfluff/sqlfluff/issues/2649
-select
-    b::datetime
-from a;
+select b::datetime from a;
 
 select b, c::date from a;
 

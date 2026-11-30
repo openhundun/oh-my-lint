@@ -418,9 +418,9 @@ from
                 where ca_address_sk = c_current_addr_sk and c_preferred_cust_flag = 'Y'
                 group by ca_zip
                 having count(*) > 10
-            ) a1
-        ) a2
-    ) v1
+            ) as a1
+        ) as a2
+    ) as v1
 where (
     1 = 1
     and ss_store_sk = s_store_sk

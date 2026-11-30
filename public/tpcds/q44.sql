@@ -6,7 +6,7 @@ from
             select item_sk, rank() over(order by rank_col) as rnk
             from (
                 select ss_item_sk as item_sk, avg(ss_net_profit) as rank_col
-                from store_sales ss1
+                from store_sales as ss1
                 where ss_store_sk = 4
                 group by ss_item_sk
                 having avg(ss_net_profit) > 0.9 * (
@@ -15,17 +15,17 @@ from
                     where ss_store_sk = 4 and ss_addr_sk is null
                     group by ss_store_sk
                 )
-            ) v1
-        ) v11
+            ) as v1
+        ) as v11
         where rnk < 11
-    ) asceding,
+    ) as asceding,
     (
         select *
         from (
             select item_sk, rank() over(order by rank_col desc) as rnk
             from (
                 select ss_item_sk as item_sk, avg(ss_net_profit) as rank_col
-                from store_sales ss1
+                from store_sales as ss1
                 where ss_store_sk = 4
                 group by ss_item_sk
                 having avg(ss_net_profit) > 0.9 * (
@@ -34,12 +34,12 @@ from
                     where ss_store_sk = 4 and ss_addr_sk is null
                     group by ss_store_sk
                 )
-            ) v2
-        ) v21
+            ) as v2
+        ) as v21
         where rnk < 11
-    ) descending,
-    item i1,
-    item i2
+    ) as descending,
+    item as i1,
+    item as i2
 where asceding.rnk = descending.rnk and i1.i_item_sk = asceding.item_sk and i2.i_item_sk = descending.item_sk
 order by asceding.rnk, i1.i_product_name desc, i2.i_product_name desc
 limit 100;

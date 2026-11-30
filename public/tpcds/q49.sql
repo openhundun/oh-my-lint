@@ -23,8 +23,8 @@ from (
                 ws.ws_item_sk as item,
                 (cast(sum(coalesce(wr.wr_return_quantity, 0)) as decimal (15, 4)) / cast(sum(coalesce(ws.ws_quantity, 0)) as decimal (15, 4))) as return_ratio,
                 (cast(sum(coalesce(wr.wr_return_amt, 0)) as decimal (15, 4)) / cast(sum(coalesce(ws.ws_net_paid, 0)) as decimal (15, 4))) as currency_ratio
-            from web_sales ws
-            left join web_returns wr on ws.ws_order_number = wr.wr_order_number and ws.ws_item_sk = wr.wr_item_sk
+            from web_sales as ws
+            left join web_returns as wr on ws.ws_order_number = wr.wr_order_number and ws.ws_item_sk = wr.wr_item_sk
             cross join date_dim
             where (
                 1 = 1
@@ -37,8 +37,8 @@ from (
                 and d_moy = 12
             )
             group by ws.ws_item_sk
-        ) in_web
-    ) web
+        ) as in_web
+    ) as web
     where web.return_rank <= 10 or web.currency_rank <= 10
     union
     select
@@ -59,8 +59,8 @@ from (
                 cs.cs_item_sk as item,
                 (cast(sum(coalesce(cr.cr_return_quantity, 0)) as decimal (15, 4)) / cast(sum(coalesce(cs.cs_quantity, 0)) as decimal (15, 4))) as return_ratio,
                 (cast(sum(coalesce(cr.cr_return_amount, 0)) as decimal (15, 4)) / cast(sum(coalesce(cs.cs_net_paid, 0)) as decimal (15, 4))) as currency_ratio
-            from catalog_sales cs
-            left join catalog_returns cr on cs.cs_order_number = cr.cr_order_number and cs.cs_item_sk = cr.cr_item_sk
+            from catalog_sales as cs
+            left join catalog_returns as cr on cs.cs_order_number = cr.cr_order_number and cs.cs_item_sk = cr.cr_item_sk
             cross join date_dim
             where (
                 1 = 1
@@ -73,8 +73,8 @@ from (
                 and d_moy = 12
             )
             group by cs.cs_item_sk
-        ) in_cat
-    ) catalog
+        ) as in_cat
+    ) as catalog
     where catalog.return_rank <= 10 or catalog.currency_rank <= 10
     union
     select
@@ -95,8 +95,8 @@ from (
                 sts.ss_item_sk as item,
                 (cast(sum(coalesce(sr.sr_return_quantity, 0)) as decimal (15, 4)) / cast(sum(coalesce(sts.ss_quantity, 0)) as decimal (15, 4))) as return_ratio,
                 (cast(sum(coalesce(sr.sr_return_amt, 0)) as decimal (15, 4)) / cast(sum(coalesce(sts.ss_net_paid, 0)) as decimal (15, 4))) as currency_ratio
-            from store_sales sts
-            left join store_returns sr on sts.ss_ticket_number = sr.sr_ticket_number and sts.ss_item_sk = sr.sr_item_sk
+            from store_sales as sts
+            left join store_returns as sr on sts.ss_ticket_number = sr.sr_ticket_number and sts.ss_item_sk = sr.sr_item_sk
             cross join date_dim
             where (
                 1 = 1
@@ -109,10 +109,10 @@ from (
                 and d_moy = 12
             )
             group by sts.ss_item_sk
-        ) in_store
-    ) store
+        ) as in_store
+    ) as store
     where store.return_rank <= 10 or store.currency_rank <= 10
-) sq1
+) as sq1
 order by
     1 nulls first,
     4 nulls first,

@@ -33,7 +33,7 @@ from
             ss_customer_sk,
             ss_addr_sk,
             store.s_city
-    ) ms,
+    ) as ms,
     customer
 where ss_customer_sk = c_customer_sk
 order by

@@ -1,10 +1,10 @@
 select a.ca_state as state, count(*) as cnt
 from
-    customer_address a,
-    customer c,
-    store_sales s,
-    date_dim d,
-    item i
+    customer_address as a,
+    customer as c,
+    store_sales as s,
+    date_dim as d,
+    item as i
 where (
     1 = 1
     and a.ca_address_sk = c.c_current_addr_sk
@@ -16,7 +16,7 @@ where (
         from date_dim
         where d_year = 2001 and d_moy = 1
     )
-    and i.i_current_price > 1.2 * (select avg(j.i_current_price) from item j where j.i_category = i.i_category)
+    and i.i_current_price > 1.2 * (select avg(j.i_current_price) from item as j where j.i_category = i.i_category)
 )
 group by a.ca_state
 having count(*) >= 10

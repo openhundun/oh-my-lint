@@ -25,7 +25,7 @@ ssr as (
                 sr_return_amt as return_amt,
                 sr_net_loss as net_loss
             from store_returns
-        ) salesreturns,
+        ) as salesreturns,
         date_dim,
         store
     where date_sk = d_date_sk and (d_date between cast('2000-08-23' as date) and cast('2000-09-06' as date)) and store_sk = s_store_sk
@@ -57,7 +57,7 @@ csr as (
                 cr_return_amount as return_amt,
                 cr_net_loss as net_loss
             from catalog_returns
-        ) salesreturns,
+        ) as salesreturns,
         date_dim,
         catalog_page
     where date_sk = d_date_sk and (d_date between cast('2000-08-23' as date) and cast('2000-09-06' as date)) and page_sk = cp_catalog_page_sk
@@ -90,7 +90,7 @@ wsr as (
                 wr_net_loss as net_loss
             from web_returns
             left join web_sales on wr_item_sk = ws_item_sk and wr_order_number = ws_order_number
-        ) salesreturns,
+        ) as salesreturns,
         date_dim,
         web_site
     where date_sk = d_date_sk and (d_date between cast('2000-08-23' as date) and cast('2000-09-06' as date)) and wsr_web_site_sk = web_site_sk
@@ -126,7 +126,7 @@ from (
         returns_,
         (profit - profit_loss) as profit
     from wsr
-) x
+) as x
 group by rollup(channel, id)
 order by channel nulls first, id nulls first
 limit 100;

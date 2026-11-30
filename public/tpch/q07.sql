@@ -14,8 +14,8 @@ from (
         lineitem,
         orders,
         customer,
-        nation n1,
-        nation n2
+        nation as n1,
+        nation as n2
     where (
         1 = 1
         and s_suppkey = l_suppkey
@@ -30,6 +30,6 @@ from (
         )
         and (l_shipdate between '1995-01-01'::date and '1996-12-31'::date)
     )
-) shipping
+) as shipping
 group by supp_nation, cust_nation, l_year
 order by supp_nation, cust_nation, l_year;

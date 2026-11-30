@@ -13,7 +13,6 @@ alter user worker_bee set maintenance_work_mem = '100000';
 alter user fred in database devel set client_min_messages to default;
 alter user miriam createrole createdb;
 
--- more SET tests:
 alter role fred set testing from current;
 alter role fred in database devel set testing from current;
 alter role fred in database devel set testing to 1234;
@@ -30,7 +29,6 @@ alter role fred reset testing;
 alter role fred in database devel reset all;
 alter role fred in database devel reset testing;
 
--- CURRENT_ROLE/CURRENT_USER/SESSION_USER and ALL
 alter user current_role with password null;
 alter user current_user with password null;
 alter user session_user with password null;

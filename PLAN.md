@@ -249,3 +249,32 @@ git diff --check
 - Cargo 使用发行版 `sqlparser 0.64.0`。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
 - `postgresql/dml/explain.rs` 在 AST span 落在首个 `VALUES` 行括号时，用前方 token 找回查询关键字。`VALUES (1), (2)` 在 `0.64.0` 和[上游 `3ac3cc3`](https://github.com/apache/datafusion-sqlparser-rs/commit/3ac3cc33ffe6b211f03e6f0cad9897c5259e6ac2) 的 span 都是 `1:8..1:16`，预期 `1:1..1:16`。上游可单独评审关键字 span（[#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)）。依赖版本能提供完整 span 时，可删除这段回退。
 - 已用这两个版本逐项验证 PostgreSQL 语法缺口；每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。
+
+## P11 识别状态与语料门禁（proposed）
+
+背景：清理后的 `public/sqlfluff/postgres` 有 146 个文件，其中 74 个会被 `sqlparser 0.64.0` 拒绝；`check`/`fix` 仍可能返回 0 或空 diff，不能把这种结果当成已识别。另有一条已复现的 `CREATE RULE ... DO INSTEAD UPDATE` 误判：会应用 `layout-on-conflict-update-set` 并删掉目标表。
+
+目标：让“已解析 / 已跳过 / 解析失败”成为可观察状态，把边界内 parser gap 显式列入白名单，并保证不会在不认识的语句上下文里做破坏性 token 编辑；不扩大 parser 或版式覆盖。
+
+约束：
+
+- 默认 `check`/`fix` 的退出语义先保持不变，新增字段和 `--strict-parse` 作为可选门禁；避免现有语料和调用方突然变红。
+- 不重新引入边界外对象；白名单仍只列声明式 DDL/DML/DQL。
+- 不借本次重构扩大 layout 规则、不批量补 74 个 parser gap、不改变现有版式。
+- 解析失败仍按 R34 保留字节；但必须能被报告，不能继续伪装成零 finding。
+
+步骤：
+
+1. **暴露解析状态**：`check --json` 与 `fix --json` 的 summary 增加 `parsed`、`skipped`、`parse_errors`（或等价字段）；`--strict-parse` 在存在解析失败时返回非零。`alter_materialized_view.sql` 应报告 skipped，而不是看起来全绿。
+2. **白名单 schema v2**：在 `public/whitelist.json` 增加 `known_parser_failures[]`，每项记录 `file`、`error`、`upstream`（issue/PR 链接，可为空）和原因；校验脚本/测试同时检查 `files` 与磁盘一致，并要求每个实际解析失败文件都有显式记录。
+3. **安全跳过**：为 `CreateRule` / `DO INSTEAD UPDATE` 加语句族保护，禁止把其中的 `UPDATE ... SET` 当成 `ON CONFLICT DO UPDATE SET`；对没有可靠 AST 上下文的 `Other` 语句只做保守 token 规则或整句跳过。补 `create rule` 回归。
+4. **语料门禁**：smoke 只跑已解析文件；known parser failures 单独统计；CI 使用白名单校验和 `--strict-parse` 的显式范围，避免把 skipped 计入格式化成功。
+
+验收：
+
+- `alter_materialized_view.sql`：`check` 结果包含 skipped；`--strict-parse` 非零；不再出现“0 finding 即通过”。
+- `CREATE RULE ... DO INSTEAD UPDATE customers SET ...`：格式化前后不再丢失 `customers`；可解析时保持字节/语义，否则整句跳过并报告。
+- 白名单缺文件、多文件或未登记 parser failure 时校验失败。
+- 7 个 DDL/DML golden fixture 仍为零 findings；现有测试通过，并新增 parse-status 与 `CREATE RULE` 回归。
+
+非目标：不把 74 个 parser gap 全部补齐；不恢复边界外语料；不改变空白、缩进、换行等现有版式；不在本次重构中更换 sqlparser 版本。

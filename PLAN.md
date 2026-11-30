@@ -12,8 +12,8 @@
 | 单元测试 | `cargo test -p oh-my-lint-lib --lib`：212 passed |
 | DDL/DML fixture | 7 个，`check` 全绿 |
 | 公司脚本 | 188 文件，`188 blocks, 0 findings` |
-| PostgreSQL 白名单 | 49 文件；当前 1 文件 2 findings（见 `public/postgres-regress/WHITELIST.md`） |
-| sqlfluff PostgreSQL | 200+ 文件，作为 smoke/幂等语料，不要求全绿 |
+| PostgreSQL 白名单 | 见 `public/whitelist.json`（仅声明式 SQL） |
+| sqlfluff PostgreSQL | 146 文件（仅声明式 SQL），作为 smoke/幂等语料，不要求全绿 |
 
 ## 设计约束
 
@@ -178,7 +178,7 @@ git diff --check
 
 1. **精确门禁**：7 个 DDL/DML fixture + 行为测试的精确字符串。
 2. **差分门禁**：公司 188 文件与 PG 白名单；只允许 findings 减少，不允许新增。
-3. **smoke 门禁**：200+ sqlfluff PG 文件；格式幂等、不可解析语句逐字节保留、无 panic。
+3. **smoke 门禁**：146 个 sqlfluff PG 文件；格式幂等、不可解析语句逐字节保留、无 panic。
 
 ## 风险与回退
 
@@ -186,7 +186,7 @@ git diff --check
 - `astmap` 目前只有 Query span；子句级 span 是 P1/P3 的主要基础工作。
 - 旧 `checker/fix` 作为 renderer 内部 planner/renderer 保留；check 已不再走独立违规检测路径。
 - 文件层重排风险最高，必须最后接入并有公司语料差分。
-- PostgreSQL 白名单曾在 `collate.sql` 留下两条布局诊断。P10 已验证对应的最小样例，历史快照见 [`WHITELIST.md`](public/postgres-regress/WHITELIST.md#验证快照)。
+- PostgreSQL 白名单曾在 `collate.sql` 留下两条布局诊断。P10 已验证对应的最小样例；历史快照已移除，当前白名单见 `public/whitelist.json`。
 
 ## 进度
 
@@ -248,4 +248,4 @@ git diff --check
 
 - Cargo 使用发行版 `sqlparser 0.64.0`。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
 - `postgresql/dml/explain.rs` 在 AST span 落在首个 `VALUES` 行括号时，用前方 token 找回查询关键字。`VALUES (1), (2)` 在 `0.64.0` 和[上游 `3ac3cc3`](https://github.com/apache/datafusion-sqlparser-rs/commit/3ac3cc33ffe6b211f03e6f0cad9897c5259e6ac2) 的 span 都是 `1:8..1:16`，预期 `1:1..1:16`。上游可单独评审关键字 span（[#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)）。依赖版本能提供完整 span 时，可删除这段回退。
-- 已用这两个版本逐项验证 [PostgreSQL 语法缺口](public/sqlfluff/SOURCES.md#parser-coverage-gaps)。每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。
+- 已用这两个版本逐项验证 PostgreSQL 语法缺口；每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。

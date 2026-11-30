@@ -49,9 +49,9 @@ Each rule is declared beside the code that applies it. For a layout with competi
 
 规则 `sql-break` 覆盖：DQL 的子句断行、布尔组断行与锚点、含子查询的单条件括号断行、独立 `case` 展开、内联/多层标量子查询展开、函数实参递归展开、`from` 的 join 版式与隐式 `cross join` 改写；DML 的 `delete`、`explain`、`update`、`insert ... select` 与 `WITH` CTE 分行；DDL 的 `create table`（列顺序、对齐、表约束、表属性）、`create index`、`alter table`、CTAS，以及同表 DDL 的分组紧排与索引对齐。token 层覆盖大小写、空格、`<>`/`outer`/`asc`、别名 `as`、派生表别名与 CTE 字段列表、`distinct`、`case` 括号与 `not` 改写，以及 R35–R39 的 PG 类型字面量、类型别名、命名参数、默认形式省略与关键字括号；`VALUES` 行构造器按 M3 逐元组断行，`insert` 字段列表收回头行，`on conflict` 另起一行。
 
-所有块按 `--dialect`（`postgres`/`mysql`/`duckdb`/`hive`，默认 `postgres`）交给 sqlparser 做词法与语法分析；字符串、注释、引号按方言识别（`$$`、`E''`、`#` 注释、反引号）。R34 逐语句解析：解析失败的语句正文逐字节保留，不报语句 finding，也不影响其他可解析语句。可解析的语句（含 `create policy`、`create function`、`grant` 等 `Other` 类型）执行 token 规范化；支持的 DQL/DML/DDL 门类还处理结构版式。`check` 对含注释语句只检查 token；`fix` 删除语句周围与可解析正文内的注释。R35 的 PG 类型字面量改写只在 `postgres` 方言生效。
+所有块按 `--dialect`（`postgres`/`mysql`/`duckdb`/`hive`，默认 `postgres`）交给 sqlparser 做词法与语法分析；字符串、注释、引号按方言识别（`$$`、`E''`、`#` 注释、反引号）。R34 逐语句解析：解析失败的语句正文逐字节保留，不报语句 finding，也不影响其他可解析语句。可解析的语句（含 `create policy` 等 `Other` 类型）执行 token 规范化；支持的 DQL/DML/DDL 门类还处理结构版式。`check` 对含注释语句只检查 token；`fix` 删除语句周围与可解析正文内的注释。R35 的 PG 类型字面量改写只在 `postgres` 方言生效。
 
-`pg_dump` 输出按 R34a 处理：`\restrict`/`\unrestrict` 等 psql 元命令行原样保留；`COPY ... FROM stdin` 从头部到 `\.` 视为不透明数据块，数据中的分号、Tab 与反斜杠不参与切分，块前后的 SQL 继续格式化。schema-only、`--inserts`/`--column-inserts` 和含 `COPY` 数据块的完整 dump 都走这一入口。官方回归语料的白名单见 [`public/postgres-regress/WHITELIST.md`](public/postgres-regress/WHITELIST.md)，机器可读清单见 [`public/postgres-regress/corpus.json`](public/postgres-regress/corpus.json)。
+`pg_dump` 输出按 R34a 处理：`\restrict`/`\unrestrict` 等 psql 元命令行原样保留；`COPY ... FROM stdin` 从头部到 `\.` 视为不透明数据块，数据中的分号、Tab 与反斜杠不参与切分，块前后的 SQL 继续格式化。schema-only、`--inserts`/`--column-inserts` 和含 `COPY` 数据块的完整 dump 都走这一入口。语料白名单和上游链接统一见 [`public/whitelist.json`](public/whitelist.json)。
 
 完整判据（术语、递归规则与版式）以 CLI 为准：`oh-my-lint rules --json` 列出全部编码，`oh-my-lint explain <rule-or-code>` 解释单条规则。判据按危险程度组织为 DQL → DML → DDL；v0.1 代码已实现这三类版式与 R34 的逐语句跳过，DML/DDL 覆盖 `delete`、`explain`、`create table`、`create index`、`alter table` 与 CTAS。
 

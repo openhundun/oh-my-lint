@@ -4,20 +4,20 @@ delete from only films;
 
 delete from films *;
 
-delete from films f;
+delete from films as f;
 
-delete from films f;
+delete from films as f;
 
 delete from films
 using producers
 where producer_id = producers.id and producers.name = 'foo';
 
-delete from films f
-using producers p
+delete from films as f
+using producers as p
 where f.producer_id = p.id and p.name = 'foo';
 
-delete from films f
-using producers p, actors a
+delete from films as f
+using producers as p, actors as a
 where (
     1 = 1
     and f.producer_id = p.id
@@ -26,12 +26,12 @@ where (
     and a.name = 'joe cool'
 );
 
-delete from films f
-using producers p
+delete from films as f
+using producers as p
 where f.producer_id = p.id and p.name = 'foo';
 
-delete from films f
-using producers p, actors a
+delete from films as f
+using producers as p, actors as a
 where (
     1 = 1
     and f.producer_id = p.id

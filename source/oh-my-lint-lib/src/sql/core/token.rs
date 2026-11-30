@@ -183,13 +183,13 @@ pub(crate) enum TokenRule {
     )]
     CanonicalType,
     #[rule(
-        code = "omit-table-alias-as",
-        description = "Write table aliases without AS",
-        trigger = "A FROM source uses AS before its alias.",
-        layout = "Remove AS and keep the source and alias separated.",
-        rationale = "A bare alias keeps the FROM source concise and distinguishes it from a projection alias.",
-        before = "select a from t as x;",
-        after = "select a from t x;"
+        code = "add-table-alias-as",
+        description = "Introduce table aliases with AS",
+        trigger = "A FROM source has a bare alias.",
+        layout = "Insert AS before the alias.",
+        rationale = "AS separates the table source from its alias and matches field alias syntax.",
+        before = "select a from t x;",
+        after = "select a from t as x;"
     )]
     TableAlias,
     #[rule(
@@ -1848,10 +1848,11 @@ fn non_type_leader(lower: &str) -> bool {
     )
 }
 
-/// `from` 里的表别名去 `as`；`select` 里缺 `as` 的字段别名补上。
+/// `from` 里缺 `as` 的表别名补上；`select` 里缺 `as` 的字段别名补上。
 fn alias_edits(sql: &str, edits: &mut Vec<Edit>) {
     for statement in splitter::statements(sql) {
         let statement_text = &sql[statement.start..statement.end];
+        let mut from_ranges = Vec::new();
         for block in splitter::all_statements(statement_text) {
             let block_text = &statement_text[block.start..block.end];
             let block_base = statement.start + block.start;
@@ -1859,50 +1860,31 @@ fn alias_edits(sql: &str, edits: &mut Vec<Edit>) {
                 let body = &block_text[clause.body_start..clause.body_end];
                 let body_base = block_base + clause.body_start;
                 if clause.kind == "from" {
-                    table_alias_edits(body, sql, body_base, edits);
+                    from_ranges.push(Span::new(body_base, body_base + body.len()));
                 }
                 if clause.kind == "select" {
                     field_alias_edits(body, sql, body_base, edits);
                 }
             }
         }
+        table_alias_edits(statement_text, statement.start, &from_ranges, edits);
     }
 }
 
-fn table_alias_edits(body: &str, sql: &str, base: usize, edits: &mut Vec<Edit>) {
-    let tokens = tokens(body);
-    let mut depth = 0;
-    for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            Kind::Punct if token.text == "(" => depth += 1,
-            Kind::Punct if token.text == ")" => depth -= 1,
-            Kind::Word if depth == 0 && token.text.eq_ignore_ascii_case("as") => {
-                let Some(previous) = previous_non_ws(&tokens, index) else {
-                    continue;
-                };
-                let before = &tokens[previous];
-                let valid_before = matches!(before.kind, Kind::Word | Kind::QuotedIdent) || (before.kind == Kind::Punct && before.text == ")");
-                if !valid_before {
-                    continue;
-                }
-                let Some(next) = next_non_ws(&tokens, index) else {
-                    continue;
-                };
-                if !matches!(tokens[next].kind, Kind::Word | Kind::QuotedIdent) {
-                    continue;
-                }
-                let gap = &sql[base + token_end(before)..base + token_end(token)];
-                if gap.contains('\n') {
-                    continue;
-                }
-                edits.push(Edit::new(
-                    Span::new(base + token_end(before), base + token_end(token)),
-                    "",
-                    TokenRule::TableAlias,
-                    "table alias should not use as",
-                ));
-            }
-            _ => {}
+/// 只给 FROM 源里的裸别名补 `as`；别名位置由 sqlparser 给出。
+fn table_alias_edits(statement: &str, base: usize, from_ranges: &[Span], edits: &mut Vec<Edit>) {
+    if from_ranges.is_empty() {
+        return;
+    }
+    let Some(starts) = crate::sql::astmap::bare_table_alias_starts(statement, crate::sql::lexer::current_dialect()) else {
+        return;
+    };
+    for start in starts {
+        let at = base + start;
+        if from_ranges.iter().any(|range| range.start <= at && at < range.end) {
+            let tight = statement[..start].chars().next_back().is_some_and(|last| !last.is_whitespace());
+            let replacement = if tight { " as " } else { "as " };
+            edits.push(Edit::new(Span::empty(at), replacement, TokenRule::TableAlias, "table alias needs as"));
         }
     }
 }
@@ -2539,8 +2521,10 @@ mod tests {
     }
 
     #[test]
-    fn removes_table_alias_as() {
-        assert_fixed("select a from t as x, (select 1) as y", "select a from t x, (select 1) y");
+    fn adds_table_alias_as() {
+        assert_fixed("select a from t x, (select 1) y", "select a from t as x, (select 1) as y");
+        assert_fixed("select a from t as x, (select 1) as y", "select a from t as x, (select 1) as y");
+        assert_fixed("select a from (select 1)x", "select a from (select 1) as x");
     }
 
     #[test]

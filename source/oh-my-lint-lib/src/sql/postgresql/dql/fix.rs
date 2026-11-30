@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn aligns_cte_around_derived_values_and_preserves_literal_newlines() {
         let sql = "with\nrecursive x (n) as\n   (\n       select n from (\n           values\n           (1 ),\n           (20)\n       ) v (n)\n       union all\n       select n + 1 from x where n < 2 and 'a\nb' = 'a\nb'\n   )\nselect *\nfrom x;";
-        let expected = "with\nrecursive x (n) as (\n    select n from (\n        values\n        (1 ),\n        (20)\n    ) v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect *\nfrom x;";
+        let expected = "with\nrecursive x (n) as (\n    select n from (\n        values\n        (1 ),\n        (20)\n    ) as v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect *\nfrom x;";
         let fixed = crate::sql::format(sql).expect("align CTE and format its branches");
         assert_eq!(fixed, expected);
         assert!(crate::sql::check(&fixed).is_empty());

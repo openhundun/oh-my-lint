@@ -589,10 +589,17 @@ impl Alignment {
 
 fn render_constraint(output: &mut String, constraint: &Constraint<'_>, named_width: usize, fk_width: usize, trace: &mut Trace<'_>) {
     let text = &constraint.text;
-    let (strategy, lines) = match constraint.kind {
-        ConstraintKind::Check => check_lines(text).map_or((None, None), |(strategy, lines)| (Some(strategy.doc()), lines)),
-        ConstraintKind::Exclude => exclude_lines(text).map_or((None, None), |(strategy, lines)| (Some(strategy.doc()), lines)),
-        _ => (None, None),
+    let (strategy, lines, inline_body) = match constraint.kind {
+        ConstraintKind::Check => match check_lines(text) {
+            Some((strategy, CheckBody::Lines(lines))) => (Some(strategy.doc()), Some(lines), None),
+            Some((strategy, CheckBody::Inline(body))) => (Some(strategy.doc()), None, Some(body)),
+            None => (None, None, None),
+        },
+        ConstraintKind::Exclude => {
+            let (strategy, lines) = exclude_lines(text).map_or((None, None), |(strategy, lines)| (Some(strategy.doc()), lines));
+            (strategy, lines, None)
+        }
+        _ => (None, None, None),
     };
 
     if let Some(lines) = lines {
@@ -629,14 +636,18 @@ fn render_constraint(output: &mut String, constraint: &Constraint<'_>, named_wid
         push_spaces(output, fk_width.saturating_sub(head_text.chars().count()) + 1);
         rest = text.len() - text[head.end..].trim_start().len();
     }
-    output.push_str(&text[rest..]);
+    let rendered_prefix = output.len() - start;
+    if let Some(body) = inline_body {
+        output.push_str(&body);
+    } else {
+        output.push_str(&text[rest..]);
+    }
     if let Some((source, keyword)) = constraint.source
         && trace.enabled()
         && source != &output[start..]
     {
         // CHECK and EXCLUDE own the interior of the constraint, not the padding before its keyword.
         let prefix = offset(source, keyword);
-        let rendered_prefix = if rest == 0 { 0 } else { output[start..].len() - text[rest..].len() };
         let (source_prefix, source_body) = source.split_at(prefix);
         let (rendered_prefix, rendered_body) = output[start..].split_at(rendered_prefix);
         if let Some(doc) = strategy {
@@ -652,30 +663,42 @@ fn render_constraint(output: &mut String, constraint: &Constraint<'_>, named_wid
     }
 }
 
+enum CheckBody {
+    Inline(String),
+    Lines(Vec<String>),
+}
+
 /// 复杂 CHECK 正文按条件块渲染：`check (` 后换行，内容 +4，`)` 回约束缩进。
-fn check_lines(text: &str) -> Option<(TableCheckStrategy, Option<Vec<String>>)> {
+fn check_lines(text: &str) -> Option<(TableCheckStrategy, CheckBody)> {
     let toks = significant(text);
     let depth = depths(&toks);
-    let mut open = None;
+    let mut check = None;
     for (index, _) in toks.iter().enumerate() {
         if depth[index] == 0 && word_at(&toks, index, "check") && punct_at(&toks, index + 1, "(") {
-            open = Some(index + 1);
+            check = Some(index);
             break;
         }
     }
-    let open = open?;
+    let check = check?;
+    let open = check + 1;
     let close = matching_paren(&toks, open)?;
     let inner = &text[token_end(&toks[open])..toks[close].start];
     let parsed = r#where::parse(inner);
     let strategy = TableCheckStrategy::select(&parsed.elements);
     if strategy.mode() == Mode::Inline {
-        return Some((strategy, None));
+        let line = inline_condition(&format!(
+            "{}{}{}",
+            &text[toks[check].start..token_end(&toks[open])],
+            r#where::inline_text(&parsed.elements),
+            &text[toks[close].start..]
+        ));
+        return Some((strategy, CheckBody::Inline(line)));
     }
     let mut lines = vec![text[..token_end(&toks[open])].trim_end().to_owned()];
     lines.extend(condition_lines(&parsed.elements, 4));
     let tail = text[token_end(&toks[close])..].trim();
     lines.push(if tail.is_empty() { ")".to_owned() } else { format!(") {tail}") });
-    Some((strategy, Some(lines)))
+    Some((strategy, CheckBody::Lines(lines)))
 }
 
 /// 条件正文的递归渲染；返回的每一行都带相对约束的缩进。
@@ -1686,7 +1709,7 @@ fn collapse(text: &str) -> String {
     for token in tokens(text) {
         match token.kind {
             Kind::Whitespace => {
-                if !output.is_empty() {
+                if !output.is_empty() && !output.ends_with(' ') {
                     output.push(' ');
                 }
             }
@@ -1699,6 +1722,28 @@ fn collapse(text: &str) -> String {
 
 fn slice<'a>(text: &'a str, toks: &[Token<'a>], start: usize, end: usize) -> &'a str {
     &text[toks[start].start..token_end(&toks[end - 1])]
+}
+
+/// 内联 CHECK 条件的 token 化空白：折叠空白，去掉括号内侧空格，逗号后恰一空格。
+fn inline_condition(text: &str) -> String {
+    let mut output = String::new();
+    let mut pending = false;
+    for token in tokens(text) {
+        match token.kind {
+            Kind::Whitespace => pending = true,
+            Kind::Comment => {}
+            _ => {
+                let before_close = token.kind == Kind::Punct && token.text == ")";
+                let comma = token.kind == Kind::Punct && token.text == ",";
+                if pending && !output.is_empty() && !before_close && !comma && !output.ends_with('(') {
+                    output.push(' ');
+                }
+                output.push_str(token.text);
+                pending = comma;
+            }
+        }
+    }
+    output.trim().to_owned()
 }
 
 fn token_end(token: &Token<'_>) -> usize {
@@ -1948,6 +1993,28 @@ mod tests {
             "create table t (a int, b int, constraint ck check (1 = 0 or a != 1 or (1 = 1 and b > 0 and (1 = 0 or b != 2 or (b != 3 and b != 4)))));",
             "create table t (\n    a int,\n    b int,\n    constraint ck check (\n        1 = 0\n        or a != 1\n        or (\n            1 = 1\n            and b > 0\n            and (\n                1 = 0\n                or b != 2\n                or (b != 3 and b != 4)\n            )\n        )\n    )\n)",
         );
+    }
+
+    #[test]
+    fn inlines_multiline_check_with_normalized_spaces() {
+        let sql = "create table t (\n    id int,\n    constraint ck check (\n        coalesce(id, 0) > 0\n        and id in (\n            1,\n            2\n        )\n    )\n);";
+        let expected = "create table t (\n    id int,\n    constraint ck check (coalesce(id, 0) > 0 and id in (1, 2))\n)";
+        let output = rendered(sql);
+        assert_eq!(output, expected);
+        assert_eq!(rendered(expected), expected);
+        let checked = format!("{output};");
+        assert!(crate::sql::check(&checked).is_empty(), "{:?}", crate::sql::check(&checked));
+    }
+
+    #[test]
+    fn inlines_multiline_simple_check() {
+        let sql = "create table t (\n    a int,\n    check (a >\n0)\n);";
+        let expected = "create table t (\n    a int,\n    check (a > 0)\n)";
+        let output = rendered(sql);
+        assert_eq!(output, expected);
+        assert_eq!(rendered(expected), expected);
+        let checked = format!("{output};");
+        assert!(crate::sql::check(&checked).is_empty(), "{:?}", crate::sql::check(&checked));
     }
 
     #[test]

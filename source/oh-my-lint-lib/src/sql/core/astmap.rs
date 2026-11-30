@@ -4,7 +4,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Query, Spanned as _, Visit, Visitor};
+use sqlparser::ast::{Query, Spanned as _, TableAlias, TableFactor, Visit, Visitor};
 
 use crate::span::Span;
 use crate::sql::parse::Dialect;
@@ -30,6 +30,62 @@ pub fn structure(sql: &str, dialect: Dialect) -> Option<Structure> {
     queries.sort();
     queries.dedup();
     Some(Structure { queries, dialect })
+}
+
+/// 语句中表源的裸别名（没有显式 `AS`）起始字节位置，按文档序去重。
+///
+/// 解析失败返回 `None`，调用方据此不产生任何表别名编辑。
+pub fn bare_table_alias_starts(sql: &str, dialect: Dialect) -> Option<Vec<usize>> {
+    let statements = crate::sql::parse::parse(sql, dialect).ok()?;
+    let index = crate::sql::lexer::LineIndex::new(sql);
+    let mut collector = AliasCollector { sql, index: &index, starts: Vec::new() };
+    for statement in &statements {
+        let _ = statement.visit(&mut collector);
+    }
+    let mut starts = collector.starts;
+    starts.sort_unstable();
+    starts.dedup();
+    Some(starts)
+}
+
+/// 表源的别名；没有别名的表源返回 `None`。
+fn table_alias(factor: &TableFactor) -> Option<&TableAlias> {
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => alias.as_ref(),
+        _ => None,
+    }
+}
+
+struct AliasCollector<'a> {
+    sql: &'a str,
+    index: &'a crate::sql::lexer::LineIndex,
+    starts: Vec<usize>,
+}
+
+impl Visitor for AliasCollector<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let Some(alias) = table_alias(factor)
+            && !alias.explicit
+            && let Some(span) = self.index.span(self.sql, alias.name.span)
+        {
+            self.starts.push(span.start);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl Structure {

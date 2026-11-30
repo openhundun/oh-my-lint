@@ -212,7 +212,7 @@ pub(crate) enum SourceStrategy {
         layout = "Keep the opening parenthesis with FROM or USING, indent the query by four spaces, and align the closing parenthesis with the source keyword.",
         rationale = "The parentheses mark the query as one source even when its body needs several lines.",
         before = "update t set a = s.a from (\n    select a\n    from u\n    where x = 1 and y = 2) s;",
-        after = "update t set a = s.a from (\n    select a\n    from u\n    where x = 1 and y = 2\n) s;",
+        after = "update t set a = s.a from (\n    select a\n    from u\n    where x = 1 and y = 2\n) as s;",
     )]
     Derived,
     #[rule(
@@ -678,7 +678,7 @@ mod tests {
     fn breaks_non_simple_delete_but_keeps_where_inline() {
         assert_eq!(
             render("delete from films f using producers p where f.producer_id = p.id and p.name = 'foo'"),
-            "delete from films f\nusing producers p\nwhere f.producer_id = p.id and p.name = 'foo'"
+            "delete from films as f\nusing producers as p\nwhere f.producer_id = p.id and p.name = 'foo'"
         );
     }
 
@@ -687,8 +687,8 @@ mod tests {
         let sql = "delete from films f using producers p, actors a where 1 = 1 and f.producer_id = p.id and p.name = 'foo' and f.actor_id = a.id and a.name = 'joe cool'";
         assert_eq!(
             render(sql),
-            "delete from films f\n\
-             using producers p, actors a\n\
+            "delete from films as f\n\
+             using producers as p, actors as a\n\
              where (\n\
              \u{20}   1 = 1\n\
              \u{20}   and f.producer_id = p.id\n\
@@ -859,7 +859,7 @@ mod tests {
              \u{20}   from data_source_mapping\n\
              \u{20}   where mappings is not null\n\
              \u{20}   order by ontology_meta_id, created_at desc nulls last, id desc\n\
-             ) latest_mapping\n\
+             ) as latest_mapping\n\
              where om.id = latest_mapping.ontology_meta_id and om.data_mapping is null"
         );
     }

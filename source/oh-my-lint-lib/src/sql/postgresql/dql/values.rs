@@ -2,6 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Query, SetExpr, Spanned as _, Statement, TableFactor, Values, Visit, Visitor};
+use sqlparser::tokenizer::Span as AstSpan;
 
 use crate::model::RuleDoc;
 use crate::span::Span;
@@ -16,6 +20,15 @@ enum ValuesInput {
     Insert { rows: usize },
     Derived { rows: usize },
     NestedInsertTuple,
+}
+
+/// Where a VALUES clause sits in the statement structure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ValuesContext {
+    Insert { rows: usize },
+    Derived { rows: usize },
+    Cte { rows: usize },
+    Ctas { rows: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +56,7 @@ pub(crate) enum ValuesStrategy {
         layout = "Keep the nested VALUES and its tuples inline, flush with the enclosing parentheses.",
         rationale = "The surrounding INSERT tuple stays on one line.",
         before = "insert into accounts (id) values ((select id from ( values (1) ) seed (id)));",
-        after = "insert into accounts (id) values ((select id from (values (1)) seed (id)));"
+        after = "insert into accounts (id) values ((select id from (values (1)) as seed (id)));"
     )]
     NestedInsertTuple,
     #[rule(
@@ -79,7 +92,7 @@ pub(crate) enum ValuesStrategy {
         layout = "Indent VALUES and its tuple together by four spaces between the enclosing parentheses.",
         rationale = "The block separates the derived source from the enclosing query without splitting the row.",
         before = "select *\nfrom (values (1)) seed (id);",
-        after = "select *\nfrom (\n    values (1)\n) seed (id);"
+        after = "select *\nfrom (\n    values (1)\n) as seed (id);"
     )]
     SingleDerivedRow,
     #[rule(
@@ -91,7 +104,7 @@ pub(crate) enum ValuesStrategy {
         layout = "Place VALUES and each aligned tuple on its own line inside the parentheses. Align the closing parenthesis with the opening line.",
         rationale = "The indented block identifies the derived source while the aligned columns make rows easy to compare.",
         before = "select *\nfrom (values (1, 10), (20, 5)) seed (id, balance);",
-        after = "select *\nfrom (\n    values\n    (1,  10),\n    (20, 5 )\n) seed (id, balance);"
+        after = "select *\nfrom (\n    values\n    (1,  10),\n    (20, 5 )\n) as seed (id, balance);"
     )]
     MultipleDerivedRows,
 }
@@ -334,8 +347,114 @@ fn space_alias_columns_one(text: &str, track: bool, claims: &mut Vec<Claim>) -> 
     apply(text, edits, claims)
 }
 
+/// Classify every VALUES clause in one statement from its AST position.
+///
+/// Returns `None` only when the statement does not parse; an empty list means
+/// the statement parses but contains no VALUES query body.
+fn values_contexts(text: &str, dialect: Dialect) -> Option<Vec<(Span, ValuesContext)>> {
+    let statements = crate::sql::parse::parse(text, dialect).ok()?;
+    let index = lexer::LineIndex::new(text);
+    let mut collector = ValuesBodyCollector { sql: text, index: &index, bodies: Vec::new() };
+    for statement in &statements {
+        let _ = statement.visit(&mut collector);
+    }
+    let tokens = lexer::tokens(text);
+    let mut contexts = collector
+        .bodies
+        .into_iter()
+        .filter_map(|(body, context)| Some((values_clause_span(&tokens, body)?, context)))
+        .collect::<Vec<_>>();
+    contexts.sort_by_key(|(span, _)| span.start);
+    contexts.dedup_by(|(span, context), (other, other_context)| span.start == other.start && context == other_context);
+    Some(contexts)
+}
+
+/// The VALUES clause of a query body, including a parenthesized query body.
+fn body_values(body: &SetExpr) -> Option<(&Values, AstSpan)> {
+    let mut body = body;
+    loop {
+        match body {
+            SetExpr::Values(values) => return Some((values, values.span())),
+            SetExpr::Query(query) => body = &query.body,
+            _ => return None,
+        }
+    }
+}
+
+struct ValuesBodyCollector<'a> {
+    sql: &'a str,
+    index: &'a lexer::LineIndex,
+    bodies: Vec<(Span, ValuesContext)>,
+}
+
+impl ValuesBodyCollector<'_> {
+    fn push(&mut self, body: &SetExpr, context: impl FnOnce(usize) -> ValuesContext) {
+        if let Some((values, span)) = body_values(body)
+            && let Some(span) = self.index.span(self.sql, span)
+        {
+            self.bodies.push((span, context(values.rows.len())));
+        }
+    }
+}
+
+impl Visitor for ValuesBodyCollector<'_> {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        match statement {
+            Statement::Insert(insert) => {
+                if let Some(source) = &insert.source {
+                    self.push(&source.body, |rows| ValuesContext::Insert { rows });
+                }
+            }
+            Statement::CreateTable(create) => {
+                if let Some(query) = &create.query {
+                    self.push(&query.body, |rows| ValuesContext::Ctas { rows });
+                }
+            }
+            Statement::Query(query) => self.push(&query.body, |rows| ValuesContext::Derived { rows }),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Handles CTE bodies at any query depth; no parent stack is needed.
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                self.push(&cte.query.body, |rows| ValuesContext::Cte { rows });
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Derived { subquery, .. } = factor {
+            self.push(&subquery.body, |rows| ValuesContext::Derived { rows });
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The `values` clause span: its keyword through the last row.
+///
+/// The AST body span starts at the first row's parenthesis, so walk back over
+/// whitespace and comments to the keyword and pin the lookup to its start.
+fn values_clause_span(tokens: &[Token<'_>], body: Span) -> Option<Span> {
+    let open = tokens.iter().position(|token| token.start == body.start)?;
+    let mut keyword = previous_non_ws(tokens, open)?;
+    if word(&tokens[keyword], "row") {
+        keyword = previous_non_ws(tokens, keyword)?;
+    }
+    (word(&tokens[keyword], "values") || word(&tokens[keyword], "value")).then(|| Span::new(tokens[keyword].start, body.end))
+}
+
 /// Plan VALUES layouts independently inside each statement.
 fn format_statement_values(text: &str, track: bool, claims: &mut Vec<Claim>) -> String {
+    let Some(contexts) = values_contexts(text, lexer::current_dialect()) else {
+        // The caller protects unparseable statements; leave this one byte for byte.
+        return text.to_owned();
+    };
     let tokens = lexer::tokens(text).into_iter().filter(|token| token.kind != Kind::Whitespace).collect::<Vec<_>>();
     let mut gaps = RowGaps { text, tokens: &tokens, edits: BTreeMap::new() };
     let mut keywords = Vec::new();
@@ -343,7 +462,6 @@ fn format_statement_values(text: &str, track: bool, claims: &mut Vec<Claim>) -> 
     let mut row_indents = Vec::<String>::new();
     let mut pending_rows = BTreeMap::new();
     let mut enclosing_rows = Vec::<(usize, usize)>::new();
-    let mut depth = 0usize;
     for (index, token) in tokens.iter().enumerate() {
         if enclosing_rows.last().is_some_and(|&(close, _)| close < index) {
             enclosing_rows.pop();
@@ -351,44 +469,29 @@ fn format_statement_values(text: &str, track: bool, claims: &mut Vec<Claim>) -> 
         if let Some(row) = pending_rows.remove(&index) {
             enclosing_rows.push(row);
         }
-        if token.kind == Kind::Punct {
-            match token.text {
-                "(" => depth += 1,
-                ")" => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
         if token.kind != Kind::Word || !token.text.eq_ignore_ascii_case("values") {
             continue;
         }
+        let Some((_, context)) = contexts.iter().find(|(span, _)| span.start == token.start) else {
+            continue;
+        };
         let Some(previous) = previous_non_ws(&tokens, index) else {
             continue;
         };
-        if word(&tokens[previous], "for") {
-            continue;
-        }
-        let insert = depth == 0 && has_insert(&tokens, 0, index);
-        let derived = depth > 0 && punct(&tokens[previous], "(");
-        if derived
-            && previous_open(&tokens, index)
-                .and_then(|open| previous_non_ws(&tokens, open))
-                .is_some_and(|before| word(&tokens[before], "as"))
-        {
-            // Leave AS (VALUES ...) to the surrounding CTAS or WITH layout.
-            continue;
-        }
-        if !insert && !derived {
-            continue;
-        }
         let Some(tuples) = tuple_tokens(&tokens, index + 1) else {
             continue;
         };
-        let input = if insert {
-            ValuesInput::Insert { rows: tuples.len() }
-        } else if inside_insert_values_tuple(&tokens, index) {
-            ValuesInput::NestedInsertTuple
-        } else {
-            ValuesInput::Derived { rows: tuples.len() }
+        // Ownership: the WITH frame owns each CTE header and its opening
+        // parenthesis; a multi-row CTE VALUES block owns its body and closing
+        // parenthesis. This stage runs after the frame, so the row layout wins.
+        let insert = matches!(*context, ValuesContext::Insert { .. });
+        let nested = inside_insert_values_tuple(&tokens, index);
+        let row_input = |rows| if nested { ValuesInput::NestedInsertTuple } else { ValuesInput::Derived { rows } };
+        let input = match *context {
+            ValuesContext::Insert { rows } => ValuesInput::Insert { rows },
+            ValuesContext::Derived { rows } => row_input(rows),
+            ValuesContext::Cte { rows } if rows > 1 => row_input(rows),
+            ValuesContext::Cte { .. } | ValuesContext::Ctas { .. } => continue,
         };
         let strategy = ValuesStrategy::select(input);
         let layout = strategy.mode();
@@ -671,23 +774,6 @@ fn inside_insert_values_tuple(tokens: &[Token<'_>], index: usize) -> bool {
     insert && values && depth > 0
 }
 
-fn has_insert(tokens: &[Token<'_>], start: usize, end: usize) -> bool {
-    let mut depth = 0usize;
-    for token in tokens.iter().take(end).skip_while(|token| token.start < start) {
-        if token.kind == Kind::Punct {
-            match token.text {
-                "(" => depth += 1,
-                ")" => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        if depth == 0 && word(token, "insert") {
-            return true;
-        }
-    }
-    false
-}
-
 fn previous_open(tokens: &[Token<'_>], index: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut probe = index;
@@ -932,7 +1018,7 @@ mod tests {
     #[test]
     fn aligns_multi_row_derived_values_by_display_width() {
         let sql = "select * from (values (1, '中'), (100, 'x')) t(a, b);";
-        let expected = "select * from (\n    values\n    (1,   '中'),\n    (100, 'x' )\n) t (a, b);";
+        let expected = "select * from (\n    values\n    (1,   '中'),\n    (100, 'x' )\n) as t (a, b);";
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -941,7 +1027,7 @@ mod tests {
     #[test]
     fn breaks_single_row_derived_values() {
         let sql = "select * from (values (1) ) t(c1);";
-        let expected = "select * from (\n    values (1)\n) t (c1);";
+        let expected = "select * from (\n    values (1)\n) as t (c1);";
         assert!(!crate::sql::check(sql).is_empty(), "check should report inline derived values");
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
@@ -951,14 +1037,14 @@ mod tests {
     #[test]
     fn breaks_multi_row_derived_values_without_indenting_rows() {
         let sql = "select * from (values (1, 2), (3, 4)) t(a, b);";
-        let expected = "select * from (\n    values\n    (1, 2),\n    (3, 4)\n) t (a, b);";
+        let expected = "select * from (\n    values\n    (1, 2),\n    (3, 4)\n) as t (a, b);";
         assert_eq!(format(sql), expected);
     }
 
     #[test]
     fn keeps_nested_values_in_insert_tuple_inline() {
-        let sql = "insert into t values (1, (select i from ( values (3) ) foo (i)));";
-        let expected = "insert into t values (1, (select i from (values (3)) foo (i)));";
+        let sql = "insert into t values (1, (select i from ( values (3) ) as foo (i)));";
+        let expected = "insert into t values (1, (select i from (values (3)) as foo (i)));";
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
     }
@@ -967,8 +1053,8 @@ mod tests {
     fn formats_values_with_a_newline_before_the_nested_keyword() {
         use super::{Changes, Dialect, Span, ValuesStrategy, format_traced};
 
-        let source = "insert into accounts (id) values ((select id from (\nvalues (1)) seed (id)));";
-        let expected = "insert into accounts (id) values ((select id from (values (1)) seed (id)));";
+        let source = "insert into accounts (id) values ((select id from (\nvalues (1)) as seed (id)));";
+        let expected = "insert into accounts (id) values ((select id from (values (1)) as seed (id)));";
         assert_eq!(format(source), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -988,8 +1074,8 @@ mod tests {
     fn composes_multiple_nested_values_edits_at_original_tokens() {
         use super::{Changes, Dialect, Span, ValuesStrategy, format_traced};
 
-        let source = "insert into accounts (id) values ((select  id from ( values ((select id from (\n    values(1)  ) leaf (id)))) seed (id)));";
-        let expected = "insert into accounts (id) values ((select id from (values ((select id from (values (1)) leaf (id)))) seed (id)));";
+        let source = "insert into accounts (id) values ((select  id from ( values ((select id from (\n    values(1)  ) as leaf (id)))) as seed (id)));";
+        let expected = "insert into accounts (id) values ((select id from (values ((select id from (values (1)) as leaf (id)))) as seed (id)));";
         let mut changes = Changes::new(true);
         assert_eq!(format(source), expected);
         assert_eq!(format_traced(source, Dialect::Postgres, &mut changes), expected);
@@ -1010,8 +1096,9 @@ mod tests {
     fn aligns_insert_rows_after_nested_values_and_preserves_the_conflict_clause() {
         use super::{Changes, Dialect, Span, TokenRule, ValuesStrategy, format_traced};
 
-        let source = "insert into accounts (id, balance) values (1, (select id from (\nvalues(10)  ) seed(id))), (20, (select id from (values (20)) seed (id)))on conflict (id) do nothing;";
-        let expected = "insert into accounts (id, balance)\nvalues\n(1,  (select id from (values (10)) seed (id))),\n(20, (select id from (values (20)) seed (id)))\non conflict (id) do nothing;";
+        let source = "insert into accounts (id, balance) values (1, (select id from (\nvalues(10)  ) as seed(id))), (20, (select id from (values (20)) as seed (id)))on conflict (id) do nothing;";
+        let expected =
+            "insert into accounts (id, balance)\nvalues\n(1,  (select id from (values (10)) as seed (id))),\n(20, (select id from (values (20)) as seed (id)))\non conflict (id) do nothing;";
         assert_eq!(format(source), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -1043,8 +1130,8 @@ mod tests {
 
     #[test]
     fn keeps_string_contents_in_a_rewritten_tuple() {
-        let source = "insert into accounts (id) values ((select id from (\nvalues ('a, (中)\n b')) seed (id)));";
-        let expected = "insert into accounts (id) values ((select id from (values ('a, (中)\n b')) seed (id)));";
+        let source = "insert into accounts (id) values ((select id from (\nvalues ('a, (中)\n b')) as seed (id)));";
+        let expected = "insert into accounts (id) values ((select id from (values ('a, (中)\n b')) as seed (id)));";
         assert_eq!(super::format(source, super::Dialect::Postgres), expected);
         assert_eq!(format(source), expected);
         assert_eq!(format(expected), expected);
@@ -1126,8 +1213,138 @@ mod tests {
     }
 
     #[test]
+    fn aligns_multi_row_cte_values() {
+        use super::ValuesStrategy;
+
+        let sql = "with api (a, b, c) as (values\n    ('short', 'c1', '/a'),\n    ('a much longer name', 'c2', '/a/longer/path'))\nselect * from api;";
+        let expected = "with\napi (a, b, c) as (\n    values\n    ('short',              'c1', '/a'            ),\n    ('a much longer name', 'c2', '/a/longer/path')\n)\nselect *\nfrom api;";
+        let findings = crate::sql::check(sql);
+        assert!(
+            findings.iter().any(|finding| finding.code.as_deref() == Some(ValuesStrategy::MultipleDerivedRows.code())),
+            "{findings:?}"
+        );
+        assert_eq!(format(sql), expected);
+        assert_eq!(format(expected), expected);
+        assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
+    }
+
+    #[test]
+    fn aligns_compact_multi_row_cte_values() {
+        let sql = "with v (a, b) as (values (1, 'x'), (22, 'y')) select * from v;";
+        let expected = "with\nv (a, b) as (\n    values\n    (1,  'x'),\n    (22, 'y')\n)\nselect *\nfrom v;";
+        assert_eq!(format(sql), expected);
+        assert_eq!(format(expected), expected);
+        assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
+    }
+
+    #[test]
+    fn keeps_single_row_cte_values_inline() {
+        let sql = "with c (x) as (values (1)) select * from c;";
+        let expected = "with\nc (x) as (values (1))\nselect *\nfrom c;";
+        assert_eq!(format(sql), expected);
+        assert_eq!(format(expected), expected);
+        assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
+    }
+
+    #[test]
     fn keeps_ctas_values_inline() {
         let sql = "create table t as (\n    values\n    (1),\n    (2)\n);";
-        assert_eq!(format(sql), "create table t as (values (1), (2));");
+        let inline = "create table t as (values (1), (2));";
+        assert_eq!(format(sql), inline);
+        assert_eq!(format(inline), inline);
+        assert!(crate::sql::check(inline).is_empty(), "{:?}", crate::sql::check(inline));
+    }
+
+    fn classified(sql: &str) -> Vec<(&str, super::ValuesContext)> {
+        super::values_contexts(sql, super::Dialect::Postgres)
+            .expect("parse")
+            .into_iter()
+            .map(|(span, context)| (&sql[span.start..span.end], context))
+            .collect()
+    }
+
+    #[test]
+    fn classifies_values_from_ast_context() {
+        use super::ValuesContext;
+
+        assert_eq!(classified("insert into t (a) values (1), (2)"), vec![("values (1), (2)", ValuesContext::Insert { rows: 2 })]);
+        assert_eq!(classified("select * from (values (1)) as seed (id)"), vec![("values (1)", ValuesContext::Derived { rows: 1 })]);
+        assert_eq!(classified("create table t as (values (1), (2))"), vec![("values (1), (2)", ValuesContext::Ctas { rows: 2 })]);
+        assert_eq!(
+            classified("with c (a, b) as (values (1, 'x'), (22, 'y')) select * from c"),
+            vec![("values (1, 'x'), (22, 'y')", ValuesContext::Cte { rows: 2 })]
+        );
+        assert_eq!(
+            classified("select * from (with c (a) as (values (1), (2)) select * from c) as seed"),
+            vec![("values (1), (2)", ValuesContext::Cte { rows: 2 })]
+        );
+        assert_eq!(
+            classified("create table t as with c (a) as (values (1), (2)) select * from c"),
+            vec![("values (1), (2)", ValuesContext::Cte { rows: 2 })]
+        );
+        assert_eq!(
+            classified("insert into t (a) values ((select i from (values (1)) as seed (i)))"),
+            vec![
+                ("values ((select i from (values (1)) as seed (i)))", ValuesContext::Insert { rows: 1 }),
+                ("values (1)", ValuesContext::Derived { rows: 1 }),
+            ]
+        );
+        assert_eq!(classified("select a from t"), Vec::new());
+    }
+
+    #[test]
+    fn locates_the_values_keyword_without_matching_surrounding_text() {
+        use super::ValuesContext;
+
+        let sql = "/* values (1), (2) */ with \"values\" (id) as (/* seed */ values (1), (2)) select * from \"values\"";
+        let contexts = super::values_contexts(sql, super::Dialect::Postgres).expect("parse");
+        assert_eq!(contexts.len(), 1, "{contexts:?}");
+        let (span, context) = contexts[0];
+        assert_eq!(context, ValuesContext::Cte { rows: 2 });
+        assert_eq!(&sql[span.start..span.end], "values (1), (2)");
+
+        let sql = "insert into t (a) /* values (9) */ values (1), (2)";
+        let contexts = super::values_contexts(sql, super::Dialect::Postgres).expect("parse");
+        assert_eq!(contexts.len(), 1, "{contexts:?}");
+        let (span, context) = contexts[0];
+        assert_eq!(context, ValuesContext::Insert { rows: 2 });
+        assert_eq!(span.start, sql.rfind("values").unwrap());
+
+        assert_eq!(super::values_contexts("select \"values\", 'values (1)' from t", super::Dialect::Postgres), Some(Vec::new()));
+    }
+
+    #[test]
+    fn aligns_multi_row_cte_values_inside_a_derived_subquery() {
+        let sql = "select * from (with c (a, b) as (values (1, 'x'), (22, 'y')) select * from c) as seed;";
+        let expected = "select *\nfrom (\n    with\n    c (a, b) as (\n        values\n        (1,  'x'),\n        (22, 'y')\n    )\n    select *\n    from c\n) as seed;";
+        assert_eq!(format(sql), expected);
+        assert_eq!(format(expected), expected);
+        assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
+    }
+
+    #[test]
+    fn aligns_multi_row_cte_values_after_ctas() {
+        let sql = "create table t as with c (a, b) as (values (1, 'x'), (22, 'y')) select * from c;";
+        let formatted = format(sql);
+        let (_, rows) = formatted.split_once("values\n").expect("aligned values block");
+        let rows = rows.lines().take(2).map(str::trim_start).collect::<Vec<_>>();
+        assert_eq!(rows, ["(1,  'x'),", "(22, 'y')"]);
+        assert_eq!(format(&formatted), formatted);
+        assert!(crate::sql::check(&formatted).is_empty(), "{:?}", crate::sql::check(&formatted));
+    }
+
+    #[test]
+    fn keeps_cte_values_nested_in_insert_tuple_inline() {
+        let sql = "insert into t (a) values ((select x from (with c (a) as (values (1), (2)) select * from c) as s));";
+        assert_eq!(format(sql), sql);
+        assert_eq!(format(sql), format(&format(sql)));
+        assert!(crate::sql::check(sql).is_empty(), "{:?}", crate::sql::check(sql));
+    }
+
+    #[test]
+    fn keeps_multi_row_values_nested_in_insert_tuple_inline() {
+        let sql = "insert into t (a) values ((select i from (values (1, 2), (3, 4)) as seed (i)));";
+        assert_eq!(format(sql), sql);
+        assert!(crate::sql::check(sql).is_empty(), "{:?}", crate::sql::check(sql));
     }
 }

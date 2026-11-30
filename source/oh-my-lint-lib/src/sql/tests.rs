@@ -33,8 +33,107 @@ fn derived_table_breaks_from() {
     let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("format derived source list");
     assert!(fix.codes.iter().any(|code| code == "break-derived-source-list"), "{fix:?}");
     let fixed = &fix.edits[0].replacement;
-    assert_eq!(fixed, "select x\nfrom\n    (select a from t) x,\n    u;");
+    assert_eq!(fixed, "select x\nfrom\n    (select a from t) as x,\n    u;");
     assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
+}
+
+#[test]
+fn from_table_aliases_gain_as() {
+    let sql = "select a from t x;";
+    let findings = crate::sql::check(sql);
+    assert_eq!(findings.iter().map(|finding| finding.code.as_deref()).collect::<Vec<_>>(), [Some("add-table-alias-as")]);
+    assert_eq!(findings[0].span, crate::span::Span::empty(sql.find(" x;").expect("bare alias") + 1));
+    let fixed = crate::sql::format(sql).expect("format table alias");
+    assert_eq!(fixed, "select a from t as x;");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn explicit_table_alias_as_is_unchanged() {
+    let sql = "select a from t as x;";
+    assert!(crate::sql::check(sql).is_empty(), "{:?}", crate::sql::check(sql));
+    assert_eq!(crate::sql::format(sql).expect("format"), sql);
+}
+
+#[test]
+fn derived_table_alias_keeps_its_column_list() {
+    let sql = "select * from (values (1)) seed(id);";
+    let findings = crate::sql::check(sql);
+    assert!(findings.iter().any(|finding| finding.code.as_deref() == Some("add-table-alias-as")), "{findings:?}");
+    let fixed = crate::sql::format(sql).expect("format derived alias");
+    assert_eq!(fixed, "select * from (\n    values (1)\n) as seed (id);");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn tight_table_aliases_keep_a_space_before_as() {
+    let sql = "select * from (select 1)x;";
+    let fixed = crate::sql::format(sql).expect("format tight alias");
+    assert!(fixed.contains(") as x;"), "{fixed}");
+    assert!(!fixed.contains(")as"), "{fixed}");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn tight_derived_values_alias_keeps_a_space_before_as() {
+    let sql = "select * from (values (1))x;";
+    let fixed = crate::sql::format(sql).expect("format tight values alias");
+    assert!(fixed.contains(") as x;"), "{fixed}");
+    assert!(!fixed.contains(")as"), "{fixed}");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn tight_quoted_alias_keeps_a_space_before_as() {
+    let sql = "select a from (select 1)\"X\";";
+    let fixed = crate::sql::format(sql).expect("format tight quoted alias");
+    assert!(fixed.contains(") as \"X\";"), "{fixed}");
+    assert!(!fixed.contains(")as"), "{fixed}");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn comma_and_join_sources_gain_as() {
+    let sql = "select a from t x, u y join v z on y.id = z.id;";
+    let fixed = crate::sql::format(sql).expect("format sources");
+    assert_eq!(fixed, "select a\nfrom t as x\ncross join u as y\njoin v as z on y.id = z.id;");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn cte_aliases_do_not_gain_as() {
+    let sql = "with c (x) as (values (1)) select * from c;";
+    let fixed = crate::sql::format(sql).expect("format cte");
+    assert!(fixed.contains("from c;"), "{fixed}");
+    assert!(!fixed.contains("as c"), "{fixed}");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
+}
+
+#[test]
+fn update_target_alias_stays_without_as() {
+    let sql = "update t x set a = 1 from u y where x.id = y.id;";
+    let fixed = crate::sql::format(sql).expect("format update");
+    assert_eq!(fixed, "update t x set a = 1 from u as y where x.id = y.id;");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+
+    let sql = "update t x set a = 1;";
+    assert!(crate::sql::check(sql).is_empty(), "{:?}", crate::sql::check(sql));
+    assert_eq!(crate::sql::format(sql).expect("format"), sql);
+}
+
+#[test]
+fn unparseable_statement_gains_no_table_alias_as() {
+    let sql = "select a from t x where (";
+    let findings = crate::sql::check(sql);
+    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(crate::sql::format(sql).expect("format"), sql);
 }
 
 #[test]
@@ -349,7 +448,7 @@ fn distinct_from_condition_is_parenthesized_in_block() {
 
 #[test]
 fn values_derived_table_is_not_a_subquery() {
-    let sql = "select *\nfrom (\n    values (1)\n) a (x);";
+    let sql = "select *\nfrom (\n    values (1)\n) as a (x);";
     let findings = crate::sql::check(sql);
     assert!(findings.is_empty(), "{findings:?}");
 }
@@ -362,7 +461,7 @@ fn update_with_values_derived_is_clean() {
                \u{20}   values\n\
                \u{20}   ('dlp:read:21', '/api/a'),\n\
                \u{20}   ('dlp:read:22', '/api/b')\n\
-               ) spec (permission_code, resource_path)\n\
+               ) as spec (permission_code, resource_path)\n\
                where p.permission_code = spec.permission_code and p.deleted = 0;";
     assert!(crate::sql::check(sql).is_empty(), "{:?}", crate::sql::check(sql));
     assert_eq!(crate::sql::format(sql).expect("format"), sql);
@@ -584,7 +683,7 @@ fn source_rule_codes_follow_nested_original_from_and_join_boundaries() {
     let fixed = &fix.edits[0].replacement;
     assert_eq!(
         fixed,
-        "select '前置 FROM JOIN ,';\nselect '中文 FROM JOIN ,' as tag, a is distinct from b as differs\nfrom\n    (\n        select 1\n        from t\n        cross join u\n        left join v on u.tag = '内 JOIN , FROM'\n        cross join w\n        cross join z\n    ) q,\n    r;"
+        "select '前置 FROM JOIN ,';\nselect '中文 FROM JOIN ,' as tag, a is distinct from b as differs\nfrom\n    (\n        select 1\n        from t\n        cross join u\n        left join v on u.tag = '内 JOIN , FROM'\n        cross join w\n        cross join z\n    ) as q,\n    r;"
     );
     assert!(crate::sql::check(fixed).is_empty(), "{fixed}");
     assert_eq!(crate::sql::format(fixed).expect("second fix"), *fixed);
@@ -664,7 +763,7 @@ fn aligned_index_not_re_attributed_when_another_statement_changes() {
 fn rebuilt_values_source_is_not_attributed_when_another_clause_changes() {
     use crate::model::Rule;
 
-    let sql = "update t\nset value = s.value\nfrom (\n    values\n    (1, 2),\n    (3, 4)\n) s (id, value)\nwhere t.id=s.id and t.enabled;";
+    let sql = "update t\nset value = s.value\nfrom (\n    values\n    (1, 2),\n    (3, 4)\n) as s (id, value)\nwhere t.id=s.id and t.enabled;";
     let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("space equality");
     assert_eq!(fix.codes, ["space-binary-operators"]);
     assert_eq!(fix.edits[0].replacement, sql.replace("t.id=s.id", "t.id = s.id"));
@@ -676,7 +775,7 @@ fn rebuilt_values_source_is_not_attributed_when_another_clause_changes() {
 fn rebuilt_dml_source_keeps_nested_query_attribution_relative_to_its_margin() {
     use crate::model::Rule;
 
-    let sql = "update t\nset value = s.value\nfrom (\n    with\n    a as (select 1),\n    b as (select 2)\n    select id\n    from a\n    union all\n    select id from b\n) s\nwhere t.id = s.id and t.enabled;";
+    let sql = "update t\nset value = s.value\nfrom (\n    with\n    a as (select 1),\n    b as (select 2)\n    select id\n    from a\n    union all\n    select id from b\n) as s\nwhere t.id = s.id and t.enabled;";
     let rule = crate::sql::SqlRule::default();
     let operator = sql.replace("t.id = s.id", "t.id=s.id");
     let fix = rule.fix(&block(&operator)).expect("space equality");

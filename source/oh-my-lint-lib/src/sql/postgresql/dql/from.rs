@@ -35,7 +35,7 @@ pub(crate) enum FromStrategy {
         layout = "Place one source per line beneath FROM, indented by four spaces.",
         rationale = "Separate lines distinguish derived sources from their neighbors.",
         before = "select a.id\nfrom a, (select 1) b;",
-        after = "select a.id\nfrom\n    a,\n    (select 1) b;",
+        after = "select a.id\nfrom\n    a,\n    (select 1) as b;",
     )]
     DerivedSourceList,
     #[rule(

@@ -47,7 +47,7 @@ pub(crate) enum ConditionStrategy {
         layout = "Open the parentheses on the keyword line. Indent the anchor and each condition by four spaces on separate lines, then align the closing parenthesis with the keyword line. Nested subqueries are formatted independently.",
         rationale = "Putting a complex condition on its own line makes it easier to distinguish from its neighbors.",
         before = "select a.id\nfrom t a\njoin u b on a.id = b.id and (b.status = 1 or b.status = 2);",
-        after = "select a.id\nfrom t a\njoin u b on (\n    1 = 1\n    and a.id = b.id\n    and (b.status = 1 or b.status = 2)\n);",
+        after = "select a.id\nfrom t as a\njoin u as b on (\n    1 = 1\n    and a.id = b.id\n    and (b.status = 1 or b.status = 2)\n);",
     )]
     ComplexPredicates,
     #[rule(

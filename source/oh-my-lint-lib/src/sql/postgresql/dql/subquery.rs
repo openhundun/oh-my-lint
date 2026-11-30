@@ -23,7 +23,7 @@ pub(crate) enum SubqueryStrategy {
         layout = "Keep the subquery body on the same line between its parentheses.",
         rationale = "A simple nested query fits alongside the expression or source that uses it.",
         before = "select a\nfrom (\n    select a\n    from t\n) s;",
-        after = "select a\nfrom (select a from t) s;",
+        after = "select a\nfrom (select a from t) as s;",
     )]
     Simple,
     #[rule(
@@ -35,7 +35,7 @@ pub(crate) enum SubqueryStrategy {
         layout = "Format the nested query on separate lines, indented four spaces inside its parentheses.",
         rationale = "The extra indentation distinguishes the nested clauses from those of the outer query.",
         before = "select a\nfrom (select a from t where a = 1 and b = 2) s;",
-        after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) s;",
+        after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) as s;",
     )]
     Expanded,
 }
@@ -50,7 +50,7 @@ pub(crate) enum SubqueryShapeRule {
         layout = "Keep the opening parenthesis on the CTE header line. Start the body four spaces in on its own line and align the closing parenthesis with the opening line.",
         rationale = "Consistent body and closing indentation marks the limits of the nested query.",
         before = "select a\nfrom (select a\n    from t\n    where a = 1 and b = 2) s;",
-        after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) s;"
+        after = "select a\nfrom (\n    select a\n    from t\n    where a = 1 and b = 2\n) as s;"
     )]
     AlignBody,
 }

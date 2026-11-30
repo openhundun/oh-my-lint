@@ -2,7 +2,7 @@
 
 目标：把当前“通用 checker + fix 文本手术”的 DQL 实现，收敛为“每个子句自己描述输入/输出模式”的策略式布局器；`check` 与 `fix` 共用同一棵布局树，消除两者行为漂移。DDL/DML 已经是整句 layout，主要做拆分和接口收敛。
 
-本文件是长期规划与 todo 清单；具体规则判据仍以 [`RULES.md`](RULES.md) 为准。
+本文件是长期规划与 todo 清单；具体规则判据仍以 `oh-my-lint rules --json` 列出的编码和 `oh-my-lint explain <rule-or-code>` 的说明为准。
 
 ## 基线
 

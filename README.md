@@ -53,7 +53,7 @@ Each rule is declared beside the code that applies it. For a layout with competi
 
 `pg_dump` 输出按 R34a 处理：`\restrict`/`\unrestrict` 等 psql 元命令行原样保留；`COPY ... FROM stdin` 从头部到 `\.` 视为不透明数据块，数据中的分号、Tab 与反斜杠不参与切分，块前后的 SQL 继续格式化。schema-only、`--inserts`/`--column-inserts` 和含 `COPY` 数据块的完整 dump 都走这一入口。官方回归语料的白名单见 [`public/postgres-regress/WHITELIST.md`](public/postgres-regress/WHITELIST.md)，机器可读清单见 [`public/postgres-regress/corpus.json`](public/postgres-regress/corpus.json)。
 
-完整判据（术语、递归规则与版式）见 [`RULES.md`](RULES.md)。RULES.md 按危险程度组织为 DQL → DML → DDL；v0.1 代码已实现这三类版式与 R34 的逐语句跳过，DML/DDL 覆盖 `delete`、`explain`、`create table`、`create index`、`alter table` 与 CTAS。
+完整判据（术语、递归规则与版式）以 CLI 为准：`oh-my-lint rules --json` 列出全部编码，`oh-my-lint explain <rule-or-code>` 解释单条规则。判据按危险程度组织为 DQL → DML → DDL；v0.1 代码已实现这三类版式与 R34 的逐语句跳过，DML/DDL 覆盖 `delete`、`explain`、`create table`、`create index`、`alter table` 与 CTAS。
 
 ## 最小 diff 契约
 

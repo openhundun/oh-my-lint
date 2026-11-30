@@ -33,6 +33,7 @@ pub(crate) enum QueryEdit {
     With(super::with::WithEdit),
     Set(super::set_op::SetEdit),
     BreakBefore,
+    JoinBefore,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +71,16 @@ pub(crate) enum QueryRule {
         after = "select a\nfrom t\nwhere x = 1 and y = 2;"
     )]
     ClauseLine,
+    #[rule(
+        code = "inline-simple-query",
+        description = "Keep a simple root query on one line",
+        trigger = "A clause keyword in a simple root query starts on a new line.",
+        layout = "Replace the whitespace before the clause keyword with a single space.",
+        rationale = "A simple query has one canonical single-line form; accepting both inline and multiline forms makes the style ambiguous.",
+        before = "select a\nfrom t\nwhere x = 1;",
+        after = "select a from t where x = 1;"
+    )]
+    InlineSimpleQuery,
 }
 
 /// 按指定方言检查；结构优先来自 AST，解析失败时回退到文本扫描。
@@ -146,6 +157,43 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
         return;
     }
     let block_indent = block_indent(statement_text, base);
+    let derived_source = clauses.iter().any(|clause| {
+        clause.kind == "from"
+            && crate::sql::splitter::split_elements(clause.kind, &text[clause.body_start..clause.body_end])
+                .iter()
+                .any(|element| crate::sql::decision::is_derived(&element.text))
+    });
+    let simple = !derived_source
+        && crate::sql::decision::is_simple(text)
+        && clauses.iter().all(|clause| {
+            let body = text[clause.body_start..clause.body_end].trim_end();
+            !body.contains('\n') && !body.contains('\r')
+        });
+    if simple {
+        for clause in clauses.iter().skip(1) {
+            let relative = base + clause.keyword_start;
+            let mut start = relative;
+            let bytes = statement_text.as_bytes();
+            while start > 0 && matches!(bytes[start - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                start -= 1;
+            }
+            if !statement_text[start..relative].contains('\n') {
+                continue;
+            }
+            let keyword = clause.kind.split_ascii_whitespace().next().expect("clause keyword");
+            found.push(Violation {
+                expected: Mode::Inline,
+                span: Span::new(statement_start + start, statement_start + relative),
+                indent: block_indent,
+                next_indent: None,
+                layout: ClausePlan::Local {
+                    doc: QueryRule::InlineSimpleQuery.doc(),
+                    anchor: Span::new(statement_start + relative, statement_start + relative + keyword.len()),
+                    edit: QueryEdit::JoinBefore,
+                },
+            });
+        }
+    }
     let misplaced: Vec<&crate::sql::splitter::Clause> = clauses
         .iter()
         .skip(1)
@@ -155,7 +203,7 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
             !statement_text[line_start..relative].chars().all(|character| character == ' ' || character == '\t')
         })
         .collect();
-    if !misplaced.is_empty() && !crate::sql::decision::is_simple(text) {
+    if !misplaced.is_empty() && !simple {
         for clause in misplaced {
             let relative = base + clause.keyword_start;
             let mut start = relative;

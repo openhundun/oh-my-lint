@@ -33,8 +33,8 @@ pub(crate) enum ConditionGroupStrategy {
         trigger = "A group with at most three top-level conditions contains a subquery, CASE expression, complex function call, oversized IN list, or nested Boolean group.",
         layout = "Indent the anchor and each condition by four spaces on separate lines. If the parentheses enclose just one nested condition, indent that condition without adding an anchor.",
         rationale = "Separate lines leave room for a complex condition without obscuring the other conditions.",
-        before = "select true = (x = 1 and abs(y) = 2) as accepted\nfrom t;",
-        after = "select true = (\n    1 = 1\n    and x = 1\n    and abs(y) = 2\n) as accepted\nfrom t;",
+        before = "select true = (x = 1 and jsonb_path_exists(y, '$')) as accepted\nfrom t;",
+        after = "select true = (\n    1 = 1\n    and x = 1\n    and jsonb_path_exists(y, '$')\n) as accepted\nfrom t;",
     )]
     Complex,
     #[rule(
@@ -46,7 +46,7 @@ pub(crate) enum ConditionGroupStrategy {
         layout = "Keep the conditions and their connectors together between the existing parentheses, without a layout anchor.",
         rationale = "A short group of simple conditions is easy to read without extra lines.",
         before = "select true = (\n    1 = 0\n    or x = 1\n    or y = 2\n) as accepted\nfrom t;",
-        after = "select true = (x = 1 or y = 2) as accepted\nfrom t;",
+        after = "select true = (x = 1 or y = 2) as accepted from t;",
     )]
     Simple,
 }

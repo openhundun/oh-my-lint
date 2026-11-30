@@ -35,11 +35,11 @@ pub(crate) enum CaseStrategy {
         when = crate::sql::decision::branches_complex(context.text),
         output = Mode::Break,
         description = "Break a standalone CASE with complex branches",
-        trigger = "A CASE outside window specifications and function arguments contains a subquery, complex function call, oversized IN list, or Boolean group.",
+        trigger = "A CASE outside window specifications and function arguments contains a subquery, complex function call, oversized IN list, or Boolean group; simple single-argument functions are not complex.",
         layout = "Start each WHEN, THEN, and ELSE on a separate line indented by four spaces; align END with the line containing CASE.",
         rationale = "Separate lines distinguish each condition from its result.",
-        before = "select (case when x > 0 then abs(y) else null end) as v\nfrom t;",
-        after = "select (case\n    when x > 0\n    then abs(y)\n    else null\nend) as v\nfrom t;",
+        before = "select (case when x > 0 then jsonb_path_exists(y, '$') else null end) as v\nfrom t;",
+        after = "select (case\n    when x > 0\n    then jsonb_path_exists(y, '$')\n    else null\nend) as v\nfrom t;",
     )]
     Complex,
     #[rule(
@@ -51,7 +51,7 @@ pub(crate) enum CaseStrategy {
         layout = "Keep CASE, its branch keywords and expressions, and END on the same line.",
         rationale = "Simple branches are short enough to read as a single expression.",
         before = "select (case\n    when active\n    then 1\n    else 0\nend) as status\nfrom t;",
-        after = "select (case when active then 1 else 0 end) as status\nfrom t;",
+        after = "select (case when active then 1 else 0 end) as status from t;",
     )]
     Simple,
 }

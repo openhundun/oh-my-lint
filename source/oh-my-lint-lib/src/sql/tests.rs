@@ -62,7 +62,7 @@ fn derived_table_alias_keeps_its_column_list() {
     let findings = crate::sql::check(sql);
     assert!(findings.iter().any(|finding| finding.code.as_deref() == Some("add-table-alias-as")), "{findings:?}");
     let fixed = crate::sql::format(sql).expect("format derived alias");
-    assert_eq!(fixed, "select * from (\n    values (1)\n) as seed (id);");
+    assert_eq!(fixed, "select *\nfrom (\n    values (1)\n) as seed (id);");
     assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
     assert_eq!(crate::sql::format(&fixed).expect("second fix"), fixed);
 }
@@ -570,7 +570,8 @@ fn layout_rule_documentation_examples_round_trip() {
             continue;
         }
         let fix = rule.fix(&block(doc.before)).unwrap_or_else(|| panic!("{}: example produces no fix", doc.code));
-        assert_eq!(fix.edits[0].replacement, doc.after, "{}", doc.code);
+        let final_text = crate::sql::format(doc.before).expect("format example");
+        assert_eq!(final_text, doc.after, "{}", doc.code);
         assert!(fix.codes.iter().any(|code| code == doc.code), "{}: {:?}", doc.code, fix.codes);
         let findings = crate::sql::check(doc.before);
         assert!(

@@ -137,7 +137,7 @@ pub(crate) fn has_subquery(text: &str) -> bool {
     false
 }
 
-/// 文本是否含复杂函数调用：简单聚合与 `cast` 之外都算复杂。
+/// 文本是否含复杂函数调用：简单聚合、`cast`、`coalesce`/`nullif` 以及单参简单调用不算复杂。
 fn has_complex_function_call(text: &str) -> bool {
     let tokens = crate::sql::lexer::tokens(text);
     let mut index = 0;
@@ -191,7 +191,7 @@ fn has_complex_function_call(text: &str) -> bool {
     false
 }
 
-/// 简单调用：`count(*)`、单字段聚合、`cast(单字段 as 类型)`。
+/// 简单调用：`count(*)`、单字段聚合、`cast(单字段 as 类型)`、`coalesce`/`nullif` 与单参简单调用。
 fn simple_call(call: &[crate::sql::lexer::Token<'_>]) -> bool {
     let call: Vec<crate::sql::lexer::Token<'_>> = call.iter().copied().filter(|token| token.kind != crate::sql::lexer::Kind::Whitespace).collect();
     if call.len() < 3 || call[1].text != "(" || call[call.len() - 1].text != ")" {
@@ -218,6 +218,10 @@ fn simple_call(call: &[crate::sql::lexer::Token<'_>]) -> bool {
     }
     if matches!(name.as_str(), "coalesce" | "nullif") {
         return split_arguments(inner).iter().all(|argument| !argument.is_empty() && simple_operand(argument));
+    }
+    let arguments = split_arguments(inner);
+    if arguments.len() == 1 && !arguments[0].is_empty() && simple_operand(&arguments[0]) {
+        return true;
     }
     if AGGREGATES.contains(&name.as_str()) {
         let body = if inner
@@ -500,7 +504,8 @@ mod tests {
     fn strings_do_not_fake_complexity() {
         assert!(!crate::sql::decision::is_complex("'a and b (c)' as x", "select"));
         assert!(!crate::sql::decision::is_complex("lower(a)", "select"));
-        assert!(crate::sql::decision::is_complex("lower(a)", "where"));
+        assert!(!crate::sql::decision::is_complex("lower(a)", "where"));
+        assert!(!crate::sql::decision::is_complex("abs(a)", "where"));
         assert!(!crate::sql::decision::is_complex("count(*)", "select"));
         assert!(!crate::sql::decision::is_complex("cast(a as decimal(15, 4))", "select"));
         assert!(!crate::sql::decision::is_complex("sum(a * b)", "select"));

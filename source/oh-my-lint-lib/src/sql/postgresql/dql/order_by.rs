@@ -25,7 +25,7 @@ pub(crate) enum OrderByStrategy {
         layout = "Start the sort key on the ORDER BY line.",
         rationale = "A single sort key does not need a separate list line.",
         before = "select a\nfrom t\norder by\n    a desc;",
-        after = "select a\nfrom t\norder by a desc;",
+        after = "select a from t order by a desc;",
     )]
     SingleItem,
     #[rule(

@@ -1018,7 +1018,7 @@ mod tests {
     #[test]
     fn aligns_multi_row_derived_values_by_display_width() {
         let sql = "select * from (values (1, '中'), (100, 'x')) t(a, b);";
-        let expected = "select * from (\n    values\n    (1,   '中'),\n    (100, 'x' )\n) as t (a, b);";
+        let expected = "select *\nfrom (\n    values\n    (1,   '中'),\n    (100, 'x' )\n) as t (a, b);";
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -1027,7 +1027,7 @@ mod tests {
     #[test]
     fn breaks_single_row_derived_values() {
         let sql = "select * from (values (1) ) t(c1);";
-        let expected = "select * from (\n    values (1)\n) as t (c1);";
+        let expected = "select *\nfrom (\n    values (1)\n) as t (c1);";
         assert!(!crate::sql::check(sql).is_empty(), "check should report inline derived values");
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
@@ -1037,7 +1037,7 @@ mod tests {
     #[test]
     fn breaks_multi_row_derived_values_without_indenting_rows() {
         let sql = "select * from (values (1, 2), (3, 4)) t(a, b);";
-        let expected = "select * from (\n    values\n    (1, 2),\n    (3, 4)\n) as t (a, b);";
+        let expected = "select *\nfrom (\n    values\n    (1, 2),\n    (3, 4)\n) as t (a, b);";
         assert_eq!(format(sql), expected);
     }
 

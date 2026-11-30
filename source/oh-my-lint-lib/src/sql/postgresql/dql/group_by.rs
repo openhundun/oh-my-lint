@@ -25,7 +25,7 @@ pub(crate) enum GroupByStrategy {
         layout = "Start the expression on the GROUP BY line.",
         rationale = "A single expression does not need a separate list line.",
         before = "select a\nfrom t\ngroup by\n    a;",
-        after = "select a\nfrom t\ngroup by a;",
+        after = "select a from t group by a;",
     )]
     SingleItem,
     #[rule(
@@ -48,8 +48,8 @@ pub(crate) enum GroupByStrategy {
         trigger = "Two or three grouping expressions include a CASE expression, a subquery, a complex function call, or an IN list with four or more items.",
         layout = "Place one expression per line beneath GROUP BY, indented by four spaces.",
         rationale = "Separate lines distinguish complex expressions from neighboring grouping items.",
-        before = "select a\nfrom t\ngroup by a, lower(b);",
-        after = "select a\nfrom t\ngroup by\n    a,\n    lower(b);",
+        before = "select a\nfrom t\ngroup by a, jsonb_path_exists(b, '$');",
+        after = "select a\nfrom t\ngroup by\n    a,\n    jsonb_path_exists(b, '$');",
     )]
     ComplexList,
     #[rule(

@@ -41,7 +41,13 @@ fn format_with_inner(sql: &str, dialect: crate::sql::parse::Dialect, track_rules
     let mut current = sql.to_owned();
     let mut changes = ClauseChanges::new(track_rules);
     for _ in 0..256 {
-        let Some(violation) = found.iter().min_by_key(|violation| (violation.span.start, std::cmp::Reverse(violation.span.len()))) else {
+        let Some(violation) = found.iter().min_by_key(|violation| {
+            let deferred = matches!(
+                &violation.layout,
+                ClausePlan::Local { doc, edit: QueryEdit::JoinBefore, .. } if doc.code == "inline-simple-query"
+            );
+            (deferred, violation.span.start, std::cmp::Reverse(violation.span.len()))
+        }) else {
             break;
         };
         let mut nested = ClauseChanges::new(track_rules);
@@ -87,6 +93,7 @@ fn render(text: &str, violation: &Violation, dialect: crate::sql::parse::Dialect
             QueryEdit::With(edit) => super::with::render(text, violation, *edit),
             QueryEdit::Set(edit) => super::set_op::render(text, violation, *edit),
             QueryEdit::BreakBefore => Some(format!("\n{}", " ".repeat(violation.indent))),
+            QueryEdit::JoinBefore => Some(" ".to_owned()),
         },
     }
 }
@@ -267,7 +274,7 @@ mod tests {
 
     #[test]
     fn expands_branch_complex_case() {
-        let sql = "select (case when x > 0 then abs(y) else null end) as v\nfrom t";
+        let sql = "select (case when x > 0 then jsonb_path_exists(y, '$') else null end) as v\nfrom t";
         let fixed = crate::sql::fix::format(sql).expect("format");
         assert!(fixed.contains("(case\n"), "{fixed}");
         assert!(fixed.contains("\nend) as v"), "{fixed}");
@@ -343,7 +350,7 @@ mod tests {
     #[test]
     fn aligns_cte_around_derived_values_and_preserves_literal_newlines() {
         let sql = "with\nrecursive x (n) as\n   (\n       select n from (\n           values\n           (1 ),\n           (20)\n       ) v (n)\n       union all\n       select n + 1 from x where n < 2 and 'a\nb' = 'a\nb'\n   )\nselect *\nfrom x;";
-        let expected = "with\nrecursive x (n) as (\n    select n from (\n        values\n        (1 ),\n        (20)\n    ) as v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect *\nfrom x;";
+        let expected = "with\nrecursive x (n) as (\n    select n\n    from (\n        values\n        (1 ),\n        (20)\n    ) as v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect *\nfrom x;";
         let fixed = crate::sql::format(sql).expect("align CTE and format its branches");
         assert_eq!(fixed, expected);
         assert!(crate::sql::check(&fixed).is_empty());

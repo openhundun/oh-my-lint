@@ -33,8 +33,8 @@ pub(crate) enum RollupStrategy {
         trigger = "ROLLUP has one to three arguments, including a complex expression such as a CASE expression or complex function call.",
         layout = "Put each argument on its own line indented by four spaces. Align the closing parenthesis with the line containing ROLLUP.",
         rationale = "Giving a complex grouping expression its own line sets it apart from the other grouping levels.",
-        before = "select a\nfrom t\ngroup by rollup(a, abs(b));",
-        after = "select a\nfrom t\ngroup by rollup(\n    a,\n    abs(b)\n);",
+        before = "select a\nfrom t\ngroup by rollup(a, jsonb_path_exists(b, '$'));",
+        after = "select a\nfrom t\ngroup by rollup(\n    a,\n    jsonb_path_exists(b, '$')\n);",
     )]
     Complex,
     #[rule(
@@ -46,7 +46,7 @@ pub(crate) enum RollupStrategy {
         layout = "Keep the arguments within the parentheses on the ROLLUP line, separated by commas and spaces.",
         rationale = "A short list of simple grouping expressions does not need separate lines.",
         before = "select a\nfrom t\ngroup by rollup(\n    a,\n    b\n);",
-        after = "select a\nfrom t\ngroup by rollup(a, b);",
+        after = "select a from t group by rollup(a, b);",
     )]
     Simple,
 }

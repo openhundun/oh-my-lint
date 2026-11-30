@@ -311,6 +311,26 @@ fn inline_where_keeps_simple_query_inline() {
 }
 
 #[test]
+fn inlines_simple_root_query_clauses() {
+    let sql = "select id, title\nfrom public.job\nwhere done = false;";
+    let findings = crate::sql::check(sql);
+    assert!(findings.iter().any(|finding| finding.code.as_deref() == Some("inline-simple-query")), "{findings:?}");
+    let fixed = crate::sql::format(sql).expect("format");
+    assert_eq!(fixed, "select id, title from public.job where done = false;");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second"), fixed);
+}
+
+#[test]
+fn inlines_simple_query_with_order_and_limit() {
+    let sql = "select id\nfrom public.job\nwhere done = false\norder by id\nlimit 1;";
+    let fixed = crate::sql::format(sql).expect("format");
+    assert_eq!(fixed, "select id from public.job where done = false order by id limit 1;");
+    assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+    assert_eq!(crate::sql::format(&fixed).expect("second"), fixed);
+}
+
+#[test]
 fn wraps_break_on_or_chain() {
     let sql = "select a from t join u on t.id = u.id or t.kind = u.kind or t.deleted = 0 or u.deleted = 0;";
     let fixed = crate::sql::format(sql).expect("format");

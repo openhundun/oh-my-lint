@@ -7,17 +7,17 @@ edition = "2024"
 version = "0.1.0"
 
 [workspace.dependencies]
-clap       = { version = "4.6.7", features = ["derive"] }
+clap              = { version = "4.6.7", features = ["derive"] }
 oh-my-lint-macros = { path = "source/oh-my-lint-macros" }
-proc-macro2 = "1.0.107"
-quote = "1.0.47"
-regex      = { version = "1.13.1" }
-serde      = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154" }
-similar    = { version = "3.1.2" }
-sqlparser  = { git = "https://github.com/icefery/datafusion-sqlparser-rs.git", branch = "custom", features = ["visitor"] }
-syn = { version = "2.0.119", features = ["full"] }
-unicode-width = "0.2"
+proc-macro2       = { version = "1.0.107" }
+quote             = { version = "1.0.47" }
+regex             = { version = "1.13.1" }
+serde             = { version = "1.0.229", features = ["derive"] }
+serde_json        = { version = "1.0.154" }
+similar           = { version = "3.1.2" }
+sqlparser         = { git = "https://github.com/icefery/datafusion-sqlparser-rs.git", branch = "custom", features = ["visitor"] }
+syn               = { version = "2.0.119", features = ["full"] }
+unicode-width     = { version = "0.2" }
 
 [profile.release]
 lto   = true

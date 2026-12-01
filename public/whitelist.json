@@ -299,30 +299,7 @@
         "url": "https://www.tpc.org/tpch/"
       },
       "note": "House-formatted TPC-H query set; no byte-identical upstream file link.",
-      "files": [
-        "q01.sql",
-        "q02.sql",
-        "q03.sql",
-        "q04.sql",
-        "q05.sql",
-        "q06.sql",
-        "q07.sql",
-        "q08.sql",
-        "q09.sql",
-        "q10.sql",
-        "q11.sql",
-        "q12.sql",
-        "q13.sql",
-        "q14.sql",
-        "q15.sql",
-        "q16.sql",
-        "q17.sql",
-        "q18.sql",
-        "q19.sql",
-        "q20.sql",
-        "q21.sql",
-        "q22.sql"
-      ]
+      "files": ["q01.sql", "q02.sql", "q03.sql", "q04.sql", "q05.sql", "q06.sql", "q07.sql", "q08.sql", "q09.sql", "q10.sql", "q11.sql", "q12.sql", "q13.sql", "q14.sql", "q15.sql", "q16.sql", "q17.sql", "q18.sql", "q19.sql", "q20.sql", "q21.sql", "q22.sql"]
     },
     {
       "id": "postgres-regress",
@@ -342,38 +319,7 @@
         "name": "PostgreSQL License",
         "url": "https://www.postgresql.org/about/licence/"
       },
-      "files": [
-        "create_table.sql",
-        "create_table_like.sql",
-        "inherit.sql",
-        "constraints.sql",
-        "create_index.sql",
-        "create_view.sql",
-        "matview.sql",
-        "sequence.sql",
-        "create_schema.sql",
-        "create_type.sql",
-        "domain.sql",
-        "alter_table.sql",
-        "alter_column_type.sql",
-        "comments.sql",
-        "create_role.sql",
-        "rowsecurity.sql",
-        "generated.sql",
-        "identity.sql",
-        "create_index_spgist.sql",
-        "index_including.sql",
-        "index_including_gist.sql",
-        "collate.sql",
-        "foreign_data.sql",
-        "publication.sql",
-        "subscription.sql",
-        "tablespace.sql",
-        "tsearch.sql",
-        "tsdicts.sql",
-        "insert.sql",
-        "select_into.sql"
-      ]
+      "files": ["create_table.sql", "create_table_like.sql", "inherit.sql", "constraints.sql", "create_index.sql", "create_view.sql", "matview.sql", "sequence.sql", "create_schema.sql", "create_type.sql", "domain.sql", "alter_table.sql", "alter_column_type.sql", "comments.sql", "create_role.sql", "rowsecurity.sql", "generated.sql", "identity.sql", "create_index_spgist.sql", "index_including.sql", "index_including_gist.sql", "collate.sql", "foreign_data.sql", "publication.sql", "subscription.sql", "tablespace.sql", "tsearch.sql", "tsdicts.sql", "insert.sql", "select_into.sql"]
     }
   ]
 }

@@ -6,13 +6,13 @@
 
 ## 基线
 
-| 项目 | 基线 |
-| --- | --- |
-| 起始提交 | `13b0f45` |
-| 单元测试 | `cargo test -p oh-my-lint-lib --lib`：212 passed |
-| DDL/DML fixture | 7 个，`check` 全绿 |
-| 公司脚本 | 188 文件，`188 blocks, 0 findings` |
-| PostgreSQL 白名单 | 见 `public/whitelist.json`（仅声明式 SQL） |
+| 项目                | 基线                                                      |
+| ------------------- | --------------------------------------------------------- |
+| 起始提交            | `13b0f45`                                                 |
+| 单元测试            | `cargo test -p oh-my-lint-lib --lib`：212 passed          |
+| DDL/DML fixture     | 7 个，`check` 全绿                                        |
+| 公司脚本            | 188 文件，`188 blocks, 0 findings`                        |
+| PostgreSQL 白名单   | 见 `public/whitelist.json`（仅声明式 SQL）                |
 | sqlfluff PostgreSQL | 146 文件（仅声明式 SQL），作为 smoke/幂等语料，不要求全绿 |
 
 ## 设计约束
@@ -65,12 +65,12 @@ sql/
 
 ## 性能基线
 
-| 场景 | 重构后 | 说明 |
-| --- | ---: | --- |
+| 场景                            |         重构后 | 说明                                                 |
+| ------------------------------- | -------------: | ---------------------------------------------------- |
 | 公司 188 文件 / 2.33 MB `check` | 123s → **66s** | check=render-diff 后单次渲染；空 findings 仍跳过 fix |
-| 204 KB 单文件 | 8.77s | 大文件仍受多次 parse/tokenize 影响 |
-| 21 KB 单文件 | 2.00s | 小文件固定开销明显 |
-| 212 单测 | 0.67s | 行为测试不是性能门禁 |
+| 204 KB 单文件                   |          8.77s | 大文件仍受多次 parse/tokenize 影响                   |
+| 21 KB 单文件                    |          2.00s | 小文件固定开销明显                                   |
+| 212 单测                        |          0.67s | 行为测试不是性能门禁                                 |
 
 后续性能工作：fix 批处理、parse/token 缓存、文件级并行；详见评估报告。
 
@@ -137,7 +137,7 @@ enum ValuesOutput {
 ### P5 DDL 拆分
 
 - [x] `create table` 独立；`create index` / `alter table` / CTAS 共享 `misc` 的 token/空格策略；`comment on` 在 `file/realign`
-  - 不再把 `misc` 拆成三个薄文件：三者共用 `inline`/`space_parens`/`depth_zero_word`，强行拆会复制或暴露内部 helper
+    - 不再把 `misc` 拆成三个薄文件：三者共用 `inline`/`space_parens`/`depth_zero_word`，强行拆会复制或暴露内部 helper
 - [x] 列对齐、约束排序、同表 DDL 分组保持
 - [x] DDL/DML fixture 与 PG 白名单不新增 findings
 
@@ -190,22 +190,22 @@ git diff --check
 
 ## 进度
 
-| 阶段 | 状态 | 提交 | 备注 |
-| --- | --- | --- | --- |
-| P0 基线与规划 | done | — | 本文件 |
-| P1 核心抽取 | done | — | `core/` 已抽出，212 tests / 公司 188/0 |
-| P2 values | done | — | `ValuesInput` / `ValuesOutput` + adapter |
-| P3 DQL | done | — | 子句/递归已拆；over/filter 保留在表达式策略 |
-| P4 DML | done | — | insert/update/delete/explain + on conflict |
-| P5 DDL | done | — | create_table/misc/realign；白名单 2 findings（基线 57） |
-| P6 file | done | — | reorder/comments/realign；fix 无 changes |
-| P7 清理 | done | — | check=render-diff；旧 check 分支删除；215 tests |
-| P8 条件块 | done | — | Break 整块加括号；where/having/on/DML/CHECK 共用；SET/ADD COLUMN 对齐；261 tests；公司 0；PG 2 |
-| P9.1 条件策略编码 | done | — | `WHERE` / `HAVING` / `JOIN ON` 共用决策、渲染、归因与说明；不引入规则开关 |
-| P9.2 SELECT 投影策略编码 | done | — | 投影列表共用有序策略、归因与说明 |
-| P9.3 FROM / JOIN 策略编码 | done | — | `FROM` 来源列表与显式 `JOIN` 版式共用策略、归因与说明；逗号改写仍按原版式生效 |
-| P9.4 其余 SQL 规则 | done | — | 查询、DML、DDL、token 和文件编辑均可按 ID 查说明；保留原版式与检查边界 |
-| P10 SQL 健壮性与 CLI 体验 | done | — | UTF-8、嵌套 `VALUES`、递归 CTE、`EXPLAIN VALUES` 与 stdin 过滤器的定向回归 |
+| 阶段                      | 状态 | 提交 | 备注                                                                                           |
+| ------------------------- | ---- | ---- | ---------------------------------------------------------------------------------------------- |
+| P0 基线与规划             | done | —    | 本文件                                                                                         |
+| P1 核心抽取               | done | —    | `core/` 已抽出，212 tests / 公司 188/0                                                         |
+| P2 values                 | done | —    | `ValuesInput` / `ValuesOutput` + adapter                                                       |
+| P3 DQL                    | done | —    | 子句/递归已拆；over/filter 保留在表达式策略                                                    |
+| P4 DML                    | done | —    | insert/update/delete/explain + on conflict                                                     |
+| P5 DDL                    | done | —    | create_table/misc/realign；白名单 2 findings（基线 57）                                        |
+| P6 file                   | done | —    | reorder/comments/realign；fix 无 changes                                                       |
+| P7 清理                   | done | —    | check=render-diff；旧 check 分支删除；215 tests                                                |
+| P8 条件块                 | done | —    | Break 整块加括号；where/having/on/DML/CHECK 共用；SET/ADD COLUMN 对齐；261 tests；公司 0；PG 2 |
+| P9.1 条件策略编码         | done | —    | `WHERE` / `HAVING` / `JOIN ON` 共用决策、渲染、归因与说明；不引入规则开关                      |
+| P9.2 SELECT 投影策略编码  | done | —    | 投影列表共用有序策略、归因与说明                                                               |
+| P9.3 FROM / JOIN 策略编码 | done | —    | `FROM` 来源列表与显式 `JOIN` 版式共用策略、归因与说明；逗号改写仍按原版式生效                  |
+| P9.4 其余 SQL 规则        | done | —    | 查询、DML、DDL、token 和文件编辑均可按 ID 查说明；保留原版式与检查边界                         |
+| P10 SQL 健壮性与 CLI 体验 | done | —    | UTF-8、嵌套 `VALUES`、递归 CTE、`EXPLAIN VALUES` 与 stdin 过滤器的定向回归                     |
 
 ## P8 条件块
 

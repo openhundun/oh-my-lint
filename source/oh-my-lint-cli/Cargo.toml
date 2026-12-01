@@ -8,7 +8,7 @@ name = "oh-my-lint"
 path = "src/main.rs"
 
 [dependencies]
-clap       = { workspace = true }
+clap           = { workspace = true }
 oh-my-lint-lib = { path = "../oh-my-lint-lib" }
-serde      = { workspace = true }
-serde_json = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }

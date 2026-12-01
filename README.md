@@ -6,26 +6,26 @@ v0.1 只实现 **SQL 断行与 token 规范化**（规则 `sql-break`）：DQL �
 
 ## 结构
 
-| 路径                                | 说明                                                          |
-| ----------------------------------- | ------------------------------------------------------------- |
-| `Cargo.toml`                        | Cargo workspace                                               |
-| `source/oh-my-lint-lib/`            | 规则模型、块抽取、修复引擎、SQL 规则                          |
-| `source/oh-my-lint-cli/`            | 二进制 `oh-my-lint`：`check`、`fix`、`rules`、`explain`        |
-| `source/oh-my-lint-macros/`         | 从子句枚举的属性生成策略选择与规则说明                        |
-| `script/oh-my-lint.sh`              | 本地与 CI 共用入口：检查、构建、跨平台打包                    |
-| `.github/workflows/release.yaml`    | 只准备环境并调用 script；构建与打包逻辑在脚本里               |
-| `LICENSE`                           | UNLICENSE                                                     |
+| 路径                             | 说明                                                    |
+| -------------------------------- | ------------------------------------------------------- |
+| `Cargo.toml`                     | Cargo workspace                                         |
+| `source/oh-my-lint-lib/`         | 规则模型、块抽取、修复引擎、SQL 规则                    |
+| `source/oh-my-lint-cli/`         | 二进制 `oh-my-lint`：`check`、`fix`、`rules`、`explain` |
+| `source/oh-my-lint-macros/`      | 从子句枚举的属性生成策略选择与规则说明                  |
+| `script/oh-my-lint.sh`           | 本地与 CI 共用入口：检查、构建、跨平台打包              |
+| `.github/workflows/release.yaml` | 只准备环境并调用 script；构建与打包逻辑在脚本里         |
+| `LICENSE`                        | UNLICENSE                                               |
 
 ## 命令
 
-| 命令                                                                              | 说明                                                                          |
-| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| 命令                                                                                     | 说明                                                                   |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | `oh-my-lint check <paths> [--dialect <name>] [--json] [--statistics] [--max-warnings N]` | 检查 SQL 块；`--max-warnings` 默认 `0`，findings 数超过它才以 `1` 退出 |
-| `oh-my-lint fix <paths> [--dialect <name>] [--dry-run] [--diff] [--write] [--unsafe]` | 修复 SQL 块；默认 dry-run，只有 `--write` 才写回文件 |
-| `oh-my-lint fix --file <path> --range L:C-L:C [--dry-run] [--diff] [--json]`      | 只修复落在指定行列范围内的块                                                  |
-| `oh-my-lint fix --stdin [--stdin-filename <path>] [--lang sql] [--range L:C-L:C]`  | 从标准输入读取文档，输出修复后的完整文档                                    |
-| `oh-my-lint rules [--json]`                                                       | 列出内置规则名及说明                                                          |
-| `oh-my-lint explain <rule-or-code>`                                               | 按规则族或编码查说明，例如 `oh-my-lint explain break-many-conditions`          |
+| `oh-my-lint fix <paths> [--dialect <name>] [--dry-run] [--diff] [--write] [--unsafe]`    | 修复 SQL 块；默认 dry-run，只有 `--write` 才写回文件                   |
+| `oh-my-lint fix --file <path> --range L:C-L:C [--dry-run] [--diff] [--json]`             | 只修复落在指定行列范围内的块                                           |
+| `oh-my-lint fix --stdin [--stdin-filename <path>] [--lang sql] [--range L:C-L:C]`        | 从标准输入读取文档，输出修复后的完整文档                               |
+| `oh-my-lint rules [--json]`                                                              | 列出内置规则名及说明                                                   |
+| `oh-my-lint explain <rule-or-code>`                                                      | 按规则族或编码查说明，例如 `oh-my-lint explain break-many-conditions`  |
 
 退出码：`0` 干净或修复后无剩余发现；`1` 有 findings，或 dry-run 下会改动，或仍有 skipped；`2` 参数、I/O、解析或修复被拒绝。
 
@@ -41,11 +41,11 @@ Each rule is declared beside the code that applies it. For a layout with competi
 
 ## 支持范围
 
-| 载体                            | 支持                                                          |
-| ------------------------------- | ------------------------------------------------------------- |
-| `.sql` 文件                     | 整个文件作为一个 SQL 块                                       |
-| Python 模块级 `SQL = """..."""` | 按常量抽取 SQL 块；函数内的同名局部量不算                     |
-| 其它语言                        | 尚未接入                                                      |
+| 载体                            | 支持                                      |
+| ------------------------------- | ----------------------------------------- |
+| `.sql` 文件                     | 整个文件作为一个 SQL 块                   |
+| Python 模块级 `SQL = """..."""` | 按常量抽取 SQL 块；函数内的同名局部量不算 |
+| 其它语言                        | 尚未接入                                  |
 
 规则 `sql-break` 覆盖：DQL 的子句断行、布尔组断行与锚点、含子查询的单条件括号断行、独立 `case` 展开、内联/多层标量子查询展开、函数实参递归展开、`from` 的 join 版式与隐式 `cross join` 改写；DML 的 `delete`、`explain`、`update`、`insert ... select` 与 `WITH` CTE 分行；DDL 的 `create table`（列顺序、对齐、表约束、表属性）、`create index`、`alter table`、CTAS，以及同表 DDL 的分组紧排与索引对齐。token 层覆盖大小写、空格、`<>`/`outer`/`asc`、别名 `as`、派生表别名与 CTE 字段列表、`distinct`、`case` 括号与 `not` 改写，以及 R35–R39 的 PG 类型字面量、类型别名、命名参数、默认形式省略与关键字括号；`VALUES` 行构造器按 M3 逐元组断行，`insert` 字段列表收回头行，`on conflict` 另起一行。
 
@@ -87,21 +87,21 @@ bash script/oh-my-lint.sh job__package aarch64-apple-darwin
 
 每次 push 到 `main` 或手动派发，工作流先跑 `job__check`，再按矩阵准备环境并调用 `job__package <target>`；六个目标由脚本构建、打包，最后 upsert 名为 `latest` 的 release，同名资产会被覆盖。Action 里没有 cargo/tar/zip 逻辑。
 
-| 平台          | target                     | 资产                                          |
-| ------------- | -------------------------- | --------------------------------------------- |
-| Linux musl amd64 | `x86_64-unknown-linux-musl` | `oh-my-lint-x86_64-unknown-linux-musl.tar.gz` |
+| 平台             | target                       | 资产                                           |
+| ---------------- | ---------------------------- | ---------------------------------------------- |
+| Linux musl amd64 | `x86_64-unknown-linux-musl`  | `oh-my-lint-x86_64-unknown-linux-musl.tar.gz`  |
 | Linux musl arm64 | `aarch64-unknown-linux-musl` | `oh-my-lint-aarch64-unknown-linux-musl.tar.gz` |
-| macOS amd64   | `x86_64-apple-darwin`      | `oh-my-lint-x86_64-apple-darwin.tar.gz`       |
-| macOS arm64   | `aarch64-apple-darwin`     | `oh-my-lint-aarch64-apple-darwin.tar.gz`      |
-| Windows amd64 | `x86_64-pc-windows-msvc`   | `oh-my-lint-x86_64-pc-windows-msvc.zip`       |
-| Windows arm64 | `aarch64-pc-windows-msvc`  | `oh-my-lint-aarch64-pc-windows-msvc.zip`      |
+| macOS amd64      | `x86_64-apple-darwin`        | `oh-my-lint-x86_64-apple-darwin.tar.gz`        |
+| macOS arm64      | `aarch64-apple-darwin`       | `oh-my-lint-aarch64-apple-darwin.tar.gz`       |
+| Windows amd64    | `x86_64-pc-windows-msvc`     | `oh-my-lint-x86_64-pc-windows-msvc.zip`        |
+| Windows arm64    | `aarch64-pc-windows-msvc`    | `oh-my-lint-aarch64-pc-windows-msvc.zip`       |
 
 安装：从 <https://github.com/openhundun/oh-my-lint/releases/latest> 下载对应资产，解压后把二进制放进 `.agents/__data__/bin/`。
 
 ## 路线图
 
-| 方向           | 内容                                                                    |
-| -------------- | ----------------------------------------------------------------------- |
-| 语言适配器     | Python、JavaScript/TypeScript、Shell 的块抽取与各自规则                 |
-| 修复能力       | 内联子查询展开、可解析语句注释剥离；再谨慎引入 `FileConsistent`         |
-| 宿主集成       | Biome、checkstyle、ast-grep；把规则包接入现有工具，而不是重造整条流水线 |
+| 方向       | 内容                                                                    |
+| ---------- | ----------------------------------------------------------------------- |
+| 语言适配器 | Python、JavaScript/TypeScript、Shell 的块抽取与各自规则                 |
+| 修复能力   | 内联子查询展开、可解析语句注释剥离；再谨慎引入 `FileConsistent`         |
+| 宿主集成   | Biome、checkstyle、ast-grep；把规则包接入现有工具，而不是重造整条流水线 |

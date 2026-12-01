@@ -65,7 +65,7 @@ function step__smoke() {
     if ! command -v python3 > /dev/null; then
         python_bin="python"
     fi
-    "${python_bin}" - "${smoke_json}" <<'PY'
+    "${python_bin}" - "${smoke_json}" << 'PY'
 import json
 import sys
 

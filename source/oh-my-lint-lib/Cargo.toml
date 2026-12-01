@@ -5,8 +5,8 @@ version = { workspace = true }
 
 [dependencies]
 oh-my-lint-macros = { workspace = true }
-regex      = { workspace = true }
-serde      = { workspace = true }
-similar    = { workspace = true }
-sqlparser  = { workspace = true }
-unicode-width = { workspace = true }
+regex             = { workspace = true }
+serde             = { workspace = true }
+similar           = { workspace = true }
+sqlparser         = { workspace = true }
+unicode-width     = { workspace = true }

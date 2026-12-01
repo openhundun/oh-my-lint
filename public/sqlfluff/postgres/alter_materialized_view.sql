@@ -1,5 +1,5 @@
-ALTER MATERIALIZED VIEW bar ALTER column_name SET STATISTICS 1;
-ALTER MATERIALIZED VIEW bar ALTER COLUMN column_name SET STATISTICS 1;
+alter materialized view bar alter column_name set statistics 1;
+alter materialized view bar alter column column_name set statistics 1;
 ALTER MATERIALIZED VIEW bar ALTER column_name SET ( attribute_option = 1);
 ALTER MATERIALIZED VIEW bar ALTER COLUMN column_name SET (
     attribute_option1 = 'avalue', attribute_option2 = 'avalue'

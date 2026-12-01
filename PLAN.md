@@ -246,13 +246,14 @@ git diff --check
 
 ## P10 sqlparser 兼容边界
 
-- Cargo 通过 git 依赖消费 fork 的 `custom` 分支。该分支在 Apache `main` 之上集成尚未合并的补丁，目前只有 PR [#3074](https://github.com/apache/datafusion-sqlparser-rs/pull/3074)（`Values::span()` 含 `VALUES`/`VALUE` 关键字，关联 [#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)）。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
-- `dql/values.rs` 和 `postgresql/dml/explain.rs` 直接使用 `Values::span()`，不再从首行括号回溯关键字；以 `VALUES` 开头的集合运算嵌套块因此与 `SELECT` 分支一样按查询块展开。投稿合并后把 `custom` 重新对齐 Apache `main`，行为不变。
+- Cargo 通过 git 依赖消费 `icefery/datafusion-sqlparser-rs` 的 `custom` 分支。该分支从 Apache `main` 出发，按语料需要集成尚未合并的补丁。PR [#3074](https://github.com/apache/datafusion-sqlparser-rs/pull/3074) 补齐 `VALUES`/`VALUE` 关键字范围，关联 [#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)；PR [#3040](https://github.com/apache/datafusion-sqlparser-rs/pull/3040) 支持 PostgreSQL `CREATE STATISTICS`。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
+- `dql/values.rs` 和 `postgresql/dml/explain.rs` 直接使用 `Values::span()`，不再从首行括号回溯关键字；以 `VALUES` 开头的集合运算嵌套块因此与 `SELECT` 分支一样按查询块展开。投稿合并后把 `custom` rebase 到 Apache `main`，采用上游实现并移除对应补丁。
 - PostgreSQL 语法缺口以 `custom` 为准逐项验证；每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。
+- `custom` 的 `990f8ffc` 支持 `ALTER TABLE` 和 `ALTER MATERIALIZED VIEW` 的命名列 `SET STATISTICS`。146 个 SQLFluff PostgreSQL 样例中，整文件可解析的从 73 增至 74。`create_statistics.sql` 的 3 条语句全部通过，`alter_materialized_view.sql` 新增 2 条可解析语句。
 
 ## P11 识别状态与语料门禁（proposed）
 
-背景：清理后的 `public/sqlfluff/postgres` 有 146 个文件，其中 73 个仍被 `custom` 分支的 sqlparser 整文件拒绝；`check`/`fix` 仍可能返回 0 或空 diff，不能把这种结果当成已识别。另有一条已复现的 `CREATE RULE ... DO INSTEAD UPDATE` 误判：会应用 `layout-on-conflict-update-set` 并删掉目标表。
+背景：首次使用 `custom` 的直接解析扫描覆盖 `public/sqlfluff/postgres` 的 146 个文件，其中 73 个含解析失败的语句；`check`/`fix` 仍可能返回 0 或空 diff。另有一条已复现的 `CREATE RULE ... DO INSTEAD UPDATE` 误判：会应用 `layout-on-conflict-update-set` 并删掉目标表。
 
 目标：让“已解析 / 已跳过 / 解析失败”成为可观察状态，把边界内 parser gap 显式列入白名单，并保证不会在不认识的语句上下文里做破坏性 token 编辑；不扩大 parser 或版式覆盖。
 

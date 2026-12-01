@@ -93,7 +93,7 @@ impl JoinLayout {
             Self::JoinLine => {
                 let token = boundary?;
                 let join_start = body.start + token.start;
-                let start = join_line_fix_start(text, join_start, indent)?;
+                let start = Self::join_line_fix_start(text, join_start, indent)?;
                 Some(Span::new(start, join_start + token.text.len()))
             }
             Self::ExplicitCrossJoin => {
@@ -103,6 +103,25 @@ impl JoinLayout {
             }
         }
     }
+
+    /// 违规 join 的替换起点；同一行的修饰词一起移动，行首缩进不合规时一起替换。
+    fn join_line_fix_start(text: &str, join_start: usize, indent: usize) -> Option<usize> {
+        let line_start = text[..join_start].rfind('\n').map_or(0, |index| index + 1);
+        let prefix = &text[line_start..join_start];
+        let mut clause_start = prefix.len();
+        for word in prefix.split_whitespace().rev() {
+            if !crate::sql::splitter::is_join_modifier(word) {
+                break;
+            }
+            clause_start = prefix[..clause_start].trim_end().len() - word.len();
+        }
+        if prefix[..clause_start].trim().is_empty() {
+            let leading = prefix.len() - prefix.trim_start().len();
+            (leading != indent).then_some(line_start)
+        } else {
+            Some(line_start + clause_start)
+        }
+    }
 }
 
 impl JoinStrategy {
@@ -110,7 +129,7 @@ impl JoinStrategy {
     pub(super) fn check(statement_start: usize, statement_text: &str, body: &str, from_span: Span, from_indent: usize, found: &mut Vec<Violation>) {
         let body_start = from_span.end - statement_start;
         let body_span = Span::new(body_start, body_start + body.len());
-        for boundary in std::iter::once(None).chain(boundaries(body).enumerate().map(Some)) {
+        for boundary in std::iter::once(None).chain(Self::boundaries(body).enumerate().map(Some)) {
             let token = boundary.map(|(_, token)| token);
             let strategy = Self::select(token);
             let layout = strategy.mode();
@@ -130,7 +149,7 @@ impl JoinStrategy {
     pub(super) fn render(self, text: &str, violation: &Violation) -> Option<String> {
         let width = violation.indent;
         match self.mode() {
-            JoinLayout::FirstSourceInline => render_from_body(&text[violation.span.start..violation.span.end], width),
+            JoinLayout::FirstSourceInline => Self::render_from_body(&text[violation.span.start..violation.span.end], width),
             JoinLayout::JoinLine => {
                 let clause = text[violation.span.start..violation.span.end].trim();
                 let newline = if violation.span.start == 0 || text[..violation.span.start].ends_with('\n') { "" } else { "\n" };
@@ -139,96 +158,77 @@ impl JoinStrategy {
             JoinLayout::ExplicitCrossJoin => Some(format!("\n{:width$}cross join", "")),
         }
     }
-}
 
-/// 深度 0 的 join 关键字和逗号；偏移相对于 `from` 正文。
-pub(super) fn boundaries(body: &str) -> impl Iterator<Item = Token<'_>> {
-    let mut depth = 0i32;
-    lexer::tokens(body).into_iter().filter(move |token| match token.kind {
-        Kind::Punct if token.text == "(" => {
-            depth += 1;
-            false
-        }
-        Kind::Punct if token.text == ")" => {
-            depth -= 1;
-            false
-        }
-        Kind::Punct => depth == 0 && token.text == ",",
-        Kind::Word => depth == 0 && token.text.eq_ignore_ascii_case("join"),
-        _ => false,
-    })
-}
-
-/// 违规 join 的替换起点；同一行的修饰词一起移动，行首缩进不合规时一起替换。
-fn join_line_fix_start(text: &str, join_start: usize, indent: usize) -> Option<usize> {
-    let line_start = text[..join_start].rfind('\n').map_or(0, |index| index + 1);
-    let prefix = &text[line_start..join_start];
-    let mut clause_start = prefix.len();
-    for word in prefix.split_whitespace().rev() {
-        if !crate::sql::splitter::is_join_modifier(word) {
-            break;
-        }
-        clause_start = prefix[..clause_start].trim_end().len() - word.len();
-    }
-    if prefix[..clause_start].trim().is_empty() {
-        let leading = prefix.len() - prefix.trim_start().len();
-        (leading != indent).then_some(line_start)
-    } else {
-        Some(line_start + clause_start)
-    }
-}
-
-/// 深度 0 的 join 起点；包含 `left`/`outer` 等修饰词。
-pub(super) fn join_starts(body: &str) -> Vec<usize> {
-    let tokens = crate::sql::lexer::tokens(body);
-    let mut depth = 0i32;
-    let mut starts = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            crate::sql::lexer::Kind::Punct if token.text == "(" => depth += 1,
-            crate::sql::lexer::Kind::Punct if token.text == ")" => depth -= 1,
-            crate::sql::lexer::Kind::Word if depth == 0 && token.text.eq_ignore_ascii_case("join") => {
-                let mut start = token.start;
-                let mut probe = index;
-                while probe > 0 {
-                    probe -= 1;
-                    let previous = &tokens[probe];
-                    if previous.kind == crate::sql::lexer::Kind::Whitespace {
-                        continue;
-                    }
-                    if previous.kind == crate::sql::lexer::Kind::Word && crate::sql::splitter::is_join_modifier(previous.text) {
-                        start = previous.start;
-                        continue;
-                    }
-                    break;
-                }
-                starts.push(start);
+    /// 深度 0 的 join 关键字和逗号；偏移相对于 `from` 正文。
+    pub(super) fn boundaries(body: &str) -> impl Iterator<Item = Token<'_>> {
+        let mut depth = 0i32;
+        lexer::tokens(body).into_iter().filter(move |token| match token.kind {
+            Kind::Punct if token.text == "(" => {
+                depth += 1;
+                false
             }
-            _ => {}
-        }
+            Kind::Punct if token.text == ")" => {
+                depth -= 1;
+                false
+            }
+            Kind::Punct => depth == 0 && token.text == ",",
+            Kind::Word => depth == 0 && token.text.eq_ignore_ascii_case("join"),
+            _ => false,
+        })
     }
-    starts
-}
 
-/// 首表原在下一行时，重排整个 `from` 正文。
-fn render_from_body(body: &str, indent: usize) -> Option<String> {
-    let starts = join_starts(body);
-    if starts.is_empty() {
-        return None;
+    /// 深度 0 的 join 起点；包含 `left`/`outer` 等修饰词。
+    pub(super) fn join_starts(body: &str) -> Vec<usize> {
+        let tokens = crate::sql::lexer::tokens(body);
+        let mut depth = 0i32;
+        let mut starts = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            match token.kind {
+                crate::sql::lexer::Kind::Punct if token.text == "(" => depth += 1,
+                crate::sql::lexer::Kind::Punct if token.text == ")" => depth -= 1,
+                crate::sql::lexer::Kind::Word if depth == 0 && token.text.eq_ignore_ascii_case("join") => {
+                    let mut start = token.start;
+                    let mut probe = index;
+                    while probe > 0 {
+                        probe -= 1;
+                        let previous = &tokens[probe];
+                        if previous.kind == crate::sql::lexer::Kind::Whitespace {
+                            continue;
+                        }
+                        if previous.kind == crate::sql::lexer::Kind::Word && crate::sql::splitter::is_join_modifier(previous.text) {
+                            start = previous.start;
+                            continue;
+                        }
+                        break;
+                    }
+                    starts.push(start);
+                }
+                _ => {}
+            }
+        }
+        starts
     }
-    let first = body[..starts[0]].trim();
-    let mut rendered = String::new();
-    if !first.is_empty() {
-        rendered.push(' ');
-        rendered.push_str(first);
+
+    /// 首表原在下一行时，重排整个 `from` 正文。
+    fn render_from_body(body: &str, indent: usize) -> Option<String> {
+        let starts = Self::join_starts(body);
+        if starts.is_empty() {
+            return None;
+        }
+        let first = body[..starts[0]].trim();
+        let mut rendered = String::new();
+        if !first.is_empty() {
+            rendered.push(' ');
+            rendered.push_str(first);
+        }
+        for (index, &start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(body.len());
+            rendered.push('\n');
+            rendered.push_str(&" ".repeat(indent));
+            rendered.push_str(body[start..end].trim());
+        }
+        let trailing = body.trim_end().len();
+        rendered.push_str(&body[trailing..]);
+        Some(rendered)
     }
-    for (index, &start) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(body.len());
-        rendered.push('\n');
-        rendered.push_str(&" ".repeat(indent));
-        rendered.push_str(body[start..end].trim());
-    }
-    let trailing = body.trim_end().len();
-    rendered.push_str(&body[trailing..]);
-    Some(rendered)
 }

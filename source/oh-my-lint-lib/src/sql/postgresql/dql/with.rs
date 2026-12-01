@@ -69,145 +69,147 @@ pub(crate) enum WithEdit {
     Shape(WithShapeRule),
 }
 
-/// `with` 框架：单个简单 CTE 与 `with` 同行；多个或非简单 CTE 分行。
-pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, found: &mut Vec<Violation>) {
-    let text = &statement_text[block.start..block.end];
-    let indent = block_indent(statement_text, block.start);
-    let tokens = lexer::tokens(text);
-    let Some(first) = tokens.first() else {
-        return;
-    };
-    let base = statement_start + block.start;
-    let anchor = Span::new(base + first.start, base + first.start + first.text.len());
-    let blocks = crate::sql::splitter::all_statements(text);
-    let bodies = &blocks[1..];
-    let single = single_simple_cte(text, &tokens, bodies);
-    let strategy = WithStrategy::select(single.is_some());
-    let expected = strategy.mode();
-    match expected {
-        Mode::Break => {
-            let with_end = first.text.len();
-            let end = text.len() - text[with_end..].trim_start().len();
-            let aligned = text[with_end..end]
-                .rsplit_once('\n')
-                .is_some_and(|(_, padding)| padding.len() == indent && padding.bytes().all(|byte| byte == b' '));
-            if !aligned {
-                found.push(Violation {
-                    expected,
-                    span: Span::new(base, base + end),
-                    indent,
-                    next_indent: None,
-                    layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::With(WithEdit::Header(expected)) },
-                });
-            }
-        }
-        Mode::Inline => {
-            if let Some(cte) = &single
-                && text[..=cte.close].contains('\n')
-            {
-                found.push(Violation {
-                    expected,
-                    span: Span::new(base, base + cte.close + 1),
-                    indent,
-                    next_indent: None,
-                    layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::With(WithEdit::Header(expected)) },
-                });
-            }
-        }
-    }
-    if expected == Mode::Break {
-        for inner in bodies {
-            let before_body = text[..inner.start].trim_end();
-            let Some(before_open) = before_body.strip_suffix('(') else {
-                continue;
-            };
-            let open = before_open.len();
-            let previous = tokens.partition_point(|token| token.start < open);
-            let Some(as_token) = tokens[..previous].iter().rfind(|token| token.kind != Kind::Whitespace) else {
-                continue;
-            };
-            if as_token.kind != Kind::Word || !as_token.text.eq_ignore_ascii_case("as") {
-                continue;
-            }
-            let as_end = as_token.start + as_token.text.len();
-            if text[as_end..open].contains('\n') {
-                // Place the opener before the subquery decides the body's and closer's indentation.
-                found.push(Violation {
-                    expected: Mode::Inline,
-                    span: Span::new(base + as_end, base + open),
-                    indent,
-                    next_indent: None,
-                    layout: ClausePlan::Local {
-                        doc: SubqueryShapeRule::AlignBody.doc(),
-                        anchor: Span::new(base + open, base + open + 1),
-                        edit: QueryEdit::With(WithEdit::Open),
-                    },
-                });
-            }
-            let close = inner.end;
-            if text.as_bytes().get(close) == Some(&b')') {
-                let mut comma = close + 1;
-                while text.as_bytes().get(comma).is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
-                    comma += 1;
-                }
-                if text.as_bytes().get(comma) == Some(&b',') {
-                    let mut next = comma + 1;
-                    let mut same_line = true;
-                    while let Some(byte) = text.as_bytes().get(next) {
-                        if *byte == b'\n' {
-                            same_line = false;
-                            break;
-                        }
-                        if *byte != b' ' && *byte != b'\t' {
-                            break;
-                        }
-                        next += 1;
-                    }
-                    if same_line {
-                        let rule = WithShapeRule::Separator;
-                        found.push(Violation {
-                            expected: Mode::Break,
-                            span: Span::new(base + comma + 1, base + next),
-                            indent,
-                            next_indent: None,
-                            layout: ClausePlan::Local {
-                                doc: rule.doc(),
-                                anchor: Span::new(base + comma, base + comma + 1),
-                                edit: QueryEdit::With(WithEdit::Shape(rule)),
-                            },
-                        });
-                    }
-                }
-            }
-        }
-    }
-    let clauses = crate::sql::splitter::clause_spans(text);
-    if let Some(clause) = clauses.first() {
-        let relative = block.start + clause.keyword_start;
-        let line_start = statement_text[..relative].rfind('\n').map_or(0, |index| index + 1);
-        let prefix = &statement_text[line_start..relative];
-        if prefix.chars().all(|character| character == ' ' || character == '\t') && prefix.len() == indent {
+impl WithStrategy {
+    /// `with` 框架：单个简单 CTE 与 `with` 同行；多个或非简单 CTE 分行。
+    pub(super) fn check(statement_start: usize, statement_text: &str, block: Span, found: &mut Vec<Violation>) {
+        let text = &statement_text[block.start..block.end];
+        let indent = block_indent(statement_text, block.start);
+        let tokens = lexer::tokens(text);
+        let Some(first) = tokens.first() else {
             return;
+        };
+        let base = statement_start + block.start;
+        let anchor = Span::new(base + first.start, base + first.start + first.text.len());
+        let blocks = crate::sql::splitter::all_statements(text);
+        let bodies = &blocks[1..];
+        let single = SimpleCte::parse(text, &tokens, bodies);
+        let strategy = WithStrategy::select(single.is_some());
+        let expected = strategy.mode();
+        match expected {
+            Mode::Break => {
+                let with_end = first.text.len();
+                let end = text.len() - text[with_end..].trim_start().len();
+                let aligned = text[with_end..end]
+                    .rsplit_once('\n')
+                    .is_some_and(|(_, padding)| padding.len() == indent && padding.bytes().all(|byte| byte == b' '));
+                if !aligned {
+                    found.push(Violation {
+                        expected,
+                        span: Span::new(base, base + end),
+                        indent,
+                        next_indent: None,
+                        layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::With(WithEdit::Header(expected)) },
+                    });
+                }
+            }
+            Mode::Inline => {
+                if let Some(cte) = &single
+                    && text[..=cte.close].contains('\n')
+                {
+                    found.push(Violation {
+                        expected,
+                        span: Span::new(base, base + cte.close + 1),
+                        indent,
+                        next_indent: None,
+                        layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::With(WithEdit::Header(expected)) },
+                    });
+                }
+            }
         }
-        let mut start = relative;
-        let bytes = statement_text.as_bytes();
-        while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
-            start -= 1;
+        if expected == Mode::Break {
+            for inner in bodies {
+                let before_body = text[..inner.start].trim_end();
+                let Some(before_open) = before_body.strip_suffix('(') else {
+                    continue;
+                };
+                let open = before_open.len();
+                let previous = tokens.partition_point(|token| token.start < open);
+                let Some(as_token) = tokens[..previous].iter().rfind(|token| token.kind != Kind::Whitespace) else {
+                    continue;
+                };
+                if as_token.kind != Kind::Word || !as_token.text.eq_ignore_ascii_case("as") {
+                    continue;
+                }
+                let as_end = as_token.start + as_token.text.len();
+                if text[as_end..open].contains('\n') {
+                    // Place the opener before the subquery decides the body's and closer's indentation.
+                    found.push(Violation {
+                        expected: Mode::Inline,
+                        span: Span::new(base + as_end, base + open),
+                        indent,
+                        next_indent: None,
+                        layout: ClausePlan::Local {
+                            doc: SubqueryShapeRule::AlignBody.doc(),
+                            anchor: Span::new(base + open, base + open + 1),
+                            edit: QueryEdit::With(WithEdit::Open),
+                        },
+                    });
+                }
+                let close = inner.end;
+                if text.as_bytes().get(close) == Some(&b')') {
+                    let mut comma = close + 1;
+                    while text.as_bytes().get(comma).is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
+                        comma += 1;
+                    }
+                    if text.as_bytes().get(comma) == Some(&b',') {
+                        let mut next = comma + 1;
+                        let mut same_line = true;
+                        while let Some(byte) = text.as_bytes().get(next) {
+                            if *byte == b'\n' {
+                                same_line = false;
+                                break;
+                            }
+                            if *byte != b' ' && *byte != b'\t' {
+                                break;
+                            }
+                            next += 1;
+                        }
+                        if same_line {
+                            let rule = WithShapeRule::Separator;
+                            found.push(Violation {
+                                expected: Mode::Break,
+                                span: Span::new(base + comma + 1, base + next),
+                                indent,
+                                next_indent: None,
+                                layout: ClausePlan::Local {
+                                    doc: rule.doc(),
+                                    anchor: Span::new(base + comma, base + comma + 1),
+                                    edit: QueryEdit::With(WithEdit::Shape(rule)),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
         }
-        let rule = WithShapeRule::Query;
-        let anchor_start = statement_start + relative;
-        let keyword = clause.kind.split_once(' ').map_or(clause.kind, |(first, _)| first);
-        found.push(Violation {
-            expected: Mode::Break,
-            span: Span::new(statement_start + start, anchor_start + clause.kind.len()),
-            indent,
-            next_indent: None,
-            layout: ClausePlan::Local {
-                doc: rule.doc(),
-                anchor: Span::new(anchor_start, anchor_start + keyword.len()),
-                edit: QueryEdit::With(WithEdit::Shape(rule)),
-            },
-        });
+        let clauses = crate::sql::splitter::clause_spans(text);
+        if let Some(clause) = clauses.first() {
+            let relative = block.start + clause.keyword_start;
+            let line_start = statement_text[..relative].rfind('\n').map_or(0, |index| index + 1);
+            let prefix = &statement_text[line_start..relative];
+            if prefix.chars().all(|character| character == ' ' || character == '\t') && prefix.len() == indent {
+                return;
+            }
+            let mut start = relative;
+            let bytes = statement_text.as_bytes();
+            while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+                start -= 1;
+            }
+            let rule = WithShapeRule::Query;
+            let anchor_start = statement_start + relative;
+            let keyword = clause.kind.split_once(' ').map_or(clause.kind, |(first, _)| first);
+            found.push(Violation {
+                expected: Mode::Break,
+                span: Span::new(statement_start + start, anchor_start + clause.kind.len()),
+                indent,
+                next_indent: None,
+                layout: ClausePlan::Local {
+                    doc: rule.doc(),
+                    anchor: Span::new(anchor_start, anchor_start + keyword.len()),
+                    edit: QueryEdit::With(WithEdit::Shape(rule)),
+                },
+            });
+        }
     }
 }
 
@@ -217,60 +219,64 @@ struct SimpleCte<'a> {
     body: &'a str,
 }
 
-fn single_simple_cte<'a>(text: &'a str, tokens: &[Token<'_>], bodies: &[Span]) -> Option<SimpleCte<'a>> {
-    let [span] = bodies else {
-        return None;
-    };
-    let body = &text[span.start..span.end];
-    if !decision::is_simple(body) {
-        return None;
+impl<'a> SimpleCte<'a> {
+    fn parse(text: &'a str, tokens: &[Token<'_>], bodies: &[Span]) -> Option<Self> {
+        let [span] = bodies else {
+            return None;
+        };
+        let body = &text[span.start..span.end];
+        if !decision::is_simple(body) {
+            return None;
+        }
+        let open = text[..span.start].rfind('(')?;
+        let close = span.end + text[span.end..].find(')')?;
+        let with = tokens.iter().find(|token| token.kind == Kind::Word && token.text.eq_ignore_ascii_case("with"))?;
+        let header = &text[with.start + with.text.len()..open];
+        lexer::tokens(header)
+            .iter()
+            .any(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment))
+            .then_some(Self { close, header, body })
     }
-    let open = text[..span.start].rfind('(')?;
-    let close = span.end + text[span.end..].find(')')?;
-    let with = tokens.iter().find(|token| token.kind == Kind::Word && token.text.eq_ignore_ascii_case("with"))?;
-    let header = &text[with.start + with.text.len()..open];
-    lexer::tokens(header)
-        .iter()
-        .any(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment))
-        .then_some(SimpleCte { close, header, body })
 }
 
-/// 折叠空白；字符串与引号标识符逐字节保留。
-fn collapse(text: &str) -> String {
-    let mut output = String::new();
-    let mut pending = false;
-    for token in crate::sql::lexer::tokens(text) {
-        match token.kind {
-            crate::sql::lexer::Kind::Whitespace | crate::sql::lexer::Kind::Comment => {
-                if !output.is_empty() {
-                    pending = true;
+impl WithEdit {
+    /// 折叠空白；字符串与引号标识符逐字节保留。
+    fn collapse(text: &str) -> String {
+        let mut output = String::new();
+        let mut pending = false;
+        for token in crate::sql::lexer::tokens(text) {
+            match token.kind {
+                crate::sql::lexer::Kind::Whitespace | crate::sql::lexer::Kind::Comment => {
+                    if !output.is_empty() {
+                        pending = true;
+                    }
                 }
-            }
-            _ => {
-                if pending {
-                    output.push(' ');
-                    pending = false;
+                _ => {
+                    if pending {
+                        output.push(' ');
+                        pending = false;
+                    }
+                    output.push_str(token.text);
                 }
-                output.push_str(token.text);
             }
         }
+        output
     }
-    output
-}
 
-pub(super) fn render(text: &str, violation: &Violation, edit: WithEdit) -> Option<String> {
-    match edit {
-        WithEdit::Header(Mode::Inline) => {
-            let blocks = crate::sql::splitter::all_statements(text);
-            let cte = single_simple_cte(text, &lexer::tokens(text), &blocks[1..])?;
-            Some(format!("with {} ({})", collapse(cte.header), collapse(cte.body)))
-        }
-        WithEdit::Header(Mode::Break) => Some(format!("with\n{}", " ".repeat(violation.indent))),
-        WithEdit::Open => Some(" ".to_owned()),
-        WithEdit::Shape(WithShapeRule::Separator) => Some(format!("\n{}", " ".repeat(violation.indent))),
-        WithEdit::Shape(WithShapeRule::Query) => {
-            let keyword = text[violation.span.start..violation.span.end].trim();
-            Some(format!("\n{}{keyword}", " ".repeat(violation.indent)))
+    pub(super) fn render(text: &str, violation: &Violation, edit: WithEdit) -> Option<String> {
+        match edit {
+            WithEdit::Header(Mode::Inline) => {
+                let blocks = crate::sql::splitter::all_statements(text);
+                let cte = SimpleCte::parse(text, &lexer::tokens(text), &blocks[1..])?;
+                Some(format!("with {} ({})", Self::collapse(cte.header), Self::collapse(cte.body)))
+            }
+            WithEdit::Header(Mode::Break) => Some(format!("with\n{}", " ".repeat(violation.indent))),
+            WithEdit::Open => Some(" ".to_owned()),
+            WithEdit::Shape(WithShapeRule::Separator) => Some(format!("\n{}", " ".repeat(violation.indent))),
+            WithEdit::Shape(WithShapeRule::Query) => {
+                let keyword = text[violation.span.start..violation.span.end].trim();
+                Some(format!("\n{}{keyword}", " ".repeat(violation.indent)))
+            }
         }
     }
 }

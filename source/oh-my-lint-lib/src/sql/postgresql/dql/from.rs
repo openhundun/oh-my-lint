@@ -68,12 +68,12 @@ impl FromStrategy {
             layout: ClausePlan::From { strategy, keyword_span, elements },
         })
     }
-}
 
-pub(super) fn mode(elements: &[Element]) -> Mode {
-    if elements.iter().any(|element| decision::has_join(&element.text)) {
-        Mode::Break
-    } else {
-        FromStrategy::select(elements).mode()
+    pub(super) fn clause_mode(elements: &[Element]) -> Mode {
+        if elements.iter().any(|element| decision::has_join(&element.text)) {
+            Mode::Break
+        } else {
+            FromStrategy::select(elements).mode()
+        }
     }
 }

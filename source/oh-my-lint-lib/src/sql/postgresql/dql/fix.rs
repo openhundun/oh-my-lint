@@ -3,10 +3,19 @@
 use crate::span::Span;
 use crate::sql::parse::Dialect;
 use crate::sql::rules::{Changes, TokenMap};
+use crate::sql::splitter::Element;
 
+use super::case::CaseStrategy;
 use super::checker::{self, ClausePlan, QueryEdit, Violation};
-use super::clause::ClauseOutput;
-use super::clause_changes::{ClauseChanges, ClauseRule};
+use super::clause::Mode;
+use super::clause_decision::ClauseChanges;
+use super::clause_rule::ClauseRule;
+use super::function::FunctionArgRule;
+use super::group::ConditionGroupStrategy;
+use super::rollup::RollupStrategy;
+use super::set_op::SetEdit;
+use super::subquery::SubqueryStrategy;
+use super::with::WithEdit;
 
 /// 把一段 SQL 修成房规版式；测试用 Postgres 快捷入口。
 #[cfg(test)]
@@ -20,10 +29,6 @@ pub fn format_with(sql: &str, dialect: crate::sql::parse::Dialect) -> crate::err
     format_with_changes(sql, dialect, false).map(|(text, _)| text)
 }
 
-pub(crate) fn format_with_changes(sql: &str, dialect: crate::sql::parse::Dialect, track_rules: bool) -> crate::error::Result<(String, ClauseChanges)> {
-    crate::sql::lexer::with_dialect(dialect, || format_with_inner(sql, dialect, track_rules))
-}
-
 pub(crate) fn format_with_trace(sql: &str, dialect: Dialect, changes: &mut Changes) -> crate::error::Result<String> {
     let (rendered, mut pass) = format_with_changes(sql, dialect, changes.enabled())?;
     changes.extend(pass.confirmed_local(sql, &rendered, dialect), 0);
@@ -33,65 +38,67 @@ pub(crate) fn format_with_trace(sql: &str, dialect: Dialect, changes: &mut Chang
     Ok(rendered)
 }
 
-fn format_with_inner(sql: &str, dialect: crate::sql::parse::Dialect, track_rules: bool) -> crate::error::Result<(String, ClauseChanges)> {
-    if crate::sql::lexer::has_comment(sql) {
-        return Err(crate::error::Error::Rejected("comments are not supported in fix mode".to_owned()));
-    }
-    let mut found = crate::sql::checker::violations_with(sql, dialect);
-    let mut current = sql.to_owned();
-    let mut changes = ClauseChanges::new(track_rules);
-    for _ in 0..256 {
-        let Some(violation) = found.iter().min_by_key(|violation| {
-            let deferred = matches!(
-                &violation.layout,
-                ClausePlan::Local { doc, edit: QueryEdit::JoinBefore, .. } if doc.code == "inline-simple-query"
-            );
-            (deferred, violation.span.start, std::cmp::Reverse(violation.span.len()))
-        }) else {
-            break;
-        };
-        let mut nested = ClauseChanges::new(track_rules);
-        let Some(replacement) = render(&current, violation, dialect, track_rules, &mut nested) else {
-            return Err(crate::error::Error::Rejected(format!("{} layout cannot be rendered in this context", violation.layout.doc().code)));
-        };
-        if replacement == current[violation.span.start..violation.span.end] {
-            break;
+pub(crate) fn format_with_changes(sql: &str, dialect: crate::sql::parse::Dialect, track_rules: bool) -> crate::error::Result<(String, ClauseChanges)> {
+    crate::sql::lexer::with_dialect(dialect, || {
+        if crate::sql::lexer::has_comment(sql) {
+            return Err(crate::error::Error::Rejected("comments are not supported in fix mode".to_owned()));
         }
-        if track_rules {
-            match &violation.layout {
-                ClausePlan::Condition(condition) => changes.record(&current, condition.keyword_span, None, ClauseRule::Condition(condition.strategy)),
-                ClausePlan::Select { strategy, keyword_span, .. } => changes.record(&current, *keyword_span, None, ClauseRule::Select(*strategy)),
-                ClausePlan::From { strategy, keyword_span, .. } => changes.record(&current, *keyword_span, None, ClauseRule::From(*strategy)),
-                ClausePlan::Join { strategy, from_span, boundary } => changes.record(&current, *from_span, *boundary, ClauseRule::Join(*strategy)),
-                ClausePlan::Local { doc, anchor, .. } => changes.record_local(sql, &current, *anchor, doc),
+        let mut found = crate::sql::checker::violations_with(sql, dialect);
+        let mut current = sql.to_owned();
+        let mut changes = ClauseChanges::new(track_rules);
+        for _ in 0..256 {
+            let Some(violation) = found.iter().min_by_key(|violation| {
+                let deferred = matches!(
+                    &violation.layout,
+                    ClausePlan::Local { doc, edit: QueryEdit::JoinBefore, .. } if doc.code == "inline-simple-query"
+                );
+                (deferred, violation.span.start, std::cmp::Reverse(violation.span.len()))
+            }) else {
+                break;
+            };
+            let mut nested = ClauseChanges::new(track_rules);
+            let Some(replacement) = render(&current, violation, dialect, track_rules, &mut nested) else {
+                return Err(crate::error::Error::Rejected(format!("{} layout cannot be rendered in this context", violation.layout.doc().code)));
+            };
+            if replacement == current[violation.span.start..violation.span.end] {
+                break;
             }
-            changes.extend_nested(sql, &current, violation.span.start, nested);
+            if track_rules {
+                match &violation.layout {
+                    ClausePlan::Condition(condition) => changes.record(&current, condition.keyword_span, None, ClauseRule::Condition(condition.strategy)),
+                    ClausePlan::Select { strategy, keyword_span, .. } => changes.record(&current, *keyword_span, None, ClauseRule::Select(*strategy)),
+                    ClausePlan::From { strategy, keyword_span, .. } => changes.record(&current, *keyword_span, None, ClauseRule::From(*strategy)),
+                    ClausePlan::Join { strategy, from_span, boundary } => changes.record(&current, *from_span, *boundary, ClauseRule::Join(*strategy)),
+                    ClausePlan::Local { doc, anchor, .. } => changes.record_local(sql, &current, *anchor, doc),
+                }
+                changes.extend_nested(sql, &current, violation.span.start, nested);
+            }
+            current.replace_range(violation.span.start..violation.span.end, &replacement);
+            found = crate::sql::checker::violations_with(&current, dialect);
         }
-        current.replace_range(violation.span.start..violation.span.end, &replacement);
-        found = crate::sql::checker::violations_with(&current, dialect);
-    }
-    Ok((current, changes))
+        Ok((current, changes))
+    })
 }
 
 fn render(text: &str, violation: &Violation, dialect: crate::sql::parse::Dialect, track_rules: bool, nested: &mut ClauseChanges) -> Option<String> {
     match &violation.layout {
         ClausePlan::Condition(condition) => Some(condition.render(text, violation)),
-        ClausePlan::Select { strategy, elements, .. } => Some(render_list(text, violation, super::list::render(elements, strategy.mode()))),
-        ClausePlan::From { strategy, elements, .. } => Some(render_list(text, violation, super::list::render(elements, strategy.mode()))),
+        ClausePlan::Select { strategy, elements, .. } => Some(render_list(text, violation, elements, strategy.mode())),
+        ClausePlan::From { strategy, elements, .. } => Some(render_list(text, violation, elements, strategy.mode())),
         ClausePlan::Join { strategy, .. } => strategy.render(text, violation),
         ClausePlan::Local { edit, .. } => match edit {
-            QueryEdit::List(elements) => Some(render_list(text, violation, super::list::render(elements, violation.expected))),
-            QueryEdit::Group => super::group::render(text, violation),
-            QueryEdit::Case => super::case::render(text, violation),
-            QueryEdit::FunctionArgs => super::function::render(text, violation),
-            QueryEdit::Rollup => super::rollup::render(text, violation),
+            QueryEdit::List(elements) => Some(render_list(text, violation, elements, violation.expected)),
+            QueryEdit::Group => ConditionGroupStrategy::render(text, violation),
+            QueryEdit::Case => CaseStrategy::render(text, violation),
+            QueryEdit::FunctionArgs => FunctionArgRule::render(text, violation),
+            QueryEdit::Rollup => RollupStrategy::render(text, violation),
             QueryEdit::Subquery => {
-                let (replacement, changes) = super::subquery::render(text, violation, dialect, track_rules)?;
+                let (replacement, changes) = SubqueryStrategy::render(text, violation, dialect, track_rules)?;
                 *nested = changes;
                 Some(replacement)
             }
-            QueryEdit::With(edit) => super::with::render(text, violation, *edit),
-            QueryEdit::Set(edit) => super::set_op::render(text, violation, *edit),
+            QueryEdit::With(edit) => WithEdit::render(text, violation, *edit),
+            QueryEdit::Set(edit) => SetEdit::render(text, violation, *edit),
             QueryEdit::BreakBefore => Some(format!("\n{}", " ".repeat(violation.indent))),
             QueryEdit::JoinBefore => Some(" ".to_owned()),
         },
@@ -137,28 +144,30 @@ fn pending(text: &str, dialect: Dialect) -> Vec<(Span, &'static str)> {
     candidates
 }
 
-fn render_list(text: &str, violation: &Violation, output: ClauseOutput) -> String {
+fn render_list(text: &str, violation: &Violation, elements: &[Element], expected: Mode) -> String {
     let has_next = violation.span.end < text.len();
-    match output {
-        ClauseOutput::Exline(lines) => {
+    match expected {
+        Mode::Inline => {
+            let suffix = if has_next { " " } else { "" };
+            format!(" {}{suffix}", elements.iter().map(|element| element.text.as_str()).collect::<Vec<_>>().join(", "))
+        }
+        Mode::Break => {
             let padding = violation.indent + 4;
             let next_indent = violation.next_indent.unwrap_or(violation.indent);
-            let capacity = lines.iter().map(String::len).sum::<usize>() + lines.len() * (1 + padding) + if has_next { 1 + next_indent } else { 0 };
-            let mut rendered = String::with_capacity(capacity);
-            for line in lines {
+            let mut rendered = String::new();
+            for (index, element) in elements.iter().enumerate() {
                 rendered.push('\n');
                 rendered.extend(std::iter::repeat_n(' ', padding));
-                rendered.push_str(&line);
+                rendered.push_str(&element.text);
+                if index + 1 < elements.len() {
+                    rendered.push(',');
+                }
             }
             if has_next {
                 rendered.push('\n');
                 rendered.extend(std::iter::repeat_n(' ', next_indent));
             }
             rendered
-        }
-        ClauseOutput::Inline(joined) => {
-            let suffix = if has_next { " " } else { "" };
-            format!(" {joined}{suffix}")
         }
     }
 }

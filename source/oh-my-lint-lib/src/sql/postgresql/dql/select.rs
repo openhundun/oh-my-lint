@@ -104,8 +104,8 @@ impl SelectStrategy {
             layout: ClausePlan::Select { strategy, keyword_span, elements },
         })
     }
-}
 
-pub(super) fn mode(elements: &[Element]) -> Mode {
-    SelectStrategy::select(elements).mode()
+    pub(super) fn clause_mode(elements: &[Element]) -> Mode {
+        SelectStrategy::select(elements).mode()
+    }
 }

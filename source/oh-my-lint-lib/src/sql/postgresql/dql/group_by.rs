@@ -66,22 +66,24 @@ pub(crate) enum GroupByStrategy {
     SimpleList,
 }
 
-pub(super) fn mode(elements: &[Element]) -> Mode {
-    GroupByStrategy::select(elements).mode()
-}
-
-pub(super) fn plan(body: &str, elements: Vec<Element>, keyword_span: Span, indent: usize) -> Option<Violation> {
-    let strategy = GroupByStrategy::select(&elements);
-    let expected = strategy.mode();
-    if expected.list_layout_ok(body) {
-        return None;
+impl GroupByStrategy {
+    pub(super) fn clause_mode(elements: &[Element]) -> Mode {
+        GroupByStrategy::select(elements).mode()
     }
-    let anchor = Span::new(keyword_span.start, keyword_span.start + "group".len());
-    Some(Violation {
-        expected,
-        span: Span::new(keyword_span.end, keyword_span.end + body.len()),
-        indent,
-        next_indent: trailing_indent(body),
-        layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::List(elements) },
-    })
+
+    pub(super) fn plan(body: &str, elements: Vec<Element>, keyword_span: Span, indent: usize) -> Option<Violation> {
+        let strategy = GroupByStrategy::select(&elements);
+        let expected = strategy.mode();
+        if expected.list_layout_ok(body) {
+            return None;
+        }
+        let anchor = Span::new(keyword_span.start, keyword_span.start + "group".len());
+        Some(Violation {
+            expected,
+            span: Span::new(keyword_span.end, keyword_span.end + body.len()),
+            indent,
+            next_indent: trailing_indent(body),
+            layout: ClausePlan::Local { doc: strategy.doc(), anchor, edit: QueryEdit::List(elements) },
+        })
+    }
 }

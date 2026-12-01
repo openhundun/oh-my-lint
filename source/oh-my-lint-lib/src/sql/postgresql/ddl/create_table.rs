@@ -1,4 +1,4 @@
-//! `CREATE TABLE` 版式（D1–D5）；CTAS 交给 `ddl_misc`。
+//! `CREATE TABLE` 版式（D1–D5）；CTAS 交给 `create_table_as`。
 
 use crate::model::RuleDoc;
 use crate::span::Span;

@@ -31,14 +31,6 @@ pub(super) fn trailing_indent(body: &str) -> Option<usize> {
     }
 }
 
-/// 文本去掉前导空白后是否以某个词开头（按词边界判断）。
-pub(super) fn starts_with_word(text: &str, word: &str) -> bool {
-    let Some(rest) = text.trim_start().strip_prefix(word) else {
-        return false;
-    };
-    rest.chars().next().is_none_or(|character| !(character.is_alphanumeric() || character == '_' || character == '$'))
-}
-
 /// 把任意空白折叠成一个空格；字符串与引号逐字节保留。
 pub(super) fn collapse_whitespace(text: &str) -> String {
     let mut output = String::new();

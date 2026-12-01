@@ -6,7 +6,7 @@ use super::FileRule;
 use crate::span::Span;
 use crate::sql::lexer::{Kind, Token};
 use crate::sql::parse::{Dialect, StatementKind, classify_one};
-use crate::sql::postgresql::ddl::misc::CreateIndexRule;
+use crate::sql::postgresql::ddl::create_index::CreateIndexRule;
 use crate::sql::rules::Changes;
 use crate::sql::splitter;
 

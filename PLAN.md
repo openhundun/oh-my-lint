@@ -278,3 +278,28 @@ git diff --check
 - 7 个 DDL/DML golden fixture 仍为零 findings；现有测试通过，并新增 parse-status 与 `CREATE RULE` 回归。
 
 非目标：不把这 73 个 parser gap 全部补齐；不恢复边界外语料；不改变空白、缩进、换行等现有版式；不在本次重构中更换 sqlparser 版本。
+
+## P12 一文件一语法与函数进类型（第一轮）
+
+原则：
+
+- 语法目录 `postgresql/{ddl,dml,dql}/` 下一个文件只放一条语句或一个子句，连同它的 `#[clause_rules]` 枚举、解析/版式结构体、`impl` 和测试；文件名就是语法名；不再有 `misc`、`changes`、`util` 这类看不出语法的文件；
+- 语法文件里的顶层 `fn` 只保留该文件唯一的对外入口，且仅当文件里没有合适的宿主类型；其余都是同文件类型的关联函数。只有一个调用点且不超过 8 行的小函数直接内联；同一目录多条语句共用的项目放该目录的 `mod.rs`；
+- 规则枚举的名称、顺序、code 和文案逐字不动；`rules --json` 在重构前后必须逐字节一致。
+
+第一轮落地：
+
+- DDL：`ddl/misc.rs` 拆成 `create_index.rs`、`alter_table.rs`、`create_table_as.rs`；`LayoutKind` 文本探测删除，`sql/mod.rs::layout` 直接按 `StatementKind` 派发；三条语句共用的关键字括号间距归 `ddl::KeywordParens`，语句归一化归 `ddl::DdlStatement`；
+- DML：`dml/mod.rs` 拆出 `cte.rs`、`header.rs`、`sources.rs`、`returning.rs`；`layout_delete`、`layout_update`、`layout_insert`、`layout_explain` 和 on-conflict 系列函数挂到各自的策略类型；
+- DQL：`clause_changes.rs` 拆成 `clause_rule.rs`、`clause_decision.rs`、`clause_site.rs`；`list.rs` 并入 `fix.rs`；子句文件的 `check` / `render` / `mode` / `plan` 入口挂到策略枚举（`SetEdit::check`、`CaseStrategy::render` 等）；
+- 验证：319 + 5 测试通过，`public` 语料 `check` 0 findings 且 `fix --dry-run` 无变化，`rules --json` 与重构前逐字节一致。
+
+第二轮候选，按风险从低到高：
+
+1. 跨目录重复的 token 与空白小工具（各文件各有一份 `collapse`、`token_end`、`word`、`is_ident`、`punct`、`matching_paren`、`previous_non_ws`、`next_non_ws`）收进 `core/lexer`；`dql/util.rs` 与 `dml/mod.rs` 剩下的共享 helper 一并处理；
+2. `dml/mod.rs::render_where` 并入 `dql/where.rs` 的 `ConditionLayout`，`separator(mode)` 改成 `Mode` 的方法；
+3. `ddl/create_table.rs`（2038 行，约 50 个顶层函数）按列定义、表约束、CHECK、EXCLUDE、表属性拆分内部结构；
+4. `core/token.rs`（21 条 token 规则，76 个顶层函数）一条规则一个文件；
+5. `dql/values.rs`、`file/reorder.rs`、`sql/mod.rs` 的编排函数进类型。
+
+当前边界：`sql/core/**` 的纯文本工具和 `expr` 的决策函数（被 `#[rule(when = ...)]` 按路径引用）保持自由函数；`#[cfg(test)]` 的测试辅助函数不计入。

@@ -15,7 +15,7 @@ pub use parse::Dialect;
 
 use crate::model::RuleDoc;
 use crate::span::Span;
-use postgresql::dql::clause_changes::ClauseChanges;
+use postgresql::dql::clause_decision::ClauseChanges;
 use rules::{Changes, TokenMap};
 
 use crate::sql::parse::StatementKind;
@@ -158,8 +158,11 @@ fn finding(message: String, span: crate::span::Span) -> crate::model::Finding {
 fn layout(kind: StatementKind, sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     match kind {
         StatementKind::Delete | StatementKind::Explain | StatementKind::Update | StatementKind::Insert => postgresql::dml::layout_traced(sql, dialect, changes),
-        StatementKind::CreateTable => postgresql::ddl::create_table::layout_traced(sql, dialect, changes).or_else(|| postgresql::ddl::misc::layout_traced(sql, dialect, changes)),
-        StatementKind::CreateIndex | StatementKind::AlterTable => postgresql::ddl::misc::layout_traced(sql, dialect, changes),
+        StatementKind::CreateTable => {
+            postgresql::ddl::create_table::layout_traced(sql, dialect, changes).or_else(|| postgresql::ddl::create_table_as::CtasBodyStrategy::layout_traced(sql, dialect, changes))
+        }
+        StatementKind::CreateIndex => postgresql::ddl::create_index::CreateIndexRule::layout_traced(sql, dialect, changes),
+        StatementKind::AlterTable => postgresql::ddl::alter_table::AlterActionStrategy::layout_traced(sql, dialect, changes),
         StatementKind::Query | StatementKind::Other => None,
     }
 }
@@ -248,7 +251,7 @@ fn format_values_and_conflict(text: &str, dialect: Dialect, conflict: bool, orig
     let mut on_conflict = Changes::new(trace.enabled());
     let mut rendered = values::format_traced_from(text, dialect, &mut values, original);
     if conflict {
-        let fixed = on_conflict::format_traced(&rendered, dialect, &mut on_conflict);
+        let fixed = on_conflict::OnConflictRule::format_traced(&rendered, dialect, &mut on_conflict);
         on_conflict.remap(&rendered, original);
         rendered = fixed;
     }
@@ -262,10 +265,10 @@ fn format_values_and_conflict(text: &str, dialect: Dialect, conflict: bool, orig
 }
 
 fn confirm_restored_sources(original: &str, rendered: &str, trace: &mut Changes) {
-    let code = postgresql::dml::SourceStrategy::Inline.code();
+    let code = postgresql::dml::sources::SourceStrategy::Inline.code();
     if trace.contains(code) {
         let map = TokenMap::new(original, rendered);
-        trace.retain(|anchor, doc| doc.code != code || !postgresql::dml::inline_source_is_unchanged(original, rendered, anchor, &map));
+        trace.retain(|anchor, doc| doc.code != code || !postgresql::dml::sources::SourceStrategy::inline_source_is_unchanged(original, rendered, anchor, &map));
     }
 }
 
@@ -375,11 +378,11 @@ impl crate::model::Rule for SqlRule {
             dql::set_op::SetEdit::DOCS,
             dql::values::ValuesStrategy::DOCS,
             dql::values::ValuesRule::DOCS,
-            dml::ReturningStrategy::DOCS,
-            dml::ReturningEdit::DOCS,
-            dml::SourceStrategy::DOCS,
-            dml::DmlCteEdit::DOCS,
-            dml::DmlHeaderEdit::DOCS,
+            dml::returning::ReturningStrategy::DOCS,
+            dml::returning::ReturningEdit::DOCS,
+            dml::sources::SourceStrategy::DOCS,
+            dml::cte::DmlCteEdit::DOCS,
+            dml::header::DmlHeaderEdit::DOCS,
             dml::update::UpdateSetStrategy::DOCS,
             dml::update::UpdateStatementStrategy::DOCS,
             dml::delete::DeleteStatementStrategy::DOCS,
@@ -391,12 +394,12 @@ impl crate::model::Rule for SqlRule {
             ddl::create_table::TableCheckStrategy::DOCS,
             ddl::create_table::TableExcludeStrategy::DOCS,
             ddl::create_table::CreateTableEdit::DOCS,
-            ddl::misc::CreateIndexRule::DOCS,
-            ddl::misc::AlterActionStrategy::DOCS,
-            ddl::misc::AlterColumnRule::DOCS,
-            ddl::misc::AlterExcludeStrategy::DOCS,
-            ddl::misc::CtasClauseRule::DOCS,
-            ddl::misc::CtasBodyStrategy::DOCS,
+            ddl::create_index::CreateIndexRule::DOCS,
+            ddl::alter_table::AlterActionStrategy::DOCS,
+            ddl::alter_table::AlterColumnRule::DOCS,
+            ddl::alter_table::AlterExcludeStrategy::DOCS,
+            ddl::create_table_as::CtasClauseRule::DOCS,
+            ddl::create_table_as::CtasBodyStrategy::DOCS,
             token::TokenRule::DOCS,
             file::FileRule::DOCS,
             BlockRule::DOCS,

@@ -1,10 +1,10 @@
 //! 子句策略分发：每个关键字模块只决定自己的断行模式与元素版式。
 
-use crate::sql::postgresql::dql::from;
-use crate::sql::postgresql::dql::group_by;
+use crate::sql::postgresql::dql::from::FromStrategy;
+use crate::sql::postgresql::dql::group_by::GroupByStrategy;
 use crate::sql::postgresql::dql::having;
-use crate::sql::postgresql::dql::order_by;
-use crate::sql::postgresql::dql::select;
+use crate::sql::postgresql::dql::order_by::OrderByStrategy;
+use crate::sql::postgresql::dql::select::SelectStrategy;
 use crate::sql::postgresql::dql::r#where;
 use crate::sql::splitter::{self, Connector, Element};
 
@@ -29,31 +29,31 @@ impl Mode {
             Self::Inline => !splitter::has_top_level_newline(body.trim_end()),
         }
     }
-}
 
-/// 列表子句输出：内联文本或逐元素行。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ClauseOutput {
-    Inline(String),
-    Exline(Vec<String>),
-}
-
-/// 子句是否必须一元素一行；未识别的子句沿用通用阈值。
-pub(crate) fn mode(kind: &str, elements: &[Element]) -> Mode {
-    match kind {
-        "select" => select::mode(elements),
-        "from" => from::mode(elements),
-        "where" => r#where::mode(elements),
-        "having" => having::mode(elements),
-        "group by" => group_by::mode(elements),
-        "order by" => order_by::mode(elements),
-        _ => generic_mode(elements),
+    /// 子句是否必须一元素一行；未识别的子句沿用通用阈值。
+    pub(super) fn of(kind: &str, elements: &[Element]) -> Self {
+        match kind {
+            "select" => SelectStrategy::clause_mode(elements),
+            "from" => FromStrategy::clause_mode(elements),
+            "where" => r#where::mode(elements),
+            "having" => having::mode(elements),
+            "group by" => GroupByStrategy::clause_mode(elements),
+            "order by" => OrderByStrategy::clause_mode(elements),
+            _ => {
+                // 通用规则：≥4 或含复杂表达式时逐元素断行。
+                if elements.len() < 4 && !elements.iter().any(|element| crate::sql::decision::is_complex(&element.text, "")) {
+                    Self::Inline
+                } else {
+                    Self::Break
+                }
+            }
+        }
     }
 }
 
 /// `needs_break` 的兼容入口，DML 也复用同一套子句阈值。
 pub(crate) fn needs_break(kind: &str, elements: &[Element]) -> bool {
-    mode(kind, elements) == Mode::Break
+    Mode::of(kind, elements) == Mode::Break
 }
 
 /// 条件连接词转成文本；首元素为 `and`，保持 `where 1 = 1` 的语料形态。
@@ -61,14 +61,5 @@ pub(crate) fn connector_word(connector: Connector) -> &'static str {
     match connector {
         Connector::Or => "or",
         _ => "and",
-    }
-}
-
-/// 通用规则：≥4 或含复杂表达式时逐元素断行。
-fn generic_mode(elements: &[Element]) -> Mode {
-    if elements.len() < 4 && !elements.iter().any(|element| crate::sql::decision::is_complex(&element.text, "")) {
-        Mode::Inline
-    } else {
-        Mode::Break
     }
 }

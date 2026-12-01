@@ -3,7 +3,9 @@
 pub(crate) mod case;
 pub(crate) mod checker;
 pub(crate) mod clause;
-pub(crate) mod clause_changes;
+pub(crate) mod clause_decision;
+pub(crate) mod clause_rule;
+mod clause_site;
 pub(crate) mod fix;
 pub(crate) mod from;
 pub(crate) mod function;
@@ -11,7 +13,6 @@ pub(crate) mod group;
 pub(crate) mod group_by;
 mod having;
 pub(crate) mod join;
-mod list;
 mod on;
 pub(crate) mod order_by;
 pub(crate) mod rollup;

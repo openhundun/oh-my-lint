@@ -3,14 +3,24 @@
 use crate::model::RuleDoc;
 use crate::span::Span;
 use crate::sql::postgresql::dql::from::FromStrategy;
+use crate::sql::postgresql::dql::group_by::GroupByStrategy;
 use crate::sql::postgresql::dql::join::JoinStrategy;
+use crate::sql::postgresql::dql::order_by::OrderByStrategy;
 use crate::sql::postgresql::dql::select::SelectStrategy;
-use crate::sql::postgresql::dql::util::{block_indent, line_indent, starts_with_word};
+use crate::sql::postgresql::dql::util::{block_indent, line_indent};
 use crate::sql::postgresql::dql::r#where;
 use crate::sql::splitter::Element;
 
 use super::Mode;
-use super::clause_changes::ClauseRule;
+use super::case::CaseStrategy;
+use super::clause_rule::ClauseRule;
+use super::function::FunctionArgRule;
+use super::group::ConditionGroupStrategy;
+use super::on::OnClause;
+use super::rollup::RollupStrategy;
+use super::set_op::SetEdit;
+use super::subquery::SubqueryStrategy;
+use super::with::WithStrategy;
 
 /// 一条断行违规；`span` 是待替换 / 待检查的正文区间。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,23 +112,27 @@ fn violations_inner(sql: &str, dialect: crate::sql::parse::Dialect, inspect_chil
             .and_then(|structure| structure.blocks(statement, statement_text))
             .unwrap_or_else(|| crate::sql::splitter::all_statements(statement_text));
         // The detached query body still has a margin; only the renderer works at column one.
-        let start = if inspect_children { indentation_start(sql, statement.start) } else { statement.start };
+        let start = if inspect_children {
+            let line = sql[..statement.start].rfind('\n').map_or(0, |newline| newline + 1);
+            if sql[line..statement.start].bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+                line
+            } else {
+                statement.start
+            }
+        } else {
+            statement.start
+        };
         let statement_text = &sql[start..statement.end];
         for block in blocks {
             let nested = block.start != 0;
             let block = block.shift(statement.start - start);
-            if nested && super::subquery::check(start, statement_text, block, &mut found) && !inspect_children {
+            if nested && SubqueryStrategy::check(start, statement_text, block, &mut found) && !inspect_children {
                 continue;
             }
             check_block(start, statement_text, block, &mut found);
         }
     }
     found
-}
-
-fn indentation_start(text: &str, start: usize) -> usize {
-    let line = text[..start].rfind('\n').map_or(0, |newline| newline + 1);
-    if text[line..start].bytes().all(|byte| matches!(byte, b' ' | b'\t')) { line } else { start }
 }
 
 /// `from` 正文是否包含 `(values ...)` 派生表；行构造器不参与条件组/函数实参检查。
@@ -138,12 +152,16 @@ fn contains_values_derived(text: &str) -> bool {
 
 fn check_block(statement_start: usize, statement_text: &str, block: crate::span::Span, found: &mut Vec<Violation>) {
     let text = &statement_text[block.start..block.end];
-    if starts_with_word(text, "with") {
-        super::with::check(statement_start, statement_text, block, found);
+    let with_header = text
+        .trim_start()
+        .strip_prefix("with")
+        .is_some_and(|rest| rest.chars().next().is_none_or(|character| !(character.is_alphanumeric() || character == '_' || character == '$')));
+    if with_header {
+        WithStrategy::check(statement_start, statement_text, block, found);
     }
     let clauses = crate::sql::splitter::clause_spans(text);
     if clauses.iter().any(|clause| crate::sql::splitter::SET_OPERATORS.contains(&clause.kind)) {
-        super::set_op::check(statement_start, statement_text, block, &clauses, found);
+        SetEdit::check(statement_start, statement_text, block, &clauses, found);
         return;
     }
     check_clauses(statement_start, statement_text, block.start, block.end, found);
@@ -248,23 +266,23 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
             match clause.kind {
                 "select" => found.extend(SelectStrategy::plan(body, elements, keyword_span, indent)),
                 "from" => found.extend(FromStrategy::plan(body, elements, keyword_span, indent)),
-                "group by" => found.extend(super::group_by::plan(body, elements, keyword_span, indent)),
-                "order by" => found.extend(super::order_by::plan(body, elements, keyword_span, indent)),
+                "group by" => found.extend(GroupByStrategy::plan(body, elements, keyword_span, indent)),
+                "order by" => found.extend(OrderByStrategy::plan(body, elements, keyword_span, indent)),
                 _ => unreachable!("expected list clause"),
             }
         }
         let values_derived = clause.kind == "from" && !has_join && contains_values_derived(body);
         if !values_derived {
-            super::group::check(statement_start, statement_text, base + clause.body_start, body, found);
-            super::case::check(statement_start, statement_text, base + clause.body_start, body, found);
-            super::function::check(statement_start, statement_text, base + clause.body_start, body, found);
+            ConditionGroupStrategy::check(statement_start, statement_text, base + clause.body_start, body, found);
+            CaseStrategy::check(statement_start, statement_text, base + clause.body_start, body, found);
+            FunctionArgRule::check(statement_start, statement_text, base + clause.body_start, body, found);
         }
         if has_join {
             JoinStrategy::check(statement_start, statement_text, body, keyword_span, indent, found);
-            super::on::check(statement_start, base + clause.body_start, indent, body, found);
+            OnClause::check(statement_start, base + clause.body_start, indent, body, found);
         }
         if clause.kind == "group by" {
-            super::rollup::check(statement_start, statement_text, base + clause.body_start, body, found);
+            RollupStrategy::check(statement_start, statement_text, base + clause.body_start, body, found);
         }
     }
 }

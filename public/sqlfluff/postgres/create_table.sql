@@ -96,8 +96,8 @@ create type employee_type as (name text, salary decimal);
 
 create table employees of employee_type (
     name with options not null,
-    primary key (name),
-    salary with options default 1000
+    salary with options default 1000,
+    primary key (name)
 );
 
 create table measurement (logdate date not null, peaktemp int, unitsales int) partition by range (logdate);
@@ -293,7 +293,7 @@ create table myschema.user (
 create table my_table (interval bigint);
 
 create table virtual_generated (
-    id        bigint  not null,
+    id        bigint not null,
     is_small  boolean generated always as (id < 10) virtual,
     full_name text    generated always as (first_name || ' ' || last_name) virtual,
     primary key (id)
@@ -306,7 +306,7 @@ create table stored_generated (
 );
 
 create table bare_generated (
-    id   bigint  not null,
+    id   bigint not null,
     flag boolean generated always as (id > 0),
     primary key (id)
 );

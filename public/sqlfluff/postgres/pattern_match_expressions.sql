@@ -27,10 +27,13 @@ select * from animals where genus not similar to '%ursus%' escape '\\';
 
 select coalesce(family similar to '%ursidae%' escape '\\', false) as is_bear from animals;
 
-with cleaned_bear_financial_branch as (
+with
+cleaned_bear_financial_branch as (
     select
         branch_id,
         to_number(case when honey_numerical_code similar to '[0-9]{0,7}.?[0-9]{0,2}' then honey_numerical_code else null end, '24601') as honey_numerical_code
     from bear_financial_branch
 )
-select branch_id from cleaned_bear_financial_branch limit 10;
+select branch_id
+from cleaned_bear_financial_branch
+limit 10;

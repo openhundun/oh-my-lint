@@ -246,13 +246,13 @@ git diff --check
 
 ## P10 sqlparser 兼容边界
 
-- Cargo 使用发行版 `sqlparser 0.64.0`。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
-- `postgresql/dml/explain.rs` 在 AST span 落在首个 `VALUES` 行括号时，用前方 token 找回查询关键字。`VALUES (1), (2)` 在 `0.64.0` 和[上游 `3ac3cc3`](https://github.com/apache/datafusion-sqlparser-rs/commit/3ac3cc33ffe6b211f03e6f0cad9897c5259e6ac2) 的 span 都是 `1:8..1:16`，预期 `1:1..1:16`。上游可单独评审关键字 span（[#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)）。依赖版本能提供完整 span 时，可删除这段回退。
-- 已用这两个版本逐项验证 PostgreSQL 语法缺口；每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。
+- Cargo 通过 git 依赖消费 fork 的 `custom` 分支。该分支在 Apache `main` 之上集成尚未合并的补丁，目前只有 PR [#3074](https://github.com/apache/datafusion-sqlparser-rs/pull/3074)（`Values::span()` 含 `VALUES`/`VALUE` 关键字，关联 [#1548](https://github.com/apache/datafusion-sqlparser-rs/issues/1548)）。`core/parse.rs` 负责逐语句解析门禁，`core/lexer.rs` 把字符列换成原文字节偏移，`core/astmap.rs` 补齐布局所需的词法边界。`core/splitter.rs` 负责保留 psql 元命令和 `COPY` 数据区间。
+- `dql/values.rs` 和 `postgresql/dml/explain.rs` 直接使用 `Values::span()`，不再从首行括号回溯关键字；以 `VALUES` 开头的集合运算嵌套块因此与 `SELECT` 分支一样按查询块展开。投稿合并后把 `custom` 重新对齐 Apache `main`，行为不变。
+- PostgreSQL 语法缺口以 `custom` 为准逐项验证；每项可用最小 SQL 独立报告。被拒绝的语句正文继续按 R34 保留。
 
 ## P11 识别状态与语料门禁（proposed）
 
-背景：清理后的 `public/sqlfluff/postgres` 有 146 个文件，其中 74 个会被 `sqlparser 0.64.0` 拒绝；`check`/`fix` 仍可能返回 0 或空 diff，不能把这种结果当成已识别。另有一条已复现的 `CREATE RULE ... DO INSTEAD UPDATE` 误判：会应用 `layout-on-conflict-update-set` 并删掉目标表。
+背景：清理后的 `public/sqlfluff/postgres` 有 146 个文件，其中 73 个仍被 `custom` 分支的 sqlparser 整文件拒绝；`check`/`fix` 仍可能返回 0 或空 diff，不能把这种结果当成已识别。另有一条已复现的 `CREATE RULE ... DO INSTEAD UPDATE` 误判：会应用 `layout-on-conflict-update-set` 并删掉目标表。
 
 目标：让“已解析 / 已跳过 / 解析失败”成为可观察状态，把边界内 parser gap 显式列入白名单，并保证不会在不认识的语句上下文里做破坏性 token 编辑；不扩大 parser 或版式覆盖。
 
@@ -260,7 +260,7 @@ git diff --check
 
 - 默认 `check`/`fix` 的退出语义先保持不变，新增字段和 `--strict-parse` 作为可选门禁；避免现有语料和调用方突然变红。
 - 不重新引入边界外对象；白名单仍只列声明式 DDL/DML/DQL。
-- 不借本次重构扩大 layout 规则、不批量补 74 个 parser gap、不改变现有版式。
+- 不借本次重构扩大 layout 规则、不批量补这 73 个 parser gap、不改变现有版式。
 - 解析失败仍按 R34 保留字节；但必须能被报告，不能继续伪装成零 finding。
 
 步骤：
@@ -277,4 +277,4 @@ git diff --check
 - 白名单缺文件、多文件或未登记 parser failure 时校验失败。
 - 7 个 DDL/DML golden fixture 仍为零 findings；现有测试通过，并新增 parse-status 与 `CREATE RULE` 回归。
 
-非目标：不把 74 个 parser gap 全部补齐；不恢复边界外语料；不改变空白、缩进、换行等现有版式；不在本次重构中更换 sqlparser 版本。
+非目标：不把这 73 个 parser gap 全部补齐；不恢复边界外语料；不改变空白、缩进、换行等现有版式；不在本次重构中更换 sqlparser 版本。

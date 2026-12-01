@@ -26,7 +26,8 @@ select m.name as mname, pname
 from manufacturers as m
 left join lateral get_product_names(m.id) as pname on true;
 
-select x.num from lateral(
+select x.num
+from lateral(
     values
     (0),
     (1)

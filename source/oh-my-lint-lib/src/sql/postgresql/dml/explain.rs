@@ -38,7 +38,7 @@ pub(crate) enum ExplainEdit {
 const BOOLEAN_OPTIONS: [&str; 11] = ["analyze", "analyse", "verbose", "costs", "settings", "buffers", "wal", "timing", "summary", "generic_plan", "memory"];
 
 pub(super) fn layout_explain(text: &str, statement: &Statement, dialect: Dialect, changes: &mut Changes) -> Option<String> {
-    let start = explained_statement_start(text, statement)?;
+    let start = lexer::LineIndex::new(text).span(text, statement.span())?.start;
     let original_header = &text[..start];
     let header = explain_header(original_header)?;
     let query_slice = &text[start..];
@@ -75,25 +75,6 @@ pub(super) fn layout_explain(text: &str, statement: &Statement, dialect: Dialect
         }
     }
     Some(format!("{header}\n{rendered}"))
-}
-
-fn explained_statement_start(text: &str, statement: &Statement) -> Option<usize> {
-    let start = lexer::LineIndex::new(text).span(text, statement.span())?.start;
-    if !matches!(statement, Statement::Query(_)) || !text[start..].starts_with('(') {
-        return Some(start);
-    }
-
-    // sqlparser 0.64 starts a VALUES span at the first row, after VALUES or VALUE.
-    let mut preceding = lexer::tokens(&text[..start]).into_iter().rev().filter(|token| token.kind != lexer::Kind::Whitespace);
-    let keyword = match preceding.next() {
-        Some(token) if token.kind == lexer::Kind::Word && token.text == "row" => preceding.next(),
-        token => token,
-    };
-    Some(
-        keyword
-            .filter(|token| token.kind == lexer::Kind::Word && matches!(token.text, "values" | "value"))
-            .map_or(start, |token| token.start),
-    )
 }
 
 /// `explain` 头一行：选项以 `, ` 连接，布尔值统一 `true`/`false`。

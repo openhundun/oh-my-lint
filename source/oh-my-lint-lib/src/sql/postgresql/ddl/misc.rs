@@ -1012,7 +1012,7 @@ mod tests {
         assert!(!output.contains('\n'), "{output}");
         assert_idempotent(&output);
 
-        // sqlparser 0.64 解析不了的列级主键 + index 选项：版式层仍不得拆成多个 action。
+        // sqlparser 解析不了的列级主键 + index 选项：版式层仍不得拆成多个 action。
         let sql = "alter table tbl add pk text default 'hello' primary key with (arg1=3) using index tablespace tblspace not null";
         let output = layout(sql);
         assert!(!output.contains('\n'), "{output}");

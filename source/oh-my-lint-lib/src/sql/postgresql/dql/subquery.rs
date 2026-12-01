@@ -135,14 +135,18 @@ fn query_parens(text: &str, block: Span) -> Option<(usize, usize)> {
     Some((open - 1, close))
 }
 
-/// Ignore non-query blocks such as VALUES row constructors.
+/// Ignore non-query blocks such as VALUES row constructors; a VALUES branch of a set operation is a query.
 fn query_keyword(text: &str) -> Option<Token<'_>> {
     let mut tokens = lexer::tokens(text).into_iter().filter(|token| token.kind != Kind::Whitespace);
     let mut first = tokens.next();
     if first.is_some_and(|token| token.kind == Kind::Punct && token.text == "(") {
         first = tokens.next();
     }
-    first.filter(|token| token.kind == Kind::Word && (token.text.eq_ignore_ascii_case("select") || token.text.eq_ignore_ascii_case("with")))
+    let set_operation = splitter::clause_spans(text).iter().any(|clause| splitter::SET_OPERATORS.contains(&clause.kind));
+    first.filter(|token| {
+        token.kind == Kind::Word
+            && (token.text.eq_ignore_ascii_case("select") || token.text.eq_ignore_ascii_case("with") || (set_operation && matches!(token.text.to_ascii_lowercase().as_str(), "values" | "value")))
+    })
 }
 
 /// 子查询渲染：复杂块展开，简单块压回一行。

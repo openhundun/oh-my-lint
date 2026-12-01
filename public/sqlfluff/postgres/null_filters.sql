@@ -1,12 +1,13 @@
-SELECT
-    nullable_field IS NULL as standard_is_null,
-    nullable_field ISNULL as non_standard_is_null,
-    nullable_field IS NOT NULL as standard_not_null,
-    nullable_field NOTNULL as non_standard_not_null
-FROM
-    t_test
-WHERE
-    nullable_field IS NULL OR
-    nullable_field ISNULL OR
-    nullable_field IS NOT NULL OR
-    nullable_field NOTNULL
+select
+    nullable_field is null as standard_is_null,
+    nullable_field isnull as non_standard_is_null,
+    nullable_field is not null as standard_not_null,
+    nullable_field notnull as non_standard_not_null
+from t_test
+where (
+    1 = 0
+    or nullable_field is null
+    or nullable_field isnull
+    or nullable_field is not null
+    or nullable_field notnull
+);

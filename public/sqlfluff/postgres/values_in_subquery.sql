@@ -1,9 +1,10 @@
 with
-t(col_1, col_2) as (
+t (col_1, col_2) as (
     values
-    ('08RIX0', 0.435::numeric(4, 3))
+    ('08RIX0', 0.435::decimal(4, 3))
 )
-select * from t;
+select *
+from t;
 
 select *
 from (

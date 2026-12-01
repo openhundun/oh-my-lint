@@ -745,7 +745,16 @@ mod tests {
     #[test]
     fn splits_with_from_complex_cte() {
         let sql = "with recursive t(n) as (values (1) union all select n + 1 from t where n < 100) delete from films";
-        assert_eq!(render(sql), "with\nrecursive t (n) as (values (1) union all select n + 1 from t where n < 100)\ndelete from films");
+        assert_eq!(
+            render(sql),
+            "with\n\
+             recursive t (n) as (\n\
+             \u{20}   values (1)\n\
+             \u{20}   union all\n\
+             \u{20}   select n + 1 from t where n < 100\n\
+             )\n\
+             delete from films"
+        );
     }
 
     #[test]

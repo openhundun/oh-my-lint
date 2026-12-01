@@ -171,18 +171,14 @@ from (
     order by act_dist, tlid
 limit 10;
 
-with
-index_query as (
-  select st_distance(geom, 'SRID=3005;POINT(1011102 450541)'::geometry) as d, edabbr, vaabbr
-	from va2005
-  order by geom <<->> 'SRID=3005;POINT(1011102 450541)'::geometry limit 100
-)
-select * from index_query order by d limit 10;
+with index_query as (select st_distance(geom, 'SRID=3005;POINT(1011102 450541)'::geometry) as d, edabbr, vaabbr from va2005 order by geom <<->> 'SRID=3005;POINT(1011102 450541)'::geometry limit 100)
+select *
+from index_query
+order by d
+limit 10;
 
-with
-index_query as (
-  select st_distance(geom, 'SRID=3005;POINT(1011102 450541)'::geometry) as d, edabbr, vaabbr
-	from va2005
-  order by geom <<#>> 'SRID=3005;POINT(1011102 450541)'::geometry limit 100
-)
-select * from index_query order by d limit 10;
+with index_query as (select st_distance(geom, 'SRID=3005;POINT(1011102 450541)'::geometry) as d, edabbr, vaabbr from va2005 order by geom <<#>> 'SRID=3005;POINT(1011102 450541)'::geometry limit 100)
+select *
+from index_query
+order by d
+limit 10;

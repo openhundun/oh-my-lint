@@ -358,12 +358,7 @@ fn values_contexts(text: &str, dialect: Dialect) -> Option<Vec<(Span, ValuesCont
     for statement in &statements {
         let _ = statement.visit(&mut collector);
     }
-    let tokens = lexer::tokens(text);
-    let mut contexts = collector
-        .bodies
-        .into_iter()
-        .filter_map(|(body, context)| Some((values_clause_span(&tokens, body)?, context)))
-        .collect::<Vec<_>>();
+    let mut contexts = collector.bodies;
     contexts.sort_by_key(|(span, _)| span.start);
     contexts.dedup_by(|(span, context), (other, other_context)| span.start == other.start && context == other_context);
     Some(contexts)
@@ -434,19 +429,6 @@ impl Visitor for ValuesBodyCollector<'_> {
         }
         ControlFlow::Continue(())
     }
-}
-
-/// The `values` clause span: its keyword through the last row.
-///
-/// The AST body span starts at the first row's parenthesis, so walk back over
-/// whitespace and comments to the keyword and pin the lookup to its start.
-fn values_clause_span(tokens: &[Token<'_>], body: Span) -> Option<Span> {
-    let open = tokens.iter().position(|token| token.start == body.start)?;
-    let mut keyword = previous_non_ws(tokens, open)?;
-    if word(&tokens[keyword], "row") {
-        keyword = previous_non_ws(tokens, keyword)?;
-    }
-    (word(&tokens[keyword], "values") || word(&tokens[keyword], "value")).then(|| Span::new(tokens[keyword].start, body.end))
 }
 
 /// Plan VALUES layouts independently inside each statement.

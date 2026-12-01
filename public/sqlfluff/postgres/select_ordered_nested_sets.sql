@@ -1,5 +1,4 @@
 select * from tbl1
-
 except
 select * from tbl2
 union all

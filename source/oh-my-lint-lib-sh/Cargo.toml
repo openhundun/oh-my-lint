@@ -1,0 +1,8 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-sh"
+version = { workspace = true }
+
+[dependencies]
+oh-my-lint-lib-core = { workspace = true }
+serde_json          = { workspace = true }

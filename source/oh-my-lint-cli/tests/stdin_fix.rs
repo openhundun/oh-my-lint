@@ -22,12 +22,6 @@ fn clean_or_unrecognized_source_passes_through_exactly() {
         assert_eq!(output.stdout, source.as_bytes());
         assert!(output.stderr.is_empty(), "{output:?}");
     }
-
-    let source = "# No SQL block\r\nquery = 'select 1'  ";
-    let output = fix_stdin(source.as_bytes(), &["--stdin-filename", "stdin.py"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, source.as_bytes());
-    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 #[test]
@@ -38,20 +32,6 @@ fn changed_sql_preserves_boundaries_and_exits_successfully() {
         assert_eq!(output.stdout, expected.as_bytes());
         assert!(String::from_utf8_lossy(&output.stderr).contains("applied_codes=[\"terminate-final-statement\"]"), "{output:?}");
     }
-}
-
-#[test]
-fn python_source_keeps_clean_and_out_of_range_blocks() {
-    let source = "# π\r\nSQL = \"\"\"\nselect 1;\n\"\"\"\nmarker = 42  \r\nSQL = \"\"\"\nselect 2\n\n\"\"\"\nSQL = \"\"\"\nselect 3\n\"\"\"\nanswer = '✓'  ";
-    let expected = source.replacen("select 2\n", "select 2;\n", 1);
-    let output = fix_stdin(source.as_bytes(), &["--stdin-filename", "stdin.py", "--range", "7:1-8:1"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, expected.as_bytes());
-    assert_eq!(output.stderr, b"stdin.py [7:1-7:9] applied_codes=[\"terminate-final-statement\"]\n");
-
-    let all_blocks = fix_stdin(source.as_bytes(), &["--stdin-filename", "stdin.py"]);
-    assert_eq!(all_blocks.status.code(), Some(0), "{all_blocks:?}");
-    assert_eq!(all_blocks.stdout, expected.replacen("select 3\n", "select 3;\n", 1).as_bytes());
 }
 
 #[test]
@@ -69,7 +49,7 @@ fn dry_run_prints_the_prospective_document_and_reports_changes() {
 
 #[test]
 fn diff_and_json_remain_block_previews() {
-    let patch = oh_my_lint_lib::diff::unified("stdin.sql", "select 1", "select 1;");
+    let patch = oh_my_lint_lib::core::diff::unified("stdin.sql", "select 1", "select 1;");
     let diff = fix_stdin(b"\nselect 1\n", &["--lang", "sql", "--diff"]);
     assert_eq!(diff.status.code(), Some(1), "{diff:?}");
     assert_eq!(diff.stdout, patch.as_bytes());

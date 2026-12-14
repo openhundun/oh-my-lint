@@ -9,6 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 clap           = { workspace = true }
-oh-my-lint-lib = { path = "../oh-my-lint-lib" }
+oh-my-lint-lib = { workspace = true, features = ["sql", "sh"] }
 serde          = { workspace = true }
 serde_json     = { workspace = true }

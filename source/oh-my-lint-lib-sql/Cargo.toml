@@ -1,0 +1,12 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-sql"
+version = { workspace = true }
+
+[dependencies]
+oh-my-lint-lib-core = { workspace = true }
+oh-my-lint-macro    = { workspace = true }
+regex               = { workspace = true }
+similar             = { workspace = true }
+sqlparser           = { workspace = true }
+unicode-width       = { workspace = true }

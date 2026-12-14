@@ -1,0 +1,8 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-core"
+version = { workspace = true }
+
+[dependencies]
+serde   = { workspace = true }
+similar = { workspace = true }

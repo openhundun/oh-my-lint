@@ -3,10 +3,12 @@ edition = { workspace = true }
 name    = "oh-my-lint-lib"
 version = { workspace = true }
 
+[features]
+default = ["sql", "sh"]
+sh      = ["dep:oh-my-lint-lib-sh"]
+sql     = ["dep:oh-my-lint-lib-sql"]
+
 [dependencies]
-oh-my-lint-macros = { workspace = true }
-regex             = { workspace = true }
-serde             = { workspace = true }
-similar           = { workspace = true }
-sqlparser         = { workspace = true }
-unicode-width     = { workspace = true }
+oh-my-lint-lib-core = { workspace = true }
+oh-my-lint-lib-sh   = { workspace = true, optional = true }
+oh-my-lint-lib-sql  = { workspace = true, optional = true }

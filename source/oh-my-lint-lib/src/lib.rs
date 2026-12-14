@@ -1,12 +1,9 @@
-//! SQL 断行与修复引擎的公共库。
-//!
-//! `oh-my-lint-lib` 只做三件事：定义规则模型、按块执行检查、产出最小 diff 的修复；
-//! CLI 与语言规则都依赖这里，不反向依赖。
+//! 按 feature 聚合 SQL 与 Shell 实现的统一入口;
 
-pub mod diff;
-pub mod engine;
-pub mod error;
-pub mod model;
-pub mod source;
-pub mod span;
-pub mod sql;
+pub use oh_my_lint_lib_core as core;
+
+#[cfg(feature = "sql")]
+pub use oh_my_lint_lib_sql::sql;
+
+#[cfg(feature = "sh")]
+pub use oh_my_lint_lib_sh::sh;

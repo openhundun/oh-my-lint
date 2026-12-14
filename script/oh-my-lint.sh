@@ -11,7 +11,7 @@ readonly DIST_DIR="${REPO_DIR}/dist"
 SMOKE_DIR=""
 
 function help() {
-    echo "USAGE: ${0} job__check [step__fmt|step__clippy|step__test|step__build|step__smoke]"
+    echo "USAGE: ${0} job__check [step__fmt|step__clippy|step__test|step__build|step__shell|step__smoke]"
     echo "       ${0} job__package <target>"
 }
 
@@ -42,6 +42,55 @@ function step__test() {
 function step__build() {
     cd "${REPO_DIR}"
     cargo build --workspace --release
+}
+
+function step__shell() {
+    cd "${REPO_DIR}"
+    local script="script/${APP_NAME}.sh"
+    local binary="${TARGET_DIR}/release/${APP_NAME}"
+    local enable="add-default-case,avoid-nullary-conditions,check-extra-masked-returns,check-set-e-suppressed,deprecate-which,quote-safe-variables,require-double-brackets,require-variable-braces,useless-use-of-cat"
+    local exclude="SC1090,SC1091,SC2155"
+    local report_only="SC2016,SC2310,SC2311,SC2312"
+    local status="0"
+    if ! command -v shfmt > /dev/null; then
+        echo "error: missing shfmt; install it to run step__shell" >&2
+        false
+    elif ! command -v shellcheck > /dev/null; then
+        echo "error: missing shellcheck; install it to run step__shell" >&2
+        false
+    elif [[ ! -x "${binary}" ]]; then
+        echo "error: missing ${binary}; run step__build first" >&2
+        false
+    elif ! shfmt \
+        -d \
+        -i 4 \
+        -ln bash \
+        -sr \
+        "${script}"; then
+        echo "error: shfmt reported changes or failed for ${script}" >&2
+        false
+    else
+        shellcheck "${script}" \
+            --enable "${enable}" \
+            --format json1 \
+            --include "${report_only}" \
+            --norc \
+            --shell bash || status=$?
+        if [[ "${status}" -gt 1 ]]; then
+            echo "error: shellcheck failed to analyze ${script}" >&2
+            false
+        elif ! shellcheck "${script}" \
+            --enable "${enable}" \
+            --exclude "${exclude},${report_only}" \
+            --format json1 \
+            --norc \
+            --shell bash; then
+            echo "error: shellcheck reported findings or failed for ${script}" >&2
+            false
+        else
+            "${binary}" check "${script}"
+        fi
+    fi
 }
 
 function step__smoke() {
@@ -90,12 +139,14 @@ function job__check() {
     step__clippy) step__clippy ;;
     step__test) step__test ;;
     step__build) step__build ;;
+    step__shell) step__shell ;;
     step__smoke) step__smoke ;;
     "")
         step__fmt
         step__clippy
         step__test
         step__build
+        step__shell
         step__smoke
         ;;
     *)

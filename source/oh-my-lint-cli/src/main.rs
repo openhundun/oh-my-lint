@@ -1,4 +1,4 @@
-//! Command-line interface for checking and fixing SQL blocks and documenting rules.
+//! SQL 与 Shell 的检查, 局部修复和规则查询入口;
 
 const SKIP_DIRECTORIES: &[&str] = &[".git", ".venv", "__pycache__", ".ruff_cache", "build", "dist", "node_modules", "target"];
 
@@ -12,14 +12,16 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check SQL blocks in files or directories.
+    /// Check SQL and Shell sources in files or directories.
     Check(CheckArgs),
-    /// Fix SQL blocks. File inputs default to a dry run.
+    /// Fix SQL blocks and safe Shell function headers. File inputs default to a dry run.
     Fix(FixArgs),
     /// List built-in rule families and their rule IDs.
     Rules(RulesArgs),
     /// Show documentation for a rule family or rule ID.
     Explain(ExplainArgs),
+    /// Format SQL or Shell source text read from standard input.
+    Fmt(FmtArgs),
 }
 
 /// SQL dialect to parse.
@@ -46,8 +48,16 @@ impl From<DialectArg> for oh_my_lint_lib::sql::Dialect {
 #[derive(clap::Args)]
 struct CheckArgs {
     /// Files or directories to check. Defaults to the current directory.
-    #[arg(default_value = ".")]
     paths: Vec<std::path::PathBuf>,
+    /// Read the document from standard input.
+    #[arg(long)]
+    stdin: bool,
+    /// Stdin filename for diagnostics and for language selection when --lang is absent.
+    #[arg(long, requires = "stdin")]
+    stdin_filename: Option<std::path::PathBuf>,
+    /// Stdin language (sql, sh, bash, zsh); sh uses the shebang or defaults to Bash.
+    #[arg(long, requires = "stdin")]
+    lang: Option<String>,
     /// SQL dialect to parse.
     #[arg(long, value_enum, default_value = "postgres")]
     dialect: DialectArg,
@@ -79,10 +89,10 @@ struct FixArgs {
     /// Read code from standard input and write the fixed document to standard output.
     #[arg(long, conflicts_with_all = ["file", "write"])]
     stdin: bool,
-    /// Filename used to detect the language of standard input.
+    /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long)]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Set the input language explicitly. Only sql is supported.
+    /// Stdin language (sql, sh, bash, zsh); sh uses the shebang or defaults to Bash.
     #[arg(long)]
     lang: Option<String>,
     /// Preview fixes without writing files; exit with status 1 if changes are needed.
@@ -103,6 +113,22 @@ struct FixArgs {
 }
 
 #[derive(clap::Args)]
+struct FmtArgs {
+    /// Read source text from standard input.
+    #[arg(long, required = true)]
+    stdin: bool,
+    /// Stdin filename for diagnostics and for language selection when --lang is absent.
+    #[arg(long, requires = "stdin")]
+    stdin_filename: Option<std::path::PathBuf>,
+    /// Stdin language (sql, sh, bash, zsh); sh uses the shebang or defaults to Bash.
+    #[arg(long, requires = "stdin")]
+    lang: Option<String>,
+    /// SQL dialect to format.
+    #[arg(long, value_enum, default_value = "postgres")]
+    dialect: DialectArg,
+}
+
+#[derive(clap::Args)]
 struct RulesArgs {
     /// Output JSON.
     #[arg(long)]
@@ -113,6 +139,32 @@ struct RulesArgs {
 struct ExplainArgs {
     /// Rule family or rule ID to look up.
     rule: String,
+}
+
+#[derive(Clone, Copy)]
+enum SourceKind {
+    Sql,
+    Shell(Option<oh_my_lint_lib::sh::Dialect>),
+}
+
+impl SourceKind {
+    fn language(self) -> oh_my_lint_lib::core::model::Language {
+        match self {
+            Self::Sql => oh_my_lint_lib::core::model::Language::Sql,
+            Self::Shell(_) => oh_my_lint_lib::core::model::Language::Shell,
+        }
+    }
+}
+
+struct InputDocument {
+    document: oh_my_lint_lib::core::source::Document,
+    kind: SourceKind,
+}
+
+impl InputDocument {
+    fn load(path: &std::path::Path, kind: SourceKind) -> oh_my_lint_lib::core::error::Result<Self> {
+        Ok(Self { document: oh_my_lint_lib::core::source::Document::load(path, kind.language())?, kind })
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -172,7 +224,7 @@ struct RuleOut {
     id: &'static str,
     description: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    codes: Option<&'static [oh_my_lint_lib::model::RuleDoc]>,
+    codes: Option<&'static [oh_my_lint_lib::core::model::RuleDoc]>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -186,44 +238,61 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run(cli: Cli) -> oh_my_lint_lib::error::Result<u8> {
+fn run(cli: Cli) -> oh_my_lint_lib::core::error::Result<u8> {
     match cli.command {
-        Command::Check(args) => {
-            let engine = engine_for(args.dialect.into());
-            check(&engine, args)
-        }
-        Command::Fix(args) => {
-            let engine = engine_for(args.dialect.into());
-            fix(&engine, args)
-        }
-        Command::Rules(args) => rules(&oh_my_lint_lib::engine::Engine::with_defaults(), args),
-        Command::Explain(args) => explain(&oh_my_lint_lib::engine::Engine::with_defaults(), args),
+        Command::Check(args) => check(args),
+        Command::Fix(args) => fix(args),
+        Command::Rules(args) => rules(args),
+        Command::Explain(args) => explain(args),
+        Command::Fmt(args) => format_stdin(args),
     }
 }
 
-fn engine_for(dialect: oh_my_lint_lib::sql::Dialect) -> oh_my_lint_lib::engine::Engine {
-    oh_my_lint_lib::engine::Engine::new(vec![Box::new(oh_my_lint_lib::sql::SqlRule::new(dialect))])
+fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang.as_deref())?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+    let formatted = match kind {
+        SourceKind::Sql => oh_my_lint_lib::sql::format_with(&text, args.dialect.into())?,
+        SourceKind::Shell(dialect) => oh_my_lint_lib::sh::format(&path, &text, dialect)?,
+    };
+    write_stdout(&formatted)?;
+    Ok(0)
 }
 
-fn check(engine: &oh_my_lint_lib::engine::Engine, args: CheckArgs) -> oh_my_lint_lib::error::Result<u8> {
-    let documents = load_paths(&args.paths)?;
+fn sql_engine(dialect: oh_my_lint_lib::sql::Dialect) -> oh_my_lint_lib::core::engine::Engine {
+    oh_my_lint_lib::core::engine::Engine::new(vec![Box::new(oh_my_lint_lib::sql::SqlRule::new(dialect))])
+}
+
+fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    let documents = if args.stdin {
+        if !args.paths.is_empty() {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--stdin cannot be combined with paths".to_owned()));
+        }
+        let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang.as_deref())?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
+        vec![InputDocument { document, kind }]
+    } else if args.paths.is_empty() {
+        load_paths(&[std::path::PathBuf::from(".")])?
+    } else {
+        load_paths(&args.paths)?
+    };
     let mut findings = Vec::new();
     let mut blocks = 0usize;
-    for document in &documents {
+    let mut engine = None;
+    for InputDocument { document, kind } in &documents {
         blocks += document.blocks.len();
-        for located in engine.check(document) {
-            let offset = located.block_span.start + located.finding.span.start;
-            let (line, column) = document.line_col(offset);
-            findings.push(FindingOut {
-                file: display_path(&document.path),
-                line,
-                column,
-                rule: located.finding.rule,
-                code: located.finding.code,
-                severity: severity_name(located.finding.severity).to_owned(),
-                message: located.finding.message,
-                fixable: located.fixable,
-            });
+        match *kind {
+            SourceKind::Sql => {
+                let engine = engine.get_or_insert_with(|| sql_engine(args.dialect.into()));
+                findings.extend(engine.check(document).into_iter().map(|located| located_output(document, located)));
+            }
+            SourceKind::Shell(dialect) => {
+                let analysis = oh_my_lint_lib::sh::analyze(&document.path, &document.text, dialect)?;
+                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
+            }
         }
     }
 
@@ -259,28 +328,46 @@ fn check(engine: &oh_my_lint_lib::engine::Engine, args: CheckArgs) -> oh_my_lint
     if total > args.max_warnings { Ok(1) } else { Ok(0) }
 }
 
-fn fix(engine: &oh_my_lint_lib::engine::Engine, args: FixArgs) -> oh_my_lint_lib::error::Result<u8> {
-    if args.stdin {
-        return fix_stdin(engine, &args);
+fn located_output(document: &oh_my_lint_lib::core::source::Document, located: oh_my_lint_lib::core::engine::LocatedFinding) -> FindingOut {
+    let offset = located.block_span.start + located.finding.span.start;
+    let (line, column) = document.line_col(offset);
+    FindingOut {
+        file: display_path(&document.path),
+        line,
+        column,
+        rule: located.finding.rule,
+        code: located.finding.code,
+        severity: severity_name(located.finding.severity).to_owned(),
+        message: located.finding.message,
+        fixable: located.fixable,
     }
-    if let Some(file) = &args.file {
-        return fix_file(engine, file, args.range.as_deref(), &args);
-    }
-    if args.range.is_some() {
-        return Err(oh_my_lint_lib::error::Error::Rejected("--range requires --file or --stdin".to_owned()));
-    }
-    fix_paths(engine, &args)
 }
 
-fn fix_stdin(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_lint_lib::error::Result<u8> {
+fn fix(args: FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    if args.stdin {
+        return fix_stdin(&args);
+    }
+    if let Some(file) = &args.file {
+        return fix_file(file, args.range.as_deref(), &args);
+    }
+    if args.range.is_some() {
+        return Err(oh_my_lint_lib::core::error::Error::Rejected("--range requires --file or --stdin".to_owned()));
+    }
+    fix_paths(&args)
+}
+
+fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     use std::io::Write as _;
 
+    let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang.as_deref())?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
-    let path = stdin_path(args)?;
-    let document = oh_my_lint_lib::source::Document::from_text(path, text)?;
+    let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
+    if let SourceKind::Shell(dialect) = kind {
+        return emit_shell_fix(&document, dialect, args, true);
+    }
     let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
-    let fixes = engine.apply(&document, range, args.unsafe_fixes);
+    let fixes = sql_engine(args.dialect.into()).apply(&document, range, args.unsafe_fixes);
     if args.json || args.diff {
         return emit_fixes(&document, fixes, args, false, true);
     }
@@ -306,27 +393,51 @@ fn fix_stdin(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_l
     Ok(u8::from(failed))
 }
 
-fn fix_file(engine: &oh_my_lint_lib::engine::Engine, file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_my_lint_lib::error::Result<u8> {
-    let document = oh_my_lint_lib::source::Document::load(file)?;
+fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    let kind = require_source_kind(file)?;
+    let document = oh_my_lint_lib::core::source::Document::load(file, kind.language())?;
+    if let SourceKind::Shell(dialect) = kind {
+        return emit_shell_fix(&document, dialect, args, false);
+    }
     let snippet = range.is_some();
     let range = range.map(|spec| document.parse_range(spec)).transpose()?;
-    let fixes = engine.apply(&document, range, args.unsafe_fixes);
+    let fixes = sql_engine(args.dialect.into()).apply(&document, range, args.unsafe_fixes);
     emit_fixes(&document, fixes, args, args.write, snippet)
 }
 
-fn fix_paths(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_lint_lib::error::Result<u8> {
+fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let documents = load_paths(&args.paths)?;
+    let shell_previews: oh_my_lint_lib::core::error::Result<Vec<_>> = documents
+        .iter()
+        .map(|InputDocument { document, kind }| match *kind {
+            SourceKind::Sql => Ok(None),
+            SourceKind::Shell(dialect) => shell_fix_out(document, dialect),
+        })
+        .collect();
     let mut outcomes = Vec::new();
-    for document in &documents {
+    let mut engine = None;
+    for (InputDocument { document, kind }, preview) in documents.iter().zip(shell_previews?) {
+        if matches!(kind, SourceKind::Shell(_)) {
+            if let Some(mut outcome) = preview {
+                if args.write && !outcome.applied.is_empty() {
+                    write_shell_atomic(&document.path, &outcome.fixed_text)?;
+                    outcome.written = true;
+                }
+                if !args.json {
+                    print_shell_findings(&outcome.remaining);
+                }
+                outcomes.push(outcome);
+            }
+            continue;
+        }
+        let engine = engine.get_or_insert_with(|| sql_engine(args.dialect.into()));
         let mut fixes = engine.apply(document, None, args.unsafe_fixes);
         if args.write {
             if fixes.is_empty() {
-                let (text, code) = oh_my_lint_lib::engine::splice_with_file_end(&document.text, &[]);
+                let (text, code) = oh_my_lint_lib::sql::splice_with_file_end(&document.text, &[]);
                 if let Some(code) = code {
                     write_atomic(&document.path, &text)?;
-                    if is_sql_file(document) {
-                        outcomes.push(file_end_output(document, &text, code));
-                    }
+                    outcomes.push(file_end_output(document, &text, code));
                 }
             } else {
                 write_block_fixes(document, &mut fixes, true)?;
@@ -343,7 +454,13 @@ fn fix_paths(engine: &oh_my_lint_lib::engine::Engine, args: &FixArgs) -> oh_my_l
     if args.write { Ok(0) } else { Ok(if changed { 1 } else { 0 }) }
 }
 
-fn emit_fixes(document: &oh_my_lint_lib::source::Document, mut fixes: Vec<oh_my_lint_lib::engine::FileFix>, args: &FixArgs, write: bool, snippet: bool) -> oh_my_lint_lib::error::Result<u8> {
+fn emit_fixes(
+    document: &oh_my_lint_lib::core::source::Document,
+    mut fixes: Vec<oh_my_lint_lib::core::engine::FileFix>,
+    args: &FixArgs,
+    write: bool,
+    snippet: bool,
+) -> oh_my_lint_lib::core::error::Result<u8> {
     if write && !fixes.is_empty() {
         write_block_fixes(document, &mut fixes, !snippet)?;
     }
@@ -364,12 +481,107 @@ fn emit_fixes(document: &oh_my_lint_lib::source::Document, mut fixes: Vec<oh_my_
     Ok(if failed { 1 } else { 0 })
 }
 
-fn write_block_fixes(document: &oh_my_lint_lib::source::Document, fixes: &mut [oh_my_lint_lib::engine::FileFix], report_file_end: bool) -> oh_my_lint_lib::error::Result<()> {
-    let (text, code) = oh_my_lint_lib::engine::splice_with_file_end(&document.text, fixes);
+fn emit_shell_fix(document: &oh_my_lint_lib::core::source::Document, dialect: Option<oh_my_lint_lib::sh::Dialect>, args: &FixArgs, stdin: bool) -> oh_my_lint_lib::core::error::Result<u8> {
+    if args.range.is_some() {
+        return Err(oh_my_lint_lib::core::error::Error::Rejected("--range is not supported for shell files; use a whole file".to_owned()));
+    }
+    let filter = stdin && !args.diff && !args.json;
+    let mut outcome = match shell_fix_out(document, dialect) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if filter {
+                write_stdout(&document.text)?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some(outcome) = &mut outcome
+        && args.write
+        && !outcome.applied.is_empty()
+    {
+        write_shell_atomic(&document.path, &outcome.fixed_text)?;
+        outcome.written = true;
+    }
+    let outputs = outcome.as_slice();
+    if filter {
+        write_stdout(outcome.as_ref().map_or(document.text.as_str(), |outcome| outcome.fixed_text.as_str()))?;
+        for outcome in outputs {
+            print_applied_codes(&outcome.file, &outcome.block_range, &outcome.applied_codes);
+        }
+    } else {
+        print_outcomes(outputs, args);
+    }
+    if !args.json {
+        for outcome in outputs {
+            print_shell_findings(&outcome.remaining);
+        }
+    }
+    Ok(u8::from(outputs.iter().any(|outcome| {
+        !outcome.remaining.is_empty() || (!outcome.applied.is_empty() && !args.write && (!filter || args.dry_run))
+    })))
+}
+
+fn shell_fix_out(document: &oh_my_lint_lib::core::source::Document, dialect: Option<oh_my_lint_lib::sh::Dialect>) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
+    let result = oh_my_lint_lib::sh::fix(&document.path, &document.text, dialect)?;
+    if result.applied.is_empty() && result.remaining.is_empty() {
+        return Ok(None);
+    }
+    let file = display_path(&document.path);
+    let patch = if result.applied.is_empty() {
+        String::new()
+    } else {
+        oh_my_lint_lib::core::diff::unified(&file, &document.text, &result.text)
+    };
+    let skipped = result
+        .remaining
+        .iter()
+        .map(|located| located.finding.rule.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|rule| SkippedOut { rule: rule.to_owned(), reason: "no automatic fix for remaining findings".to_owned() })
+        .collect();
+    let fixed = oh_my_lint_lib::core::source::Document {
+        path: document.path.clone(),
+        text: result.text.into_owned(),
+        language: document.language,
+        blocks: Vec::new(),
+    };
+    let remaining = result.remaining.into_iter().map(|located| located_output(&fixed, located)).collect();
+    Ok(Some(FixOut {
+        file,
+        block_range: block_range(document, 0, document.text.len()),
+        fixed_text: fixed.text,
+        patch,
+        applied: result.applied,
+        applied_codes: result.applied_codes,
+        skipped,
+        remaining,
+        written: false,
+    }))
+}
+
+fn write_stdout(text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
+}
+
+fn print_shell_findings(findings: &[FindingOut]) {
+    for finding in findings {
+        let (separator, code) = finding.code.as_deref().map_or(("", ""), |code| (" ", code));
+        eprintln!(
+            "{}:{}:{}: {}{separator}{code} {}: {}",
+            finding.file, finding.line, finding.column, finding.rule, finding.severity, finding.message
+        );
+    }
+}
+
+fn write_block_fixes(document: &oh_my_lint_lib::core::source::Document, fixes: &mut [oh_my_lint_lib::core::engine::FileFix], report_file_end: bool) -> oh_my_lint_lib::core::error::Result<()> {
+    let (text, code) = oh_my_lint_lib::sql::splice_with_file_end(&document.text, fixes);
     write_atomic(&document.path, &text)?;
     if report_file_end
         && let Some(code) = code
-        && is_sql_file(document)
         && let Some(fix) = fixes.last_mut()
         && let Err(index) = fix.applied_codes.binary_search_by(|known| known.as_str().cmp(code))
     {
@@ -378,14 +590,10 @@ fn write_block_fixes(document: &oh_my_lint_lib::source::Document, fixes: &mut [o
     Ok(())
 }
 
-fn is_sql_file(document: &oh_my_lint_lib::source::Document) -> bool {
-    document.path.extension().is_some_and(|extension| extension == "sql")
-}
-
-fn file_end_output(document: &oh_my_lint_lib::source::Document, text: &str, code: &str) -> FixOut {
+fn file_end_output(document: &oh_my_lint_lib::core::source::Document, text: &str, code: &str) -> FixOut {
     let file = display_path(&document.path);
-    let patch = oh_my_lint_lib::diff::unified(&file, &document.text, text);
-    let rule = oh_my_lint_lib::model::Rule::id(&oh_my_lint_lib::sql::SqlRule::default());
+    let patch = oh_my_lint_lib::core::diff::unified(&file, &document.text, text);
+    let rule = oh_my_lint_lib::core::model::Rule::id(&oh_my_lint_lib::sql::SqlRule::default());
     FixOut {
         file,
         block_range: block_range(document, text.len() - 1, document.text.len()),
@@ -399,16 +607,16 @@ fn file_end_output(document: &oh_my_lint_lib::source::Document, text: &str, code
     }
 }
 
-fn outputs(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint_lib::engine::FileFix>, written: bool) -> Vec<FixOut> {
+fn outputs(document: &oh_my_lint_lib::core::source::Document, fixes: Vec<oh_my_lint_lib::core::engine::FileFix>, written: bool) -> Vec<FixOut> {
     fixes
         .into_iter()
         .map(|fix| {
-            let fixed_document = oh_my_lint_lib::source::Document { path: fix.path, text: fix.fixed, blocks: Vec::new() };
+            let fixed_document = oh_my_lint_lib::core::source::Document { path: fix.path, text: fix.fixed, language: document.language, blocks: Vec::new() };
             let remaining = fix.remaining.into_iter().map(|finding| finding_output(Some(&fixed_document), finding)).collect();
             FixOut {
                 file: display_path(&document.path),
                 block_range: block_range(document, fix.block_span.start, fix.block_span.end),
-                patch: oh_my_lint_lib::diff::unified(&display_path(&document.path), &fix.original, &fixed_document.text),
+                patch: oh_my_lint_lib::core::diff::unified(&display_path(&document.path), &fix.original, &fixed_document.text),
                 fixed_text: fixed_document.text,
                 applied: fix.applied,
                 applied_codes: fix.applied_codes,
@@ -420,13 +628,13 @@ fn outputs(document: &oh_my_lint_lib::source::Document, fixes: Vec<oh_my_lint_li
         .collect()
 }
 
-fn block_range(document: &oh_my_lint_lib::source::Document, start: usize, end: usize) -> String {
+fn block_range(document: &oh_my_lint_lib::core::source::Document, start: usize, end: usize) -> String {
     let (start_line, start_column) = document.line_col(start);
     let (end_line, end_column) = document.line_col(end);
     format!("{start_line}:{start_column}-{end_line}:{end_column}")
 }
 
-fn finding_output(document: Option<&oh_my_lint_lib::source::Document>, finding: oh_my_lint_lib::model::Finding) -> FindingOut {
+fn finding_output(document: Option<&oh_my_lint_lib::core::source::Document>, finding: oh_my_lint_lib::core::model::Finding) -> FindingOut {
     let (line, column) = document.map_or((1, 1), |document| document.line_col(finding.span.start));
     FindingOut {
         file: document.map_or_else(|| "<fixed>".to_owned(), |document| display_path(&document.path)),
@@ -479,14 +687,14 @@ fn print_outcomes(outcomes: &[FixOut], args: &FixArgs) {
     }
 }
 
-fn rules(engine: &oh_my_lint_lib::engine::Engine, args: RulesArgs) -> oh_my_lint_lib::error::Result<u8> {
-    let rules: Vec<RuleOut> = engine
-        .rules()
-        .map(|rule| {
-            let codes = rule.codes();
-            RuleOut { id: rule.id(), description: rule.description(), codes: (!codes.is_empty()).then_some(codes) }
-        })
-        .collect();
+fn rules(args: RulesArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    let (sql_id, sql_description, sql_codes) = oh_my_lint_lib::sql::rule_metadata();
+    let mut rules = vec![RuleOut { id: sql_id, description: sql_description, codes: Some(sql_codes) }];
+    rules.extend(
+        oh_my_lint_lib::sh::rule_families()
+            .iter()
+            .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
+    );
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rules).map_err(json_error)?);
     } else {
@@ -500,40 +708,72 @@ fn rules(engine: &oh_my_lint_lib::engine::Engine, args: RulesArgs) -> oh_my_lint
     Ok(0)
 }
 
-fn explain(engine: &oh_my_lint_lib::engine::Engine, args: ExplainArgs) -> oh_my_lint_lib::error::Result<u8> {
-    if let Some(rule) = engine.rules().find(|rule| rule.id() == args.rule) {
-        println!("{}", rule.id());
-        println!("{}", rule.description());
+fn explain(args: ExplainArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    let (sql_id, sql_description, sql_codes) = oh_my_lint_lib::sql::rule_metadata();
+    if args.rule == sql_id {
+        println!("{sql_id}");
+        println!("{sql_description}");
         return Ok(0);
     }
-    let Some(doc) = engine.rules().flat_map(|rule| rule.codes()).find(|doc| doc.code == args.rule) else {
-        return Err(oh_my_lint_lib::error::Error::Rejected(format!("unknown rule: {}", args.rule)));
-    };
+    if let Some(doc) = sql_codes.iter().find(|doc| doc.code == args.rule) {
+        print_rule_doc(doc);
+        return Ok(0);
+    }
+    if let Some(family) = oh_my_lint_lib::sh::rule_families().iter().find(|family| family.id == args.rule) {
+        println!("{}", family.id);
+        println!("{}", family.description);
+        return Ok(0);
+    }
+    if let Some(doc) = oh_my_lint_lib::sh::rule_families().iter().flat_map(|family| family.codes).find(|doc| doc.code == args.rule) {
+        print_rule_doc(doc);
+        return Ok(0);
+    }
+    Err(oh_my_lint_lib::core::error::Error::Rejected(format!("unknown rule: {}", args.rule)))
+}
+
+fn print_rule_doc(doc: &oh_my_lint_lib::core::model::RuleDoc) {
     println!("{}\n{}", doc.code, doc.description);
     println!("Applies to: {}\nWhen: {}\nLayout: {}\nRationale: {}", doc.applies_to, doc.when, doc.layout, doc.rationale);
     println!("\nBefore:\n{}\n\nAfter:\n{}", doc.before, doc.after);
-    Ok(0)
 }
 
-fn load_paths(paths: &[std::path::PathBuf]) -> oh_my_lint_lib::error::Result<Vec<oh_my_lint_lib::source::Document>> {
+fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
+    use oh_my_lint_lib::sh::Dialect;
+
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(".bashrc" | ".bash_profile") => Some(SourceKind::Shell(Some(Dialect::Bash))),
+        Some(".zshrc" | ".zprofile") => Some(SourceKind::Shell(Some(Dialect::Zsh))),
+        _ => match path.extension().and_then(|extension| extension.to_str()) {
+            Some("sql") => Some(SourceKind::Sql),
+            Some("sh") => Some(SourceKind::Shell(None)),
+            _ => None,
+        },
+    }
+}
+
+fn require_source_kind(path: &std::path::Path) -> oh_my_lint_lib::core::error::Result<SourceKind> {
+    source_kind(path).ok_or_else(|| oh_my_lint_lib::core::error::Error::Unsupported(format!("unsupported source file: {}", path.display())))
+}
+
+fn load_paths(paths: &[std::path::PathBuf]) -> oh_my_lint_lib::core::error::Result<Vec<InputDocument>> {
     let mut documents = Vec::new();
     for path in paths {
         if path.is_dir() {
             collect_directory(path, &mut documents)?;
         } else if path.is_file() {
-            let document = oh_my_lint_lib::source::Document::load(path)?;
-            if !document.blocks.is_empty() {
-                documents.push(document);
+            let input = InputDocument::load(path, require_source_kind(path)?)?;
+            if !input.document.blocks.is_empty() {
+                documents.push(input);
             }
         } else {
-            return Err(oh_my_lint_lib::error::Error::Rejected(format!("path not found: {}", path.display())));
+            return Err(oh_my_lint_lib::core::error::Error::Rejected(format!("path not found: {}", path.display())));
         }
     }
-    documents.sort_by(|left, right| left.path.cmp(&right.path));
+    documents.sort_by(|left, right| left.document.path.cmp(&right.document.path));
     Ok(documents)
 }
 
-fn collect_directory(directory: &std::path::Path, documents: &mut Vec<oh_my_lint_lib::source::Document>) -> oh_my_lint_lib::error::Result<()> {
+fn collect_directory(directory: &std::path::Path, documents: &mut Vec<InputDocument>) -> oh_my_lint_lib::core::error::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
@@ -548,30 +788,40 @@ fn collect_directory(directory: &std::path::Path, documents: &mut Vec<oh_my_lint
             collect_directory(&path, documents)?;
             continue;
         }
-        let extension = path.extension().and_then(|extension| extension.to_str());
-        if !matches!(extension, Some("sql" | "py")) {
-            continue;
-        }
-        let document = oh_my_lint_lib::source::Document::load(&path)?;
-        if !document.blocks.is_empty() {
-            documents.push(document);
+        if let Some(kind) = source_kind(&path)
+            && path.is_file()
+        {
+            let input = InputDocument::load(&path, kind)?;
+            if !input.document.blocks.is_empty() {
+                documents.push(input);
+            }
         }
     }
     Ok(())
 }
 
-fn stdin_path(args: &FixArgs) -> oh_my_lint_lib::error::Result<std::path::PathBuf> {
-    if let Some(path) = &args.stdin_filename {
-        return Ok(path.clone());
-    }
-    match args.lang.as_deref() {
-        Some("sql") => Ok(std::path::PathBuf::from("stdin.sql")),
-        Some(other) => Err(oh_my_lint_lib::error::Error::Unsupported(format!("unsupported language: {other}"))),
-        None => Err(oh_my_lint_lib::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql".to_owned())),
-    }
+fn stdin_input(filename: Option<&std::path::Path>, lang: Option<&str>) -> oh_my_lint_lib::core::error::Result<(std::path::PathBuf, SourceKind)> {
+    use oh_my_lint_lib::sh::Dialect;
+
+    let kind = match lang {
+        Some("sql") => SourceKind::Sql,
+        Some("bash") => SourceKind::Shell(Some(Dialect::Bash)),
+        Some("zsh") => SourceKind::Shell(Some(Dialect::Zsh)),
+        Some("sh" | "shell") => SourceKind::Shell(None),
+        Some(other) => return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("unsupported language: {other}"))),
+        None => {
+            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|bash|zsh".to_owned()))?;
+            return Ok((path.to_path_buf(), require_source_kind(path)?));
+        }
+    };
+    let path = filename.map(std::path::Path::to_path_buf).unwrap_or_else(|| match kind {
+        SourceKind::Sql => std::path::PathBuf::from("stdin.sql"),
+        SourceKind::Shell(_) => std::path::PathBuf::from("stdin.sh"),
+    });
+    Ok((path, kind))
 }
 
-fn write_atomic(path: &std::path::Path, text: &str) -> oh_my_lint_lib::error::Result<()> {
+fn write_atomic(path: &std::path::Path, text: &str) -> oh_my_lint_lib::core::error::Result<()> {
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let file_name = path.file_name().map_or_else(|| "stdin".into(), |name| name.to_string_lossy());
     let temporary = parent.join(format!(".{file_name}.oh-my-lint.tmp"));
@@ -584,17 +834,48 @@ fn write_atomic(path: &std::path::Path, text: &str) -> oh_my_lint_lib::error::Re
     Ok(())
 }
 
+fn write_shell_atomic(path: &std::path::Path, text: &str) -> oh_my_lint_lib::core::error::Result<()> {
+    use std::io::Write as _;
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        return Err(oh_my_lint_lib::core::error::Error::Rejected(format!(
+            "{}: refusing to replace a non-regular shell file",
+            path.display()
+        )));
+    }
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().expect("regular file name"));
+    name.push(format!(".{}.oh-my-lint.tmp", std::process::id()));
+    let temporary = path.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temporary)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(metadata.permissions())?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(Into::into)
+}
+
 fn display_path(path: &std::path::Path) -> String {
     path.strip_prefix(std::env::current_dir().unwrap_or_default()).unwrap_or(path).display().to_string()
 }
 
-fn severity_name(severity: oh_my_lint_lib::model::Severity) -> &'static str {
+fn severity_name(severity: oh_my_lint_lib::core::model::Severity) -> &'static str {
     match severity {
-        oh_my_lint_lib::model::Severity::Error => "error",
-        oh_my_lint_lib::model::Severity::Warning => "warning",
+        oh_my_lint_lib::core::model::Severity::Error => "error",
+        oh_my_lint_lib::core::model::Severity::Warning => "warning",
     }
 }
 
-fn json_error(error: serde_json::Error) -> oh_my_lint_lib::error::Error {
-    oh_my_lint_lib::error::Error::Unsupported(format!("json: {error}"))
+fn json_error(error: serde_json::Error) -> oh_my_lint_lib::core::error::Error {
+    oh_my_lint_lib::core::error::Error::Unsupported(format!("json: {error}"))
 }

@@ -4,7 +4,7 @@
 
 按项目规则检查 SQL 与 Shell, 并提供局部修复的命令行工具; `check` 报告问题, `fix` 只修复受影响的语法块, `fmt --stdin` 格式化整段文本但不写回文件;
 
-SQL 用 `--dialect postgres|mysql|duckdb|hive` 选择方言, 默认 `postgres`; Shell 支持 Bash 与 Zsh;
+`--dialect` 为 SQL 选择 `postgres`, `mysql`, `duckdb` 或 `hive`, 为 Shell 选择 `bash` 或 `zsh`
 
 ## usage
 
@@ -22,13 +22,20 @@ oh-my-lint rules
 oh-my-lint explain sql-break
 ```
 
-标准输入用 `--lang sql|sh|bash|zsh` 指定语言:
+标准输入用 `--lang sql|sh` 指定语言
 
 ```sh
 oh-my-lint check --stdin --lang sql < query.sql
 oh-my-lint fix --stdin --lang sql < query.sql > fixed.sql
-oh-my-lint fmt --stdin --lang bash < script/run.sh
+oh-my-lint fmt --stdin --lang sh --dialect bash < script/run.sh
 ```
+
+- 省略 `--lang` 时, 从 `--stdin-filename` 推断语言
+- 显式指定 `--lang` 时, 文件名用于诊断
+- SQL 默认用 `postgres`
+- Shell 按启动文件名或 shebang 推断方言, 无提示时用 Bash
+- 显式 Shell 方言优先于文件名提示, 与 shebang 冲突时报告 `dialect conflict` 并退出 `2`
+- `--dialect` 只作用于对应语言的输入, 有源码输入但没有匹配语言时退出 `2`
 
 `fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; skipped 或 remaining 非空仍为 `1`, 解析, I/O 或外部工具错误仍为 `2`; `fmt --stdin` 只输出格式化文本;
 

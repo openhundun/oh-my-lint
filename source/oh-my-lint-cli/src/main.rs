@@ -24,7 +24,12 @@ enum Command {
     Fmt(FmtArgs),
 }
 
-/// SQL dialect to parse.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum LanguageArg {
+    Sql,
+    Sh,
+}
+
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum DialectArg {
     Postgres,
@@ -32,17 +37,8 @@ enum DialectArg {
     #[value(name = "duckdb")]
     DuckDb,
     Hive,
-}
-
-impl From<DialectArg> for oh_my_lint_lib::sql::Dialect {
-    fn from(value: DialectArg) -> Self {
-        match value {
-            DialectArg::Postgres => Self::Postgres,
-            DialectArg::Mysql => Self::Mysql,
-            DialectArg::DuckDb => Self::DuckDb,
-            DialectArg::Hive => Self::Hive,
-        }
-    }
+    Bash,
+    Zsh,
 }
 
 #[derive(clap::Args)]
@@ -55,12 +51,12 @@ struct CheckArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, bash, zsh); sh uses the shebang or defaults to Bash.
-    #[arg(long, requires = "stdin")]
-    lang: Option<String>,
-    /// SQL dialect to parse.
-    #[arg(long, value_enum, default_value = "postgres")]
-    dialect: DialectArg,
+    /// Stdin language.
+    #[arg(long, value_enum, requires = "stdin")]
+    lang: Option<LanguageArg>,
+    /// Dialect for inputs of the matching language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
+    #[arg(long, value_enum)]
+    dialect: Option<DialectArg>,
     /// Output JSON.
     #[arg(long)]
     json: bool,
@@ -77,9 +73,9 @@ struct FixArgs {
     /// Files or directories to fix. Defaults to the current directory.
     #[arg(default_value = ".")]
     paths: Vec<std::path::PathBuf>,
-    /// SQL dialect to parse.
-    #[arg(long, value_enum, default_value = "postgres")]
-    dialect: DialectArg,
+    /// Dialect for inputs of the matching language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
+    #[arg(long, value_enum)]
+    dialect: Option<DialectArg>,
     /// Fix a single file, optionally limited by --range.
     #[arg(long, conflicts_with = "stdin")]
     file: Option<std::path::PathBuf>,
@@ -92,9 +88,9 @@ struct FixArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long)]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, bash, zsh); sh uses the shebang or defaults to Bash.
-    #[arg(long)]
-    lang: Option<String>,
+    /// Stdin language.
+    #[arg(long, value_enum, requires = "stdin")]
+    lang: Option<LanguageArg>,
     /// Preview fixes without writing files; exit with status 1 if changes are needed.
     #[arg(long, conflicts_with = "write")]
     dry_run: bool,
@@ -120,12 +116,12 @@ struct FmtArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, bash, zsh); sh uses the shebang or defaults to Bash.
-    #[arg(long, requires = "stdin")]
-    lang: Option<String>,
-    /// SQL dialect to format.
-    #[arg(long, value_enum, default_value = "postgres")]
-    dialect: DialectArg,
+    /// Stdin language.
+    #[arg(long, value_enum, requires = "stdin")]
+    lang: Option<LanguageArg>,
+    /// Dialect for the selected language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
+    #[arg(long, value_enum)]
+    dialect: Option<DialectArg>,
 }
 
 #[derive(clap::Args)]
@@ -143,16 +139,47 @@ struct ExplainArgs {
 
 #[derive(Clone, Copy)]
 enum SourceKind {
-    Sql,
+    Sql(oh_my_lint_lib::sql::Dialect),
     Shell(Option<oh_my_lint_lib::sh::Dialect>),
+}
+
+impl From<DialectArg> for SourceKind {
+    fn from(value: DialectArg) -> Self {
+        use oh_my_lint_lib::{sh, sql};
+
+        match value {
+            DialectArg::Postgres => Self::Sql(sql::Dialect::Postgres),
+            DialectArg::Mysql => Self::Sql(sql::Dialect::Mysql),
+            DialectArg::DuckDb => Self::Sql(sql::Dialect::DuckDb),
+            DialectArg::Hive => Self::Sql(sql::Dialect::Hive),
+            DialectArg::Bash => Self::Shell(Some(sh::Dialect::Bash)),
+            DialectArg::Zsh => Self::Shell(Some(sh::Dialect::Zsh)),
+        }
+    }
 }
 
 impl SourceKind {
     fn language(self) -> oh_my_lint_lib::core::model::Language {
         match self {
-            Self::Sql => oh_my_lint_lib::core::model::Language::Sql,
+            Self::Sql(_) => oh_my_lint_lib::core::model::Language::Sql,
             Self::Shell(_) => oh_my_lint_lib::core::model::Language::Shell,
         }
+    }
+
+    fn with_dialect(self, dialect: Option<DialectArg>) -> oh_my_lint_lib::core::error::Result<Self> {
+        match dialect.map(Self::from) {
+            Some(dialect) if self.language() != dialect.language() => Err(dialect.dialect_language_error()),
+            Some(dialect) => Ok(dialect),
+            None => Ok(self),
+        }
+    }
+
+    fn dialect_language_error(self) -> oh_my_lint_lib::core::error::Error {
+        let language = match self {
+            Self::Sql(_) => "sql",
+            Self::Shell(_) => "sh",
+        };
+        oh_my_lint_lib::core::error::Error::Rejected(format!("--dialect requires at least one {language} input"))
     }
 }
 
@@ -249,11 +276,11 @@ fn run(cli: Cli) -> oh_my_lint_lib::core::error::Result<u8> {
 }
 
 fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
-    let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang.as_deref())?;
+    let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang, args.dialect)?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let formatted = match kind {
-        SourceKind::Sql => oh_my_lint_lib::sql::format_with(&text, args.dialect.into())?,
+        SourceKind::Sql(dialect) => oh_my_lint_lib::sql::format_with(&text, dialect)?,
         SourceKind::Shell(dialect) => oh_my_lint_lib::sh::format(&path, &text, dialect)?,
     };
     write_stdout(&formatted)?;
@@ -269,15 +296,15 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         if !args.paths.is_empty() {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--stdin cannot be combined with paths".to_owned()));
         }
-        let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang.as_deref())?;
+        let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang, args.dialect)?;
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
         let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
         vec![InputDocument { document, kind }]
     } else if args.paths.is_empty() {
-        load_paths(&[std::path::PathBuf::from(".")])?
+        load_paths(&[std::path::PathBuf::from(".")], args.dialect)?
     } else {
-        load_paths(&args.paths)?
+        load_paths(&args.paths, args.dialect)?
     };
     let mut findings = Vec::new();
     let mut blocks = 0usize;
@@ -285,8 +312,8 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     for InputDocument { document, kind } in &documents {
         blocks += document.blocks.len();
         match *kind {
-            SourceKind::Sql => {
-                let engine = engine.get_or_insert_with(|| sql_engine(args.dialect.into()));
+            SourceKind::Sql(dialect) => {
+                let engine = engine.get_or_insert_with(|| sql_engine(dialect));
                 findings.extend(engine.check(document).into_iter().map(|located| located_output(document, located)));
             }
             SourceKind::Shell(dialect) => {
@@ -359,15 +386,16 @@ fn fix(args: FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
 fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     use std::io::Write as _;
 
-    let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang.as_deref())?;
+    let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang, args.dialect)?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
-    if let SourceKind::Shell(dialect) = kind {
-        return emit_shell_fix(&document, dialect, args, true);
-    }
+    let dialect = match kind {
+        SourceKind::Shell(dialect) => return emit_shell_fix(&document, dialect, args, true),
+        SourceKind::Sql(dialect) => dialect,
+    };
     let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
-    let fixes = sql_engine(args.dialect.into()).apply(&document, range, args.unsafe_fixes);
+    let fixes = sql_engine(dialect).apply(&document, range, args.unsafe_fixes);
     if args.json || args.diff {
         return emit_fixes(&document, fixes, args, false, true);
     }
@@ -394,30 +422,31 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
 }
 
 fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
-    let kind = require_source_kind(file)?;
+    let kind = require_source_kind(file)?.with_dialect(args.dialect)?;
     let document = oh_my_lint_lib::core::source::Document::load(file, kind.language())?;
-    if let SourceKind::Shell(dialect) = kind {
-        return emit_shell_fix(&document, dialect, args, false);
-    }
+    let dialect = match kind {
+        SourceKind::Shell(dialect) => return emit_shell_fix(&document, dialect, args, false),
+        SourceKind::Sql(dialect) => dialect,
+    };
     let snippet = range.is_some();
     let range = range.map(|spec| document.parse_range(spec)).transpose()?;
-    let fixes = sql_engine(args.dialect.into()).apply(&document, range, args.unsafe_fixes);
+    let fixes = sql_engine(dialect).apply(&document, range, args.unsafe_fixes);
     emit_fixes(&document, fixes, args, args.write, snippet)
 }
 
 fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
-    let documents = load_paths(&args.paths)?;
+    let documents = load_paths(&args.paths, args.dialect)?;
     let shell_previews: oh_my_lint_lib::core::error::Result<Vec<_>> = documents
         .iter()
         .map(|InputDocument { document, kind }| match *kind {
-            SourceKind::Sql => Ok(None),
+            SourceKind::Sql(_) => Ok(None),
             SourceKind::Shell(dialect) => shell_fix_out(document, dialect),
         })
         .collect();
     let mut outcomes = Vec::new();
     let mut engine = None;
     for (InputDocument { document, kind }, preview) in documents.iter().zip(shell_previews?) {
-        if matches!(kind, SourceKind::Shell(_)) {
+        let SourceKind::Sql(dialect) = *kind else {
             if let Some(mut outcome) = preview {
                 if args.write && !outcome.applied.is_empty() {
                     write_shell_atomic(&document.path, &outcome.fixed_text)?;
@@ -429,8 +458,8 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
                 outcomes.push(outcome);
             }
             continue;
-        }
-        let engine = engine.get_or_insert_with(|| sql_engine(args.dialect.into()));
+        };
+        let engine = engine.get_or_insert_with(|| sql_engine(dialect));
         let mut fixes = engine.apply(document, None, args.unsafe_fixes);
         if args.write {
             if fixes.is_empty() {
@@ -744,7 +773,7 @@ fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
         Some(".bashrc" | ".bash_profile") => Some(SourceKind::Shell(Some(Dialect::Bash))),
         Some(".zshrc" | ".zprofile") => Some(SourceKind::Shell(Some(Dialect::Zsh))),
         _ => match path.extension().and_then(|extension| extension.to_str()) {
-            Some("sql") => Some(SourceKind::Sql),
+            Some("sql") => Some(SourceKind::Sql(oh_my_lint_lib::sql::Dialect::default())),
             Some("sh") => Some(SourceKind::Shell(None)),
             _ => None,
         },
@@ -755,25 +784,47 @@ fn require_source_kind(path: &std::path::Path) -> oh_my_lint_lib::core::error::R
     source_kind(path).ok_or_else(|| oh_my_lint_lib::core::error::Error::Unsupported(format!("unsupported source file: {}", path.display())))
 }
 
-fn load_paths(paths: &[std::path::PathBuf]) -> oh_my_lint_lib::core::error::Result<Vec<InputDocument>> {
+fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>) -> oh_my_lint_lib::core::error::Result<Vec<InputDocument>> {
+    let dialect = dialect.map(SourceKind::from);
     let mut documents = Vec::new();
+    let mut saw_source = false;
+    let mut matched_dialect = false;
+    let mut load = |path: &std::path::Path, kind: SourceKind| {
+        saw_source = true;
+        let kind = if let Some(dialect) = dialect
+            && kind.language() == dialect.language()
+        {
+            matched_dialect = true;
+            dialect
+        } else {
+            kind
+        };
+        let input = InputDocument::load(path, kind)?;
+        if !input.document.blocks.is_empty() {
+            documents.push(input);
+        }
+        Ok(())
+    };
     for path in paths {
         if path.is_dir() {
-            collect_directory(path, &mut documents)?;
+            collect_directory(path, &mut load)?;
         } else if path.is_file() {
-            let input = InputDocument::load(path, require_source_kind(path)?)?;
-            if !input.document.blocks.is_empty() {
-                documents.push(input);
-            }
+            load(path, require_source_kind(path)?)?;
         } else {
             return Err(oh_my_lint_lib::core::error::Error::Rejected(format!("path not found: {}", path.display())));
         }
+    }
+    if let Some(dialect) = dialect
+        && saw_source
+        && !matched_dialect
+    {
+        return Err(dialect.dialect_language_error());
     }
     documents.sort_by(|left, right| left.document.path.cmp(&right.document.path));
     Ok(documents)
 }
 
-fn collect_directory(directory: &std::path::Path, documents: &mut Vec<InputDocument>) -> oh_my_lint_lib::core::error::Result<()> {
+fn collect_directory(directory: &std::path::Path, load: &mut impl FnMut(&std::path::Path, SourceKind) -> oh_my_lint_lib::core::error::Result<()>) -> oh_my_lint_lib::core::error::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
@@ -785,37 +836,30 @@ fn collect_directory(directory: &std::path::Path, documents: &mut Vec<InputDocum
             if SKIP_DIRECTORIES.iter().any(|skip| name.to_string_lossy() == *skip) {
                 continue;
             }
-            collect_directory(&path, documents)?;
+            collect_directory(&path, load)?;
             continue;
         }
         if let Some(kind) = source_kind(&path)
             && path.is_file()
         {
-            let input = InputDocument::load(&path, kind)?;
-            if !input.document.blocks.is_empty() {
-                documents.push(input);
-            }
+            load(&path, kind)?;
         }
     }
     Ok(())
 }
 
-fn stdin_input(filename: Option<&std::path::Path>, lang: Option<&str>) -> oh_my_lint_lib::core::error::Result<(std::path::PathBuf, SourceKind)> {
-    use oh_my_lint_lib::sh::Dialect;
-
+fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, dialect: Option<DialectArg>) -> oh_my_lint_lib::core::error::Result<(std::path::PathBuf, SourceKind)> {
     let kind = match lang {
-        Some("sql") => SourceKind::Sql,
-        Some("bash") => SourceKind::Shell(Some(Dialect::Bash)),
-        Some("zsh") => SourceKind::Shell(Some(Dialect::Zsh)),
-        Some("sh" | "shell") => SourceKind::Shell(None),
-        Some(other) => return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("unsupported language: {other}"))),
+        Some(LanguageArg::Sql) => SourceKind::Sql(oh_my_lint_lib::sql::Dialect::default()),
+        Some(LanguageArg::Sh) => SourceKind::Shell(None),
         None => {
-            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|bash|zsh".to_owned()))?;
-            return Ok((path.to_path_buf(), require_source_kind(path)?));
+            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh".to_owned()))?;
+            require_source_kind(path)?
         }
     };
+    let kind = kind.with_dialect(dialect)?;
     let path = filename.map(std::path::Path::to_path_buf).unwrap_or_else(|| match kind {
-        SourceKind::Sql => std::path::PathBuf::from("stdin.sql"),
+        SourceKind::Sql(_) => std::path::PathBuf::from("stdin.sql"),
         SourceKind::Shell(_) => std::path::PathBuf::from("stdin.sh"),
     });
     Ok((path, kind))

@@ -1,9 +1,10 @@
 {
   "version": 1,
-  "scope": "Declarative SQL only: DDL excluding programmable objects, DML, and DQL. Programmable objects, procedural extensions, session/permission/maintenance utilities, and non-SQL meta commands are excluded from the managed corpus.",
+  "scope": "Declarative SQL only: DDL excluding programmable objects, DML, and DQL. Programmable objects, procedural extensions, session/permission/maintenance utilities, and non-SQL meta commands are excluded from the managed corpus. Shell corpus is separate: Homebrew/install installer scripts in Bash.",
   "sources": [
     {
       "id": "sqlfluff-postgres",
+      "language": "sql",
       "dialect": "postgres",
       "target": "public/sqlfluff/postgres",
       "vendored": true,
@@ -171,6 +172,7 @@
     },
     {
       "id": "tpcds",
+      "language": "sql",
       "dialect": "postgres",
       "target": "public/tpcds",
       "vendored": true,
@@ -287,6 +289,7 @@
     },
     {
       "id": "tpch",
+      "language": "sql",
       "dialect": "postgres",
       "target": "public/tpch",
       "vendored": true,
@@ -303,6 +306,7 @@
     },
     {
       "id": "postgres-regress",
+      "language": "sql",
       "dialect": "postgres",
       "target": "public/postgres-regress/sql",
       "vendored": false,
@@ -320,6 +324,28 @@
         "url": "https://www.postgresql.org/about/licence/"
       },
       "files": ["create_table.sql", "create_table_like.sql", "inherit.sql", "constraints.sql", "create_index.sql", "create_view.sql", "matview.sql", "sequence.sql", "create_schema.sql", "create_type.sql", "domain.sql", "alter_table.sql", "alter_column_type.sql", "comments.sql", "create_role.sql", "rowsecurity.sql", "generated.sql", "identity.sql", "create_index_spgist.sql", "index_including.sql", "index_including_gist.sql", "collate.sql", "foreign_data.sql", "publication.sql", "subscription.sql", "tablespace.sql", "tsearch.sql", "tsdicts.sql", "insert.sql", "select_into.sql"]
+    },
+    {
+      "id": "homebrew-install",
+      "language": "sh",
+      "dialect": "bash",
+      "target": "public/homebrew",
+      "vendored": true,
+      "upstream": {
+        "repository": "Homebrew/install",
+        "ref": "6096e4c85b4908be92dafd6e9a49633622a0003e",
+        "path": ".",
+        "url": "https://github.com/Homebrew/install/tree/6096e4c85b4908be92dafd6e9a49633622a0003e",
+        "rawBase": "https://raw.githubusercontent.com/Homebrew/install/6096e4c85b4908be92dafd6e9a49633622a0003e",
+        "fileUrlTemplate": "{rawBase}/{file}"
+      },
+      "license": {
+        "name": "BSD-2-Clause",
+        "url": "https://github.com/Homebrew/install/blob/6096e4c85b4908be92dafd6e9a49633622a0003e/LICENSE.txt",
+        "file": "public/homebrew/LICENSE.txt"
+      },
+      "note": "install.sh and uninstall.sh use project formatting: shfmt 3.15.0 -ln bash -i 4 -sr; LICENSE.txt is byte-identical to upstream.",
+      "files": ["install.sh", "uninstall.sh"]
     }
   ]
 }

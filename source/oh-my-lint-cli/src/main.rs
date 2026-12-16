@@ -1,4 +1,4 @@
-//! SQL 与 Shell 的检查, 局部修复和规则查询入口;
+//! SQL, Shell 与 Python 的检查, 局部修复和规则查询入口;
 
 const SKIP_DIRECTORIES: &[&str] = &[".git", ".venv", "__pycache__", ".ruff_cache", "build", "dist", "node_modules", "target"];
 
@@ -12,7 +12,7 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check SQL and Shell sources in files or directories.
+    /// Check SQL, Shell, and Python sources in files or directories.
     Check(CheckArgs),
     /// Fix SQL blocks and safe Shell function headers. File inputs default to a dry run.
     Fix(FixArgs),
@@ -20,7 +20,7 @@ enum Command {
     Rules(RulesArgs),
     /// Show documentation for a rule family or rule ID.
     Explain(ExplainArgs),
-    /// Format SQL or Shell source text read from standard input.
+    /// Format SQL, Shell, or Python source text read from standard input.
     Fmt(FmtArgs),
 }
 
@@ -28,6 +28,7 @@ enum Command {
 enum LanguageArg {
     Sql,
     Sh,
+    Py,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -51,7 +52,7 @@ struct CheckArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language.
+    /// Stdin language (sql, sh, py).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Dialect for inputs of the matching language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
@@ -88,7 +89,7 @@ struct FixArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long)]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language.
+    /// Stdin language (sql, sh, py).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Preview fixes without writing files; exit with status 1 if changes are needed.
@@ -116,7 +117,7 @@ struct FmtArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language.
+    /// Stdin language (sql, sh, py).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Dialect for the selected language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
@@ -141,6 +142,7 @@ struct ExplainArgs {
 enum SourceKind {
     Sql(oh_my_lint_lib::sql::Dialect),
     Shell(Option<oh_my_lint_lib::sh::Dialect>),
+    Python,
 }
 
 impl From<DialectArg> for SourceKind {
@@ -163,14 +165,22 @@ impl SourceKind {
         match self {
             Self::Sql(_) => oh_my_lint_lib::core::model::Language::Sql,
             Self::Shell(_) => oh_my_lint_lib::core::model::Language::Shell,
+            Self::Python => oh_my_lint_lib::core::model::Language::Python,
         }
     }
 
     fn with_dialect(self, dialect: Option<DialectArg>) -> oh_my_lint_lib::core::error::Result<Self> {
-        match dialect.map(Self::from) {
-            Some(dialect) if self.language() != dialect.language() => Err(dialect.dialect_language_error()),
-            Some(dialect) => Ok(dialect),
-            None => Ok(self),
+        let Some(dialect) = dialect else {
+            return Ok(self);
+        };
+        if matches!(self, Self::Python) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for python inputs".to_owned()));
+        }
+        let dialect = Self::from(dialect);
+        if self.language() != dialect.language() {
+            Err(dialect.dialect_language_error())
+        } else {
+            Ok(dialect)
         }
     }
 
@@ -178,6 +188,7 @@ impl SourceKind {
         let language = match self {
             Self::Sql(_) => "sql",
             Self::Shell(_) => "sh",
+            Self::Python => "python",
         };
         oh_my_lint_lib::core::error::Error::Rejected(format!("--dialect requires at least one {language} input"))
     }
@@ -282,6 +293,7 @@ fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let formatted = match kind {
         SourceKind::Sql(dialect) => oh_my_lint_lib::sql::format_with(&text, dialect)?,
         SourceKind::Shell(dialect) => oh_my_lint_lib::sh::format(&path, &text, dialect)?,
+        SourceKind::Python => oh_my_lint_lib::py::format(&path, &text)?,
     };
     write_stdout(&formatted)?;
     Ok(0)
@@ -318,6 +330,10 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             }
             SourceKind::Shell(dialect) => {
                 let analysis = oh_my_lint_lib::sh::analyze(&document.path, &document.text, dialect)?;
+                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
+            }
+            SourceKind::Python => {
+                let analysis = oh_my_lint_lib::py::analyze(&document.path, &document.text)?;
                 findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
             }
         }
@@ -392,6 +408,7 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
     let dialect = match kind {
         SourceKind::Shell(dialect) => return emit_shell_fix(&document, dialect, args, true),
+        SourceKind::Python => return emit_python_fix(&document, args, true),
         SourceKind::Sql(dialect) => dialect,
     };
     let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
@@ -426,6 +443,7 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
     let document = oh_my_lint_lib::core::source::Document::load(file, kind.language())?;
     let dialect = match kind {
         SourceKind::Shell(dialect) => return emit_shell_fix(&document, dialect, args, false),
+        SourceKind::Python => return emit_python_fix(&document, args, false),
         SourceKind::Sql(dialect) => dialect,
     };
     let snippet = range.is_some();
@@ -436,28 +454,37 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
 
 fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let documents = load_paths(&args.paths, args.dialect)?;
-    let shell_previews: oh_my_lint_lib::core::error::Result<Vec<_>> = documents
+    let previews: oh_my_lint_lib::core::error::Result<Vec<_>> = documents
         .iter()
         .map(|InputDocument { document, kind }| match *kind {
             SourceKind::Sql(_) => Ok(None),
             SourceKind::Shell(dialect) => shell_fix_out(document, dialect),
+            SourceKind::Python => python_fix_out(document),
         })
         .collect();
     let mut outcomes = Vec::new();
     let mut engine = None;
-    for (InputDocument { document, kind }, preview) in documents.iter().zip(shell_previews?) {
-        let SourceKind::Sql(dialect) = *kind else {
-            if let Some(mut outcome) = preview {
-                if args.write && !outcome.applied.is_empty() {
-                    write_shell_atomic(&document.path, &outcome.fixed_text)?;
-                    outcome.written = true;
+    for (InputDocument { document, kind }, preview) in documents.iter().zip(previews?) {
+        let dialect = match *kind {
+            SourceKind::Sql(dialect) => dialect,
+            SourceKind::Shell(_) | SourceKind::Python => {
+                if let Some(mut outcome) = preview {
+                    if args.write && !outcome.applied.is_empty() {
+                        let language = match *kind {
+                            SourceKind::Shell(_) => "shell",
+                            SourceKind::Python => "python",
+                            SourceKind::Sql(_) => unreachable!(),
+                        };
+                        write_source_atomic(&document.path, &outcome.fixed_text, language)?;
+                        outcome.written = true;
+                    }
+                    if !args.json {
+                        print_shell_findings(&outcome.remaining);
+                    }
+                    outcomes.push(outcome);
                 }
-                if !args.json {
-                    print_shell_findings(&outcome.remaining);
-                }
-                outcomes.push(outcome);
+                continue;
             }
-            continue;
         };
         let engine = engine.get_or_insert_with(|| sql_engine(dialect));
         let mut fixes = engine.apply(document, None, args.unsafe_fixes);
@@ -528,7 +555,7 @@ fn emit_shell_fix(document: &oh_my_lint_lib::core::source::Document, dialect: Op
         && args.write
         && !outcome.applied.is_empty()
     {
-        write_shell_atomic(&document.path, &outcome.fixed_text)?;
+        write_source_atomic(&document.path, &outcome.fixed_text, "shell")?;
         outcome.written = true;
     }
     let outputs = outcome.as_slice();
@@ -552,17 +579,32 @@ fn emit_shell_fix(document: &oh_my_lint_lib::core::source::Document, dialect: Op
 
 fn shell_fix_out(document: &oh_my_lint_lib::core::source::Document, dialect: Option<oh_my_lint_lib::sh::Dialect>) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
     let result = oh_my_lint_lib::sh::fix(&document.path, &document.text, dialect)?;
-    if result.applied.is_empty() && result.remaining.is_empty() {
-        return Ok(None);
+    Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
+}
+
+fn python_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
+    let result = oh_my_lint_lib::py::fix(&document.path, &document.text)?;
+    Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
+}
+
+fn whole_fix_out(
+    document: &oh_my_lint_lib::core::source::Document,
+    text: std::borrow::Cow<'_, str>,
+    applied: Vec<String>,
+    applied_codes: Vec<String>,
+    remaining: Vec<oh_my_lint_lib::core::engine::LocatedFinding>,
+) -> Option<FixOut> {
+    if applied.is_empty() && remaining.is_empty() {
+        return None;
     }
     let file = display_path(&document.path);
-    let patch = if result.applied.is_empty() {
+    let fixed_text = text.into_owned();
+    let patch = if applied.is_empty() {
         String::new()
     } else {
-        oh_my_lint_lib::core::diff::unified(&file, &document.text, &result.text)
+        oh_my_lint_lib::core::diff::unified(&file, &document.text, &fixed_text)
     };
-    let skipped = result
-        .remaining
+    let skipped = remaining
         .iter()
         .map(|located| located.finding.rule.as_str())
         .collect::<std::collections::BTreeSet<_>>()
@@ -571,22 +613,62 @@ fn shell_fix_out(document: &oh_my_lint_lib::core::source::Document, dialect: Opt
         .collect();
     let fixed = oh_my_lint_lib::core::source::Document {
         path: document.path.clone(),
-        text: result.text.into_owned(),
+        text: fixed_text.clone(),
         language: document.language,
         blocks: Vec::new(),
     };
-    let remaining = result.remaining.into_iter().map(|located| located_output(&fixed, located)).collect();
-    Ok(Some(FixOut {
+    let remaining = remaining.into_iter().map(|located| located_output(&fixed, located)).collect();
+    Some(FixOut {
         file,
         block_range: block_range(document, 0, document.text.len()),
-        fixed_text: fixed.text,
+        fixed_text,
         patch,
-        applied: result.applied,
-        applied_codes: result.applied_codes,
+        applied,
+        applied_codes,
         skipped,
         remaining,
         written: false,
-    }))
+    })
+}
+
+fn emit_python_fix(document: &oh_my_lint_lib::core::source::Document, args: &FixArgs, stdin: bool) -> oh_my_lint_lib::core::error::Result<u8> {
+    if args.range.is_some() {
+        return Err(oh_my_lint_lib::core::error::Error::Rejected("--range is not supported for python files; use a whole file".to_owned()));
+    }
+    let filter = stdin && !args.diff && !args.json;
+    let mut outcome = match python_fix_out(document) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if filter {
+                write_stdout(&document.text)?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some(outcome) = &mut outcome
+        && args.write
+        && !outcome.applied.is_empty()
+    {
+        write_source_atomic(&document.path, &outcome.fixed_text, "python")?;
+        outcome.written = true;
+    }
+    let outputs = outcome.as_slice();
+    if filter {
+        write_stdout(outcome.as_ref().map_or(document.text.as_str(), |outcome| outcome.fixed_text.as_str()))?;
+        for outcome in outputs {
+            print_applied_codes(&outcome.file, &outcome.block_range, &outcome.applied_codes);
+        }
+    } else {
+        print_outcomes(outputs, args);
+    }
+    if !args.json {
+        for outcome in outputs {
+            print_shell_findings(&outcome.remaining);
+        }
+    }
+    Ok(u8::from(outputs.iter().any(|outcome| {
+        !outcome.remaining.is_empty() || (!outcome.applied.is_empty() && !args.write && (!filter || args.dry_run))
+    })))
 }
 
 fn write_stdout(text: &str) -> std::io::Result<()> {
@@ -724,6 +806,11 @@ fn rules(args: RulesArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             .iter()
             .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
     );
+    rules.extend(
+        oh_my_lint_lib::py::rule_families()
+            .iter()
+            .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
+    );
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rules).map_err(json_error)?);
     } else {
@@ -757,6 +844,15 @@ fn explain(args: ExplainArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         print_rule_doc(doc);
         return Ok(0);
     }
+    if let Some(family) = oh_my_lint_lib::py::rule_families().iter().find(|family| family.id == args.rule) {
+        println!("{}", family.id);
+        println!("{}", family.description);
+        return Ok(0);
+    }
+    if let Some(doc) = oh_my_lint_lib::py::rule_families().iter().flat_map(|family| family.codes).find(|doc| doc.code == args.rule) {
+        print_rule_doc(doc);
+        return Ok(0);
+    }
     Err(oh_my_lint_lib::core::error::Error::Rejected(format!("unknown rule: {}", args.rule)))
 }
 
@@ -775,6 +871,7 @@ fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
         _ => match path.extension().and_then(|extension| extension.to_str()) {
             Some("sql") => Some(SourceKind::Sql(oh_my_lint_lib::sql::Dialect::default())),
             Some("sh") => Some(SourceKind::Shell(None)),
+            Some("py" | "pyi") => Some(SourceKind::Python),
             _ => None,
         },
     }
@@ -818,6 +915,9 @@ fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>) -> oh_m
         && saw_source
         && !matched_dialect
     {
+        if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Python)) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for python inputs".to_owned()));
+        }
         return Err(dialect.dialect_language_error());
     }
     documents.sort_by(|left, right| left.document.path.cmp(&right.document.path));
@@ -852,8 +952,9 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
     let kind = match lang {
         Some(LanguageArg::Sql) => SourceKind::Sql(oh_my_lint_lib::sql::Dialect::default()),
         Some(LanguageArg::Sh) => SourceKind::Shell(None),
+        Some(LanguageArg::Py) => SourceKind::Python,
         None => {
-            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh".to_owned()))?;
+            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|py".to_owned()))?;
             require_source_kind(path)?
         }
     };
@@ -861,6 +962,7 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
     let path = filename.map(std::path::Path::to_path_buf).unwrap_or_else(|| match kind {
         SourceKind::Sql(_) => std::path::PathBuf::from("stdin.sql"),
         SourceKind::Shell(_) => std::path::PathBuf::from("stdin.sh"),
+        SourceKind::Python => std::path::PathBuf::from("stdin.py"),
     });
     Ok((path, kind))
 }
@@ -878,12 +980,12 @@ fn write_atomic(path: &std::path::Path, text: &str) -> oh_my_lint_lib::core::err
     Ok(())
 }
 
-fn write_shell_atomic(path: &std::path::Path, text: &str) -> oh_my_lint_lib::core::error::Result<()> {
+fn write_source_atomic(path: &std::path::Path, text: &str, language: &str) -> oh_my_lint_lib::core::error::Result<()> {
     use std::io::Write as _;
     let metadata = path.symlink_metadata()?;
     if !metadata.is_file() {
         return Err(oh_my_lint_lib::core::error::Error::Rejected(format!(
-            "{}: refusing to replace a non-regular shell file",
+            "{}: refusing to replace a non-regular {language} file",
             path.display()
         )));
     }

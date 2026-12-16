@@ -1,4 +1,4 @@
-//! SQL 和 Shell 整文件作为一块; 语言由调用方显式给出, 路径不参与判定;
+//! SQL 与 Shell 整文件作为一块, Python 也按整文件分析; 语言由调用方显式给出, 路径不参与判定;
 
 /// 源文件与其中的源码块; 块区间使用文件字节坐标;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +90,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
     match language {
         crate::model::Language::Sql => sql_blocks(text),
         crate::model::Language::Shell => shell_blocks(text),
+        crate::model::Language::Python => python_blocks(text),
     }
 }
 
@@ -98,6 +99,14 @@ fn shell_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Shell,
+    }]
+}
+
+fn python_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Python,
     }]
 }
 
@@ -138,6 +147,16 @@ mod tests {
         assert_eq!(document.blocks[0].text, text);
         assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
         assert_eq!(document.blocks[0].language, Language::Shell);
+    }
+
+    #[test]
+    fn loads_python_files_as_one_exact_block() {
+        let text = "from __future__ import annotations\n\nx = 1\r\n";
+        let document = crate::source::Document::from_text(std::path::PathBuf::from("main.py"), text.to_owned(), Language::Python).expect("load");
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(document.blocks[0].text, text);
+        assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
+        assert_eq!(document.blocks[0].language, Language::Python);
     }
 
     #[test]

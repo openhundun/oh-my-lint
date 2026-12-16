@@ -1,4 +1,4 @@
-//! SQL 与 Shell 共用的模型, 诊断与引擎;
+//! 各语言共用的模型, 诊断与引擎;
 
 pub mod diff;
 pub mod engine;

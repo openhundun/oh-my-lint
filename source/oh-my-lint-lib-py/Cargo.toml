@@ -1,0 +1,10 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-py"
+version = { workspace = true }
+
+[dependencies]
+oh-my-lint-lib-core = { workspace = true }
+ruff_python_ast     = { workspace = true }
+ruff_python_parser  = { workspace = true }
+ruff_text_size      = { workspace = true }

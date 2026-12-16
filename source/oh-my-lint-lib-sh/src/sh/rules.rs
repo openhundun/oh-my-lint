@@ -1,11 +1,20 @@
 //! Shell 自有规则只分析实际语法节点, 不把字面数据当作程序;
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::{command, syntax};
 use oh_my_lint_lib_core::error::{Error, Result};
 use oh_my_lint_lib_core::model::{Finding, Fix, FixSafety, FixScope, RuleDoc, Severity, TextEdit};
 use oh_my_lint_lib_core::span::Span;
+
+const QUOTE_DATA: &str = "sh-quote-data";
+const VAR_REF: &str = "sh-var-ref";
+const ARRAY_REF: &str = "sh-array-ref";
+const SHORT_CIRCUIT_JUMP: &str = "sh-short-circuit-jump";
+const DECLARE_ASSIGN: &str = "sh-declare-assign";
+const ARRAY_FOLD: &str = "sh-array-fold";
 
 /// `rules` 与 `explain` 共享的规则说明;
 pub struct RuleFamily {
@@ -109,6 +118,36 @@ static STRUCTURE_CODES: &[RuleDoc] = &[
         after: "readonly A=\"a\"\nreadonly B=\"b\"",
     },
     RuleDoc {
+        code: ARRAY_FOLD,
+        description: "Place array elements on one line or one element per line",
+        applies_to: "Bash and Zsh array assignments",
+        when: "A multiline array mixes several elements on one row or shares a row with its parentheses.",
+        layout: "Keep the whole array on one line, or put each element on its own line between the parentheses.",
+        rationale: "A single-row or one-element-per-line layout keeps element boundaries easy to review.",
+        before: "directories=(\n    \"bin\" \"etc\"\n    \"share\"\n)",
+        after: "directories=(\n    \"bin\"\n    \"etc\"\n    \"share\"\n)",
+    },
+    RuleDoc {
+        code: QUOTE_DATA,
+        description: "Use double quotes for plain assignment data",
+        applies_to: "Bash and Zsh assignments, declarations, command environment prefixes, and array literals",
+        when: "A value contains unquoted plain data or parameter, command, or arithmetic expansion.",
+        layout: "Use double quotes for data. Fix can quote plain literals or empty assignments, with Zsh array elements and expansions left for review.",
+        rationale: "Consistent quoting marks data while preserving shell-specific expansion and literal code.",
+        before: "REQUIRED_RUBY_VERSION=3.4",
+        after: "REQUIRED_RUBY_VERSION=\"3.4\"",
+    },
+    RuleDoc {
+        code: VAR_REF,
+        description: "Use braces and double quotes for ordinary variable or positional parameter references",
+        applies_to: "Named variable references and numeric positional parameters in Bash and Zsh words outside arithmetic",
+        when: "An ordinary named or numeric positional reference uses a short form or lacks double quotes in a value context.",
+        layout: "Use \"${name}\" or \"${1}\" for data. Fix can brace a simple double-quoted reference or quote a simple Bash scalar assignment. Review references that can change splitting or pattern matching.",
+        rationale: "Braces delimit the variable name. Double quotes preserve value boundaries where the shell would split or expand words.",
+        before: "printf \"%s\\n\" \"$name\"",
+        after: "printf \"%s\\n\" \"${name}\"",
+    },
+    RuleDoc {
         code: "sh-no-shellcheck-disable",
         description: "Keep ShellCheck enable/disable directives out of script comments",
         applies_to: "Bash comments",
@@ -117,6 +156,36 @@ static STRUCTURE_CODES: &[RuleDoc] = &[
         rationale: "A shared profile makes diagnostic exceptions visible in one place.",
         before: "# shellcheck disable=SC2155\nlocal value=\"$(read_config)\"",
         after: "local value=\"$(read_config)\"",
+    },
+    RuleDoc {
+        code: ARRAY_REF,
+        description: "Use braced and quoted all-elements array expansions",
+        applies_to: "Bash and Zsh parameter expansions with an explicit @ or * subscript",
+        when: "An explicit @ or * subscript omits braces, or an unbraced value context leaves the expansion unquoted.",
+        layout: "Use \"${name[@]}\" or \"${name[*]}\" as appropriate; do not switch between @ and *.",
+        rationale: "Braces delimit the subscript and double quotes preserve element boundaries.",
+        before: "printf '%s\\n' $arr[@]",
+        after: "printf '%s\\n' \"${arr[@]}\"",
+    },
+    RuleDoc {
+        code: SHORT_CIRCUIT_JUMP,
+        description: "Do not jump out of a short-circuit command operand",
+        applies_to: "Bash and Zsh conditional lists",
+        when: "A literal exit, return, break, or continue call appears in an && or || operand.",
+        layout: "Use an explicit if block so the control flow is visible.",
+        rationale: "Short-circuit jumps hide condition exits behind command status chaining.",
+        before: "test -f config || exit 1",
+        after: "if ! test -f config; then\n    exit 1\nfi",
+    },
+    RuleDoc {
+        code: DECLARE_ASSIGN,
+        description: "Initialize local variables in the declaration",
+        applies_to: "Bash and Zsh local declarations",
+        when: "A naked local declaration is immediately followed by a plain assignment to the same name in the same block.",
+        layout: "Write local name=value in the declaration.",
+        rationale: "Keeping declaration and initial value together makes the variable's starting state explicit.",
+        before: "local path\npath=\"/tmp\"",
+        after: "local path=\"/tmp\"",
     },
 ];
 
@@ -135,7 +204,11 @@ pub(crate) static FAMILIES: &[RuleFamily] = &[
 ];
 
 pub(super) fn check(root: &Value, text: &str, dialect: syntax::Dialect, explicit_bash: bool) -> Result<Vec<Finding>> {
-    let mut checker = Checker { text, dialect, explicit_bash, findings: Vec::new() };
+    let mut heredocs = Vec::new();
+    if dialect == syntax::Dialect::Bash {
+        collect_heredoc_ranges(root, &mut heredocs);
+    }
+    let mut checker = Checker { text, dialect, explicit_bash, heredocs, findings: Vec::new() };
     if let Some(line) = text.split('\n').next().filter(|line| line.starts_with("#!")) {
         let canonical = match dialect {
             syntax::Dialect::Bash => "#!/usr/bin/env bash",
@@ -148,14 +221,16 @@ pub(super) fn check(root: &Value, text: &str, dialect: syntax::Dialect, explicit
     let statements = syntax::items(root, "Stmts");
     let frame = Frame::new(statements, false);
     for statement in statements {
+        checker.statement_redirections(statement)?;
         if let Some(object) = statement.as_object() {
             for (key, child) in object {
-                checker.visit(child, &frame, key == "Cmd")?;
+                checker.visit(child, &frame, key == "Cmd", ReferenceContext::default())?;
             }
         }
     }
-    checker.visit(&root["Last"], &frame, false)?;
+    checker.visit(&root["Last"], &frame, false, ReferenceContext::default())?;
     checker.findings.sort_by(|left, right| (left.span, left.code.as_deref()).cmp(&(right.span, right.code.as_deref())));
+    checker.findings.dedup_by(|right, left| right.span == left.span && right.code == left.code && right.rule == left.rule);
     Ok(checker.findings)
 }
 
@@ -163,41 +238,128 @@ struct Checker<'a> {
     text: &'a str,
     dialect: syntax::Dialect,
     explicit_bash: bool,
+    heredocs: Vec<(u64, u64)>,
     findings: Vec<Finding>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReferenceMode {
+    #[default]
+    Word,
+    Quoted,
+    BracesOnly,
+    Arithmetic,
+}
+
+#[derive(Clone, Copy)]
+struct ReferenceContext {
+    mode: ReferenceMode,
+    writable: bool,
+}
+
+impl Default for ReferenceContext {
+    fn default() -> Self {
+        Self { mode: ReferenceMode::Word, writable: true }
+    }
+}
+
+impl ReferenceContext {
+    fn in_node(self, node_type: Option<&str>, node: &Value) -> Self {
+        let mut context = self;
+        match node_type {
+            Some("DblQuoted") => {
+                if context.mode != ReferenceMode::Arithmetic {
+                    context.mode = ReferenceMode::Quoted;
+                }
+                context.writable &= node["Dollar"].as_bool() != Some(true);
+            }
+            Some("CmdSubst" | "ProcSubst") => {
+                context.mode = ReferenceMode::Word;
+                context.writable &= node["Backquotes"].as_bool() != Some(true);
+            }
+            Some("ArithmCmd" | "ArithmExp" | "CStyleLoop" | "LetClause") => context.mode = ReferenceMode::Arithmetic,
+            _ => {}
+        }
+        context
+    }
+
+    fn for_child(self, node_type: Option<&str>, node: &Value, key: &str) -> Self {
+        use ReferenceMode::{Arithmetic, BracesOnly};
+
+        let mode = match (node_type, key) {
+            (_, "Hdoc") => return Self { mode: BracesOnly, writable: false },
+            (_, "Index" | "Slice") => Arithmetic,
+            (Some("BinaryTest"), "X" | "Y") => match node["Op"].as_str() {
+                Some("-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") => Arithmetic,
+                Some("=" | "==" | "!=" | "=~") if key == "Y" => BracesOnly,
+                _ => self.mode,
+            },
+            (_, "Patterns") | (Some("ParamExp"), "Repl") => BracesOnly,
+            (Some("ParamExp"), "Exp") if matches!(node["Exp"]["Op"].as_str(), Some("#" | "##" | "%" | "%%" | "^" | "^^" | "," | ",,")) => BracesOnly,
+            _ => self.mode,
+        };
+        Self { mode, ..self }
+    }
+}
+
 impl Checker<'_> {
-    fn visit(&mut self, node: &Value, frame: &Frame, top_level: bool) -> Result<()> {
+    fn visit(&mut self, node: &Value, frame: &Frame, top_level: bool, context: ReferenceContext) -> Result<()> {
         match node {
             Value::Array(nodes) => {
                 for node in nodes {
-                    self.visit(node, frame, false)?;
+                    self.visit(node, frame, false, context)?;
                 }
             }
             Value::Object(object) => {
-                match syntax::type_of(node) {
+                let node_type = syntax::type_of(node);
+                if node_type.is_none() && object.contains_key("Cmd") {
+                    self.statement_redirections(node)?;
+                }
+                if frame.in_function
+                    && let Some(statements) = object.get("Stmts").and_then(Value::as_array)
+                {
+                    self.declaration_pairs(statements)?;
+                }
+                let context = context.in_node(node_type, node);
+                match node_type {
                     Some("FuncDecl") => {
                         self.function(node, top_level)?;
                         let body = &node["Body"];
                         let frame = Frame::new(syntax::items(&body["Cmd"], "Stmts"), true);
-                        return self.visit(body, &frame, false);
+                        return self.visit(body, &frame, false, context);
                     }
                     Some("ParamExp") => {
-                        if matches!(param_value(node), Some("@" | "*")) {
-                            self.report("sh-args", "sh-no-variadic-args", "avoid variadic positional parameters; capture fixed arguments by name", node)?;
-                        } else if positional_index(node).is_some() && !syntax::offset(node, "Pos").is_some_and(|start| frame.captures.contains(&start)) {
-                            self.report("sh-args", frame.code, "capture the fixed argument in a leading declaration before using it", node)?;
+                        self.argument_reference(node, frame)?;
+                        if (array_expansion(node) || short_array_expansion(node, self.text)) && !matches!(context.mode, ReferenceMode::Arithmetic | ReferenceMode::BracesOnly) {
+                            self.array_reference(node, context)?;
+                        } else {
+                            self.variable_reference(node, context)?;
                         }
                     }
-                    Some("DeclClause") => self.declarations(syntax::items(node, "Args"))?,
-                    Some("CallExpr") => self.call(node)?,
+                    Some("DeclClause") => {
+                        let declarations = syntax::items(node, "Args");
+                        self.declarations(declarations)?;
+                        self.assignment_quotes(declarations, context.writable)?;
+                    }
+                    Some("CallExpr") => self.call(node, context.writable)?,
+                    Some("BinaryCmd") => {
+                        if matches!(node["Op"].as_str(), Some("&&" | "||")) {
+                            self.short_circuit(node)?;
+                        }
+                    }
                     _ if self.dialect == syntax::Dialect::Bash && is_shellcheck_directive(node) => {
                         self.report("sh-structure", "sh-no-shellcheck-disable", "keep ShellCheck enable/disable directives in the host profile", node)?;
                     }
                     _ => {}
                 }
-                for child in object.values() {
-                    self.visit(child, frame, false)?;
+                for (key, child) in object {
+                    if node_type == Some("CallExpr") && key == "Assigns" && context.writable && self.dialect == syntax::Dialect::Bash && syntax::items(node, "Args").is_empty() {
+                        for assignment in syntax::items(node, "Assigns") {
+                            self.visit_standalone_assignment(assignment, frame, context)?;
+                        }
+                    } else {
+                        self.visit(child, frame, false, context.for_child(node_type, node, key))?;
+                    }
                 }
             }
             _ => {}
@@ -205,10 +367,129 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn call(&mut self, node: &Value) -> Result<()> {
+    fn visit_standalone_assignment(&mut self, assignment: &Value, frame: &Frame, context: ReferenceContext) -> Result<()> {
+        let value = &assignment["Value"];
+        if assignment["Index"].is_null()
+            && assignment["Append"].as_bool() != Some(true)
+            && let [part] = syntax::items(value, "Parts")
+            && syntax::type_of(part) == Some("ParamExp")
+            && let Some(reference) = VariableReference::from_node(part, self.text)?
+            && reference.plain(self.text)
+        {
+            self.argument_reference(part, frame)?;
+            self.push(
+                "sh-structure",
+                VAR_REF,
+                "use double quotes and braces for assignment variable or positional parameter references",
+                reference.span,
+                Some(reference.fix(true)),
+            );
+        } else {
+            self.visit(assignment, frame, false, context)?;
+        }
+        Ok(())
+    }
+
+    fn statement_redirections(&mut self, statement: &Value) -> Result<()> {
+        if statement.get("Cmd").is_none() {
+            return Ok(());
+        }
+        for (at, code, message) in command::check_redirections(&statement["Cmd"], syntax::items(statement, "Redirs")) {
+            self.report("sh-command", code, message, at)?;
+        }
+        Ok(())
+    }
+
+    fn declaration_pairs(&mut self, statements: &[Value]) -> Result<()> {
+        for pair in statements.windows(2) {
+            let Some(name) = naked_local_name(&pair[0]) else { continue };
+            if plain_assignment_name(&pair[1]) == Some(name) {
+                self.report("sh-structure", DECLARE_ASSIGN, "initialize the local variable in its declaration", &pair[0]["Cmd"])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn array_reference(&mut self, node: &Value, context: ReferenceContext) -> Result<()> {
+        let short = node["Short"].as_bool() == Some(true);
+        if short {
+            let mut span = node_span(node, self.text)?;
+            self.push("sh-structure", ARRAY_REF, "use braces for array @ or * expansions", span, None);
+            span.end += 3;
+            self.push("sh-structure", ARRAY_REF, "use double quotes for array @ or * expansions", span, None);
+        } else if context.mode == ReferenceMode::Word {
+            self.report("sh-structure", ARRAY_REF, "use double quotes for array @ or * expansions", node)?;
+        }
+        Ok(())
+    }
+
+    fn short_circuit(&mut self, node: &Value) -> Result<()> {
+        self.short_circuit_operand(&node["X"])?;
+        self.short_circuit_operand(&node["Y"])?;
+        Ok(())
+    }
+
+    fn short_circuit_operand(&mut self, node: &Value) -> Result<()> {
+        match node {
+            Value::Array(nodes) => {
+                for node in nodes {
+                    self.short_circuit_operand(node)?;
+                }
+            }
+            Value::Object(object) => {
+                let node_type = syntax::type_of(node);
+                if matches!(node_type, Some("FuncDecl" | "CmdSubst" | "ProcSubst" | "Block")) {
+                    return Ok(());
+                }
+                if node_type == Some("BinaryCmd") {
+                    return Ok(());
+                }
+                if node_type == Some("CallExpr") && is_jump_call(node) {
+                    self.report("sh-structure", SHORT_CIRCUIT_JUMP, "avoid exit, return, break, or continue in a short-circuit operand", node)?;
+                    return Ok(());
+                }
+                for child in object.values() {
+                    self.short_circuit_operand(child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn argument_reference(&mut self, node: &Value, frame: &Frame) -> Result<()> {
+        if matches!(param_value(node), Some("@" | "*")) {
+            self.report("sh-args", "sh-no-variadic-args", "avoid variadic positional parameters; capture fixed arguments by name", node)?;
+        } else if positional_index(node).is_some() && !syntax::offset(node, "Pos").is_some_and(|start| frame.captures.contains(&start)) {
+            self.report("sh-args", frame.code, "capture the fixed argument in a leading declaration before using it", node)?;
+        }
+        Ok(())
+    }
+
+    fn variable_reference(&mut self, node: &Value, context: ReferenceContext) -> Result<()> {
+        if context.mode == ReferenceMode::Arithmetic {
+            return Ok(());
+        }
+        let Some(reference) = VariableReference::from_node(node, self.text)? else { return Ok(()) };
+        let plain = reference.plain(self.text);
+        let message = match (reference.short, context.mode) {
+            (true, ReferenceMode::Word) => "use braces and double quotes for ordinary variable or positional parameter references",
+            (true, _) => "use braces for ordinary variable or positional parameter references",
+            (false, ReferenceMode::Word) if plain => "use double quotes for ordinary variable or positional parameter references",
+            _ => return Ok(()),
+        };
+        let zsh_suffix = self.dialect == syntax::Dialect::Zsh && zsh_reference_suffix(&self.text[reference.span.end..], reference.short && decimal_index(reference.name).is_some());
+        let fix = (context.writable && context.mode == ReferenceMode::Quoted && plain && !zsh_suffix).then(|| reference.fix(false));
+        self.push("sh-structure", VAR_REF, message, reference.span, fix);
+        Ok(())
+    }
+
+    fn call(&mut self, node: &Value, quote_writable: bool) -> Result<()> {
         let arguments = syntax::items(node, "Args");
+        let assignments = syntax::items(node, "Assigns");
+        self.assignment_quotes(assignments, quote_writable)?;
         if arguments.is_empty() {
-            return self.declarations(syntax::items(node, "Assigns"));
+            return self.declarations(assignments);
         }
         let (name, tail) = builtin_call(arguments);
         if name == Some("shift") {
@@ -225,6 +506,9 @@ impl Checker<'_> {
         for (at, code, message) in command::check(node) {
             self.report("sh-command", code, message, at)?;
         }
+        for (at, code, message) in command::check_policy(node) {
+            self.report("sh-command", code, message, at)?;
+        }
         Ok(())
     }
 
@@ -232,6 +516,150 @@ impl Checker<'_> {
         if let Some(extra) = declarations.iter().filter(|item| item["Name"]["Value"].is_string()).nth(1) {
             self.report("sh-structure", "sh-one-var-per-line", "declare or assign one variable per statement", extra)?;
         }
+        Ok(())
+    }
+
+    fn assignment_quotes(&mut self, assignments: &[Value], writable: bool) -> Result<()> {
+        for assignment in assignments
+            .iter()
+            .filter(|assignment| assignment["Name"]["Value"].is_string() && assignment["Naked"].as_bool() != Some(true))
+        {
+            let array = &assignment["Array"];
+            let value = &assignment["Value"];
+            if array.is_object() {
+                self.array_fold(array, assignment, writable)?;
+                // 全局 alias 可以改写 Zsh 的裸数组元素;
+                let writable = writable && self.dialect == syntax::Dialect::Bash;
+                for element in syntax::items(array, "Elems") {
+                    let writable = writable && syntax::line(element, "Pos").is_some_and(|line| !self.heredoc_covers_line(line));
+                    self.word_quotes(&element["Value"], writable)?;
+                }
+            } else if value.is_object() {
+                self.word_quotes(value, writable)?;
+            } else {
+                let assignment_span = assignment_data_span(assignment, self.text)?;
+                if self.text[assignment_span.start..assignment_span.end].ends_with('=') {
+                    let span = Span::empty(assignment_span.end);
+                    let fix = writable.then(|| local_edit(QUOTE_DATA, span, "\"\"".to_owned()));
+                    self.push("sh-structure", QUOTE_DATA, "use double quotes for empty assignment data", span, fix);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn array_fold(&mut self, array: &Value, assignment: &Value, writable: bool) -> Result<()> {
+        let elements = syntax::items(array, "Elems");
+        let (Some(lparen_line), Some(rparen_line)) = (syntax::line(array, "Lparen"), syntax::line(array, "Rparen")) else {
+            return Ok(());
+        };
+        if elements.is_empty() || lparen_line == rparen_line {
+            return Ok(());
+        }
+        let mut previous_line = lparen_line;
+        let mut folded = true;
+        for element in elements {
+            let (Some(start), Some(end)) = (syntax::line(element, "Pos"), syntax::line(element, "End")) else {
+                return Ok(());
+            };
+            folded &= start > previous_line;
+            previous_line = end;
+        }
+        if folded && previous_line < rparen_line {
+            return Ok(());
+        }
+        let span = node_span(array, self.text)?;
+        let fix = if writable && self.dialect == syntax::Dialect::Bash {
+            self.array_fold_fix(array, assignment, span)
+        } else {
+            None
+        };
+        self.push("sh-structure", ARRAY_FOLD, "place each array element on its own line or keep the array on one line", span, fix);
+        Ok(())
+    }
+
+    fn array_fold_fix(&self, array: &Value, assignment: &Value, span: Span) -> Option<Fix> {
+        let content = self.text.get(span.start..span.end)?.strip_prefix('(')?.strip_suffix(')')?;
+        let elements = syntax::items(array, "Elems");
+        if content.contains('\r')
+            || !assignment["Index"].is_null()
+            || !syntax::items(array, "Last").is_empty()
+            || elements.iter().any(|element| !element["Index"].is_null() || !syntax::items(element, "Comments").is_empty())
+        {
+            return None;
+        }
+        let closer_indent = statement_indent(assignment, self.text)?;
+        let element_indent = array_element_indent(elements, self.text, closer_indent)?;
+        let closing = span.end - 1;
+        let closing_line = syntax::line(array, "Rparen")?;
+        let mut previous_end = span.start + 1;
+        let mut previous_line = syntax::line(array, "Lparen")?;
+        let mut edits = Vec::new();
+        for (index, element) in elements.iter().enumerate() {
+            let start = syntax::offset(element, "Pos")?;
+            let line = syntax::line(element, "Pos")?;
+            let end = syntax::offset(element, "End")?;
+            if start < previous_end || start >= end || end > closing || line < previous_line {
+                return None;
+            }
+            if line == previous_line {
+                // 保留左括号, 让折行编辑与首个元素的引号修复使用不同起点;
+                let (gap_start, prefix) = if index == 0 { (span.start, "(") } else { (previous_end, "") };
+                if gap_start == start {
+                    return None;
+                }
+                edits.push(self.array_line_break(Span::new(gap_start, start), prefix, &element_indent, line)?);
+            }
+            previous_end = end;
+            previous_line = syntax::line(element, "End")?;
+        }
+        if previous_line == closing_line {
+            edits.push(self.array_line_break(Span::new(previous_end, closing), "", closer_indent, closing_line)?);
+        }
+        if edits.is_empty() || previous_line > closing_line {
+            return None;
+        }
+        Some(Fix { edits, scope: FixScope::Local, safety: FixSafety::Safe, codes: vec![ARRAY_FOLD.to_owned()] })
+    }
+
+    fn array_line_break(&self, span: Span, prefix: &str, indent: &str, line: u64) -> Option<TextEdit> {
+        let gap = self.text.get(span.start..span.end)?.strip_prefix(prefix)?;
+        if !gap.bytes().all(|byte| matches!(byte, b' ' | b'\t')) || self.heredoc_covers_line(line) {
+            return None;
+        }
+        Some(TextEdit { span, replacement: format!("{prefix}\n{indent}") })
+    }
+
+    fn heredoc_covers_line(&self, line: u64) -> bool {
+        self.heredocs.iter().any(|&(start, end)| start <= line && line <= end)
+    }
+
+    fn word_quotes(&mut self, word: &Value, writable: bool) -> Result<()> {
+        let parts = syntax::items(word, "Parts");
+        let mut bare = false;
+        for part in parts {
+            match syntax::type_of(part) {
+                Some("Lit") => {
+                    let literal = assignment_data_span(part, self.text)?;
+                    if !is_plain_data(&self.text[literal.start..literal.end]) {
+                        return Ok(());
+                    }
+                    bare = true;
+                }
+                Some("ParamExp" | "CmdSubst" | "ArithmExp") => bare = true,
+                _ => {}
+            }
+        }
+        if !bare {
+            return Ok(());
+        }
+        let span = assignment_data_span(word, self.text)?;
+        let source = &self.text[span.start..span.end];
+        let fix = match parts {
+            [part] if writable && syntax::type_of(part) == Some("Lit") && part["Value"].as_str() == Some(source) => Some(local_edit(QUOTE_DATA, span, format!("\"{source}\""))),
+            _ => None,
+        };
+        self.push("sh-structure", QUOTE_DATA, "use double quotes for assignment data", span, fix);
         Ok(())
     }
 
@@ -269,6 +697,7 @@ impl Checker<'_> {
 struct Frame {
     code: &'static str,
     captures: Vec<usize>,
+    in_function: bool,
 }
 
 impl Frame {
@@ -294,7 +723,7 @@ impl Frame {
             previous = index;
             captures.push(offset);
         }
-        Self { code, captures }
+        Self { code, captures, in_function }
     }
 }
 
@@ -329,6 +758,56 @@ fn capture(statement: &Value, keyword: &str, prefix: &str) -> Option<(usize, usi
 
 fn param_value(node: &Value) -> Option<&str> {
     node["Param"]["Value"].as_str()
+}
+
+fn array_expansion(node: &Value) -> bool {
+    if !param_value(node).is_some_and(is_identifier) {
+        return false;
+    }
+    let [part] = syntax::items(&node["Index"], "Parts") else { return false };
+    syntax::type_of(part) == Some("Lit") && matches!(part["Value"].as_str(), Some("@" | "*"))
+}
+
+fn short_array_expansion(node: &Value, text: &str) -> bool {
+    if node["Short"].as_bool() != Some(true) || !param_value(node).is_some_and(is_identifier) {
+        return false;
+    }
+    let Some(end) = syntax::offset(node, "End") else { return false };
+    text.get(end..).is_some_and(|suffix| suffix.starts_with("[@]") || suffix.starts_with("[*]"))
+}
+
+fn naked_local_name(statement: &Value) -> Option<&str> {
+    let cmd = &statement["Cmd"];
+    if syntax::type_of(cmd) != Some("DeclClause") || cmd["Variant"]["Value"].as_str() != Some("local") || !syntax::items(statement, "Redirs").is_empty() {
+        return None;
+    }
+    let [declaration] = syntax::items(cmd, "Args") else { return None };
+    if declaration["Naked"].as_bool() != Some(true) || !declaration["Value"].is_null() || !declaration["Index"].is_null() || declaration["Append"].as_bool() == Some(true) {
+        return None;
+    }
+    let name = declaration["Name"]["Value"].as_str()?;
+    is_identifier(name).then_some(name)
+}
+
+fn plain_assignment_name(statement: &Value) -> Option<&str> {
+    if !syntax::items(statement, "Redirs").is_empty() {
+        return None;
+    }
+    let cmd = &statement["Cmd"];
+    if syntax::type_of(cmd) != Some("CallExpr") || !syntax::items(cmd, "Args").is_empty() {
+        return None;
+    }
+    let [assignment] = syntax::items(cmd, "Assigns") else { return None };
+    if !assignment["Index"].is_null() || assignment["Append"].as_bool() == Some(true) || assignment["Array"].is_object() || assignment["Naked"].as_bool() == Some(true) {
+        return None;
+    }
+    let name = assignment["Name"]["Value"].as_str()?;
+    is_identifier(name).then_some(name)
+}
+
+fn is_jump_call(node: &Value) -> bool {
+    let (name, _) = builtin_call(syntax::items(node, "Args"));
+    matches!(name, Some("exit" | "return" | "break" | "continue"))
 }
 
 fn positional_index(node: &Value) -> Option<usize> {
@@ -398,6 +877,57 @@ fn set_mode(mut arguments: &[Value], dialect: syntax::Dialect) -> SetMode {
     mode
 }
 
+fn collect_heredoc_ranges(node: &Value, ranges: &mut Vec<(u64, u64)>) {
+    match node {
+        Value::Array(values) => {
+            for value in values {
+                collect_heredoc_ranges(value, ranges);
+            }
+        }
+        Value::Object(object) => {
+            if matches!(node["Op"].as_str(), Some("<<" | "<<-"))
+                && node["Word"].is_object()
+                && let Some(start) = syntax::line(node, "OpPos")
+            {
+                let end = syntax::line(node, "ClosePos").filter(|&line| line >= start).unwrap_or(u64::MAX);
+                ranges.push((start, end));
+            }
+            for child in object.values() {
+                collect_heredoc_ranges(child, ranges);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn array_element_indent<'a>(elements: &[Value], text: &'a str, closer_indent: &str) -> Option<Cow<'a, str>> {
+    let mut indent = None;
+    let mut previous_line = 0;
+    for element in elements {
+        let line = syntax::line(element, "Pos")?;
+        if line == previous_line {
+            continue;
+        }
+        previous_line = line;
+        let prefix = text.get(..syntax::offset(element, "Pos")?)?.rsplit('\n').next()?;
+        if !prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+            continue;
+        }
+        match indent {
+            None => indent = Some(prefix),
+            Some(existing) if existing == prefix => {}
+            Some(_) => return None,
+        }
+    }
+    Some(indent.map_or_else(|| Cow::Owned(format!("{closer_indent}    ")), Cow::Borrowed))
+}
+
+fn statement_indent<'a>(assignment: &Value, text: &'a str) -> Option<&'a str> {
+    let line = text.get(..syntax::offset(assignment, "Pos")?)?.rsplit('\n').next()?;
+    let end = line.bytes().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
+    Some(&line[..end])
+}
+
 fn is_shellcheck_directive(node: &Value) -> bool {
     if !node["Hash"].is_object() {
         return false;
@@ -405,6 +935,72 @@ fn is_shellcheck_directive(node: &Value) -> bool {
     let Some(comment) = node["Text"].as_str() else { return false };
     let mut words = comment.split_ascii_whitespace();
     words.next() == Some("shellcheck") && words.any(|word| word.starts_with("disable=") || word.starts_with("enable="))
+}
+
+fn assignment_data_span(node: &Value, text: &str) -> Result<Span> {
+    let span = node_span(node, text)?;
+    // shfmt 的值节点可能把 CRLF 的 CR 算进字节范围;
+    if text[span.start..span.end].ends_with('\r') && text[span.end..].starts_with('\n') {
+        return Ok(Span::new(span.start, span.end - 1));
+    }
+    Ok(span)
+}
+
+struct VariableReference<'a> {
+    name: &'a str,
+    span: Span,
+    short: bool,
+}
+
+impl<'a> VariableReference<'a> {
+    fn from_node(node: &'a Value, text: &str) -> Result<Option<Self>> {
+        let Some(name) = param_value(node).filter(|name| is_identifier(name) || decimal_index(name).is_some()) else {
+            return Ok(None);
+        };
+        let span = assignment_data_span(node, text)?;
+        Ok(Some(Self { name, span, short: node["Short"].as_bool() == Some(true) }))
+    }
+
+    fn plain(&self, text: &str) -> bool {
+        let source = &text[self.span.start..self.span.end];
+        if self.short {
+            source.strip_prefix('$') == Some(self.name)
+        } else {
+            source.strip_prefix("${").and_then(|word| word.strip_suffix('}')) == Some(self.name)
+        }
+    }
+
+    fn fix(&self, quote: bool) -> Fix {
+        let name = self.name;
+        let replacement = if quote { format!("\"${{{name}}}\"") } else { format!("${{{name}}}") };
+        local_edit(VAR_REF, self.span, replacement)
+    }
+}
+
+fn zsh_reference_suffix(mut remaining: &str, numeric_short: bool) -> bool {
+    // shfmt 3.15 把 Zsh 的 :h 等后缀留在参数节点外, 续行符不隔开后缀;
+    while let Some(suffix) = remaining.strip_prefix("\\\n").or_else(|| remaining.strip_prefix("\\\r\n")) {
+        remaining = suffix;
+    }
+    remaining.starts_with(':') || (numeric_short && remaining.bytes().next().is_some_and(|byte| byte.is_ascii_digit()))
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut characters = name.bytes();
+    characters.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_') && characters.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_plain_data(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_alphanumeric() || "_./:+,%-@".contains(character))
+}
+
+fn local_edit(code: &str, span: Span, replacement: String) -> Fix {
+    Fix {
+        edits: vec![TextEdit { span, replacement }],
+        scope: FixScope::Local,
+        safety: FixSafety::Safe,
+        codes: vec![code.to_owned()],
+    }
 }
 
 fn function_edit(node: &Value, text: &str, name: Span) -> Option<Fix> {
@@ -417,22 +1013,10 @@ fn function_edit(node: &Value, text: &str, name: Span) -> Option<Fix> {
     let prefix = text.get(start..name.start)?.strip_prefix("function")?;
     let suffix = text.get(name.end..open)?;
     let identifier = text.get(name.start..name.end)?;
-    let mut characters = identifier.bytes();
-    if !characters.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        || !characters.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || prefix.is_empty()
-        || suffix.is_empty()
-        || !prefix.bytes().chain(suffix.bytes()).all(|b| matches!(b, b' ' | b'\t'))
-        || text.as_bytes().get(open) != Some(&b'{')
-    {
+    if !is_identifier(identifier) || prefix.is_empty() || suffix.is_empty() || !prefix.bytes().chain(suffix.bytes()).all(|b| matches!(b, b' ' | b'\t')) || text.as_bytes().get(open) != Some(&b'{') {
         return None;
     }
-    Some(Fix {
-        edits: vec![TextEdit { span: Span::empty(name.end), replacement: "()".to_owned() }],
-        scope: FixScope::Local,
-        safety: FixSafety::Safe,
-        codes: vec!["sh-function-def".to_owned()],
-    })
+    Some(local_edit("sh-function-def", Span::empty(name.end), "()".to_owned()))
 }
 
 fn node_span(node: &Value, text: &str) -> Result<Span> {

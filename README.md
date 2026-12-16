@@ -4,7 +4,7 @@
 
 按项目规则检查 SQL 与 Shell, 并提供局部修复的命令行工具; `check` 报告问题, `fix` 只修复受影响的语法块, `fmt --stdin` 格式化整段文本但不写回文件;
 
-`--dialect` 为 SQL 选择 `postgres`, `mysql`, `duckdb` 或 `hive`, 为 Shell 选择 `bash` 或 `zsh`
+`--dialect` 为 SQL 选择 `postgres`, `mysql`, `duckdb` 或 `hive`, 为 Shell 选择 `bash` 或 `zsh`;
 
 ## usage
 
@@ -37,7 +37,9 @@ oh-my-lint fmt --stdin --lang sh --dialect bash < script/run.sh
 - 显式 Shell 方言优先于文件名提示, 与 shebang 冲突时报告 `dialect conflict` 并退出 `2`
 - `--dialect` 只作用于对应语言的输入, 有源码输入但没有匹配语言时退出 `2`
 
-`fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; skipped 或 remaining 非空仍为 `1`, 解析, I/O 或外部工具错误仍为 `2`; `fmt --stdin` 只输出格式化文本;
+`fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; `fmt --stdin` 只输出格式化文本;
+
+规则条目和修复边界用 `rules` 与 `explain <rule>` 查询;
 
 退出码: `0` 成功, `1` 表示检查发现问题或有待应用的改动, `2` 表示参数, I/O, 外部工具或解析错误;
 

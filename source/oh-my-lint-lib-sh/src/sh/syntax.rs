@@ -115,6 +115,11 @@ pub(crate) fn offset(node: &serde_json::Value, key: &str) -> Option<usize> {
     node.get(key)?.get("Offset")?.as_u64()?.try_into().ok()
 }
 
+/// 读取 shfmt 位置对象的行号;
+pub(super) fn line(node: &serde_json::Value, key: &str) -> Option<u64> {
+    node.get(key)?.get("Line")?.as_u64()
+}
+
 /// 读取节点类型; 语句/词包装节点不带 `Type`;
 pub(crate) fn type_of(node: &serde_json::Value) -> Option<&str> {
     node.get("Type").and_then(serde_json::Value::as_str)

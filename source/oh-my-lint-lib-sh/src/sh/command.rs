@@ -1,4 +1,4 @@
-//! 仅检查已知 rsync 和 curl 调用的静态参数; 遇到未知选项或动态展开时不猜测;
+//! 检查命令策略、重定向以及已知 rsync 和 curl 调用的静态参数; 遇到未知选项或动态展开时不猜测;
 
 use std::collections::HashSet;
 
@@ -29,13 +29,13 @@ pub(super) const DOCS: &[RuleDoc] = &[
     },
     RuleDoc {
         code: "sh-command-fold",
-        description: "Keep at most three option groups on one line",
-        applies_to: "Statically recognized rsync and curl calls in Bash and Zsh files analyzed by the shell parser",
-        when: "A modeled call does not use the required line layout for its number of option/value groups.",
-        layout: "Keep up to three groups inline; otherwise keep operands on the first line and each option with its value on a separate continuation line.",
+        description: "Keep at most three argument groups on one line",
+        applies_to: "Modeled rsync and curl calls, plus ordinary Bash and Zsh calls whose arguments are quoted words or bare numbers",
+        when: "A call does not use the required line layout for its number of argument groups. For an ordinary call the words before the first option are the prefix, and each option through the word before the next option is one group. Ordinary calls with other bare words are skipped because a bare word may be an option separated from its value.",
+        layout: "Keep up to three argument groups inline; otherwise keep modeled operands or the ordinary call prefix on the first line, with each option group on its own continuation line.",
         rationale: "Bounded inline groups stay readable while longer invocations remain diff-friendly.",
-        before: "rsync src/ dst/ -a -h -v -z",
-        after: "rsync src/ dst/ \\\n    -a \\\n    -h \\\n    -v \\\n    -z",
+        before: "execute \"${git}\" checkout \"--quiet\" \"--force\" \"-B\" \"stable\"",
+        after: "execute \"${git}\" checkout \\\n    \"--quiet\" \\\n    \"--force\" \\\n    \"-B\" \"stable\"",
     },
     RuleDoc {
         code: "sh-curl",
@@ -47,11 +47,41 @@ pub(super) const DOCS: &[RuleDoc] = &[
         before: "curl -fsSL https://example.com -X POST",
         after: "curl https://example.com -fsSL -X POST",
     },
+    RuleDoc {
+        code: "sh-no-eval-source",
+        description: "Avoid eval and dynamic source paths",
+        applies_to: "Statically recognized eval, source, and . calls in Bash and Zsh files analyzed by the shell parser",
+        when: "A call invokes eval, or source and . receive a path with dynamic expansion or unquoted glob or brace expansion.",
+        layout: "Do not use eval; source a static path without dynamic, glob, or brace expansion.",
+        rationale: "eval and dynamic source paths execute or load strings that static analysis cannot see.",
+        before: "source \"${DIR}/lib.sh\"\neval \"${command}\"",
+        after: "source \"/etc/profile.d/lib.sh\"\nprintf \"%s\\n\" \"${validated_command}\"",
+    },
+    RuleDoc {
+        code: "sh-heredoc-delimiter",
+        description: "Use EOF as the heredoc delimiter",
+        applies_to: "Heredoc redirections in Bash and Zsh files analyzed by the shell parser",
+        when: "A << or <<- heredoc uses a literal delimiter other than EOF.",
+        layout: "Name the heredoc delimiter EOF; quoted EOF is accepted and no fix is applied.",
+        rationale: "One delimiter convention keeps heredoc boundaries recognizable and easy to review.",
+        before: "cat <<END\nvalue\nEND",
+        after: "cat << 'EOF'\nvalue\nEOF",
+    },
+    RuleDoc {
+        code: "sh-sudo-tee",
+        description: "Avoid shell redirection that bypasses sudo or misuses cat",
+        applies_to: "Statically recognized sudo and cat calls with output redirections in Bash and Zsh files analyzed by the shell parser",
+        when: "sudo is combined with > or >> redirection, or cat has no ordinary file operand and uses > or >>.",
+        layout: "Pipe privileged writes through sudo tee; give cat an input file operand or use tee when writing stdin.",
+        rationale: "Shell redirections run outside sudo, and operandless cat copies stdin rather than a named file.",
+        before: "sudo echo value > /etc/file\ncat > output.txt",
+        after: "echo value | sudo tee /etc/file\ncat input.txt > output.txt",
+    },
 ];
 
 struct Word<'a> {
     node: &'a serde_json::Value,
-    text: &'a str,
+    text: Option<&'a str>,
     multiline: bool,
 }
 
@@ -66,19 +96,263 @@ struct Group<'a> {
 pub(super) fn check(call: &serde_json::Value) -> Vec<(&serde_json::Value, &'static str, &'static str)> {
     let args = syntax::items(call, "Args");
     let Some(name @ ("rsync" | "curl")) = args.first().and_then(syntax::literal_word) else {
-        return Vec::new();
+        return check_generic(call, args);
     };
     let Some(words) = args
         .iter()
         .map(|node| {
             let text = syntax::literal_word(node).filter(|text| *text != "--")?;
-            Some(Word { node, text, multiline: line_of(node, "Pos")? != line_of(node, "End")? })
+            Some(Word { node, text: Some(text), multiline: line_of(node, "Pos")? != line_of(node, "End")? })
         })
         .collect::<Option<Vec<_>>>()
     else {
         return Vec::new();
     };
     if name == "rsync" { check_rsync(call, &words) } else { check_curl(call, &words) }
+}
+
+fn check_generic<'a>(call: &'a serde_json::Value, args: &'a [serde_json::Value]) -> Vec<(&'a serde_json::Value, &'static str, &'static str)> {
+    let Some((_, name, tail)) = resolve_command(args) else { return Vec::new() };
+    // 选项到下一个选项之前为一组, 选项和它的值不会被拆开; 只跳过含命令替换等动态部分的调用;
+    if matches!(name, "rsync" | "curl") || tail.iter().any(|node| !simple_word(node)) {
+        return Vec::new();
+    }
+    let Some(words) = args
+        .iter()
+        .map(|node| {
+            let multiline = line_of(node, "Pos")? != line_of(node, "End")?;
+            Some(Word { node, text: None, multiline })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+    if words.iter().any(|word| word.multiline) {
+        return Vec::new();
+    }
+    let prefix = args.len() - tail.len();
+    // 首个选项之前的词是调用前缀, 留在首行; 从首个选项起, 每个选项到下一个选项之前为一组;
+    let first_option = tail.iter().position(is_option_word).map_or(args.len(), |index| prefix + index);
+    let mut starts = vec![0];
+    starts.extend((first_option..args.len()).filter(|&index| is_option_word(&args[index])));
+    let groups: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .map(|(position, &start)| (start, starts.get(position + 1).map_or(args.len(), |&next| next)))
+        .collect();
+    let valid = if groups.len() <= 3 {
+        words.iter().all(|word| line_of(word.node, "Pos") == line_of(words[0].node, "Pos"))
+    } else {
+        prefix_then_spaced(&words, &groups)
+    };
+    if !valid {
+        let message = if groups.len() <= 3 {
+            "keep up to three argument groups on one line"
+        } else {
+            "keep the call prefix on the first line and each option group on its own line"
+        };
+        return vec![(call, "sh-command-fold", message)];
+    }
+    Vec::new()
+}
+
+/// 首组留在首行, 其余每组独占一行且逐组换行;
+fn prefix_then_spaced(words: &[Word<'_>], groups: &[(usize, usize)]) -> bool {
+    let Some(&(_, first_end)) = groups.first() else { return true };
+    let Some(first_line) = line_of(words[0].node, "Pos") else { return false };
+    if !words[..first_end].iter().all(|word| line_of(word.node, "Pos") == Some(first_line)) {
+        return false;
+    }
+    let mut previous = first_line;
+    groups[1..].iter().all(|&(start, end)| {
+        let Some(current) = line_of(words[start].node, "Pos") else { return false };
+        let valid = current > previous && words[start..end].iter().all(|word| line_of(word.node, "Pos") == Some(current));
+        previous = current;
+        valid
+    })
+}
+
+/// 检查 eval/source 策略; 动态命令名不猜测;
+pub(super) fn check_policy(call: &serde_json::Value) -> Vec<(&serde_json::Value, &'static str, &'static str)> {
+    let args = syntax::items(call, "Args");
+    let Some((command, name, tail)) = resolve_command(args) else { return Vec::new() };
+    let mut findings = Vec::new();
+    match name {
+        "eval" => findings.push((command, "sh-no-eval-source", "avoid eval; parse and validate input before executing it")),
+        "source" | "." => {
+            let tail = if tail.first().and_then(syntax::literal_word) == Some("--") { &tail[1..] } else { tail };
+            if let Some(path) = tail.first()
+                && source_path_unsafe(path)
+            {
+                findings.push((path, "sh-no-eval-source", "source only a static quoted path"));
+            }
+        }
+        _ => {}
+    }
+    findings
+}
+
+/// 检查 heredoc 分隔符以及 sudo/cat 的输出重定向; 动态命令名不猜测;
+pub(super) fn check_redirections<'a>(call: &'a serde_json::Value, redirs: &'a [serde_json::Value]) -> Vec<(&'a serde_json::Value, &'static str, &'static str)> {
+    let mut findings = Vec::new();
+    for redir in redirs {
+        if matches!(redir["Op"].as_str(), Some("<<" | "<<-"))
+            && let Some(delimiter) = heredoc_delimiter(&redir["Word"])
+            && delimiter != "EOF"
+        {
+            findings.push((&redir["Word"], "sh-heredoc-delimiter", "use EOF as the heredoc delimiter"));
+        }
+    }
+    let Some((command, name, tail)) = resolve_command(syntax::items(call, "Args")) else {
+        return findings;
+    };
+    if !redirs.iter().any(|redir| matches!(redir["Op"].as_str(), Some(">" | ">>"))) {
+        return findings;
+    }
+    if name == "sudo" {
+        findings.push((command, "sh-sudo-tee", "shell redirection runs outside sudo; pipe to sudo tee"));
+    } else if name == "cat" && !cat_has_file_operand(tail) {
+        findings.push((command, "sh-sudo-tee", "cat without a file operand copies stdin; give a file operand or use tee"));
+    }
+    findings
+}
+
+fn resolve_command(arguments: &[serde_json::Value]) -> Option<(&serde_json::Value, &str, &[serde_json::Value])> {
+    let [first, rest @ ..] = arguments else { return None };
+    let name = syntax::literal_word(first)?;
+    if matches!(name, "builtin" | "command") {
+        let rest = if rest.first().and_then(syntax::literal_word) == Some("--") { &rest[1..] } else { rest };
+        let [command, tail @ ..] = rest else { return None };
+        let name = syntax::literal_word(command)?;
+        return Some((command, name, tail));
+    }
+    Some((first, name, rest))
+}
+
+/// 静态文本以 `-` 开头的词, 不论是否带引号; `--` 只分隔选项和位置参数, 不算选项;
+fn is_option_word(node: &serde_json::Value) -> bool {
+    syntax::literal_word(node).is_some_and(|text| text.starts_with('-') && text != "--")
+}
+
+/// 只接受字面量, 引号和参数展开; 命令替换, 进程替换, heredoc 等动态部分让整个调用不参与折行判定;
+fn simple_word(node: &serde_json::Value) -> bool {
+    match node {
+        serde_json::Value::Array(values) => values.iter().all(simple_word),
+        serde_json::Value::Object(_) => {
+            matches!(syntax::type_of(node), None | Some("Lit" | "SglQuoted" | "DblQuoted" | "ParamExp" | "Word")) && node.as_object().is_some_and(|object| object.values().all(simple_word))
+        }
+        _ => true,
+    }
+}
+
+fn source_path_unsafe(word: &serde_json::Value) -> bool {
+    if has_dynamic_part(word) {
+        return true;
+    }
+    syntax::items(word, "Parts").iter().any(|part| match syntax::type_of(part) {
+        Some("ExtGlob" | "BraceExp") => true,
+        Some("Lit") => part["Value"].as_str().is_some_and(has_unescaped_glob_or_brace),
+        _ => false,
+    })
+}
+
+fn has_dynamic_part(node: &serde_json::Value) -> bool {
+    match node {
+        serde_json::Value::Array(values) => values.iter().any(has_dynamic_part),
+        serde_json::Value::Object(object) => {
+            if matches!(syntax::type_of(node), Some("ParamExp" | "CmdSubst" | "ProcSubst" | "ArithmExp")) {
+                return true;
+            }
+            object.values().any(has_dynamic_part)
+        }
+        _ => false,
+    }
+}
+
+fn has_unescaped_glob_or_brace(text: &str) -> bool {
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            characters.next();
+        } else if matches!(character, '*' | '?' | '[' | '{') {
+            return true;
+        }
+    }
+    false
+}
+
+fn heredoc_delimiter(word: &serde_json::Value) -> Option<String> {
+    let parts = syntax::items(word, "Parts");
+    if parts.is_empty() {
+        return None;
+    }
+    let mut delimiter = String::new();
+    for part in parts {
+        match syntax::type_of(part) {
+            Some("Lit") => append_unquoted_literal(part["Value"].as_str()?, &mut delimiter),
+            Some("SglQuoted") => {
+                let value = part["Value"].as_str()?;
+                if part["Dollar"].as_bool() == Some(true) && value.contains('\\') {
+                    return None;
+                }
+                delimiter.push_str(value);
+            }
+            Some("DblQuoted") if part["Dollar"].as_bool() != Some(true) => {
+                for inner in syntax::items(part, "Parts") {
+                    if syntax::type_of(inner) != Some("Lit") {
+                        return None;
+                    }
+                    append_double_literal(inner["Value"].as_str()?, &mut delimiter);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(delimiter)
+}
+
+fn append_unquoted_literal(text: &str, output: &mut String) {
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            if let Some(escaped) = characters.next() {
+                output.push(escaped);
+            }
+        } else {
+            output.push(character);
+        }
+    }
+}
+
+fn append_double_literal(text: &str, output: &mut String) {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            match characters.peek().copied() {
+                Some('$' | '`' | '"' | '\\') => {
+                    if let Some(escaped) = characters.next() {
+                        output.push(escaped);
+                    }
+                }
+                _ => output.push('\\'),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+}
+
+fn cat_has_file_operand(arguments: &[serde_json::Value]) -> bool {
+    let mut after_options = false;
+    for argument in arguments {
+        match syntax::literal_word(argument) {
+            Some("--") if !after_options => after_options = true,
+            Some("-") => {}
+            Some(text) if !after_options && is_option(text) => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn check_rsync<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a serde_json::Value, &'static str, &'static str)> {
@@ -89,7 +363,8 @@ fn check_rsync<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a 
     let mut index = 1;
     while index < words.len() {
         let word = &words[index];
-        if !is_option(word.text) {
+        let Some(text) = word.text else { return Vec::new() };
+        if !is_option(text) {
             if saw_option && late_positional.is_none() {
                 late_positional = Some(word.node);
             }
@@ -97,7 +372,7 @@ fn check_rsync<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a 
             continue;
         }
         saw_option = true;
-        let Some(group) = rsync_group(word.text) else { return Vec::new() };
+        let Some(group) = rsync_group(text) else { return Vec::new() };
         let end = index + usize::from(group.takes_value);
         if end >= words.len() {
             return Vec::new();
@@ -122,7 +397,14 @@ fn check_rsync<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a 
             }
         }
     }
-    add_fold(call, words, &groups, &mut findings);
+    add_fold(
+        call,
+        words,
+        &groups,
+        "keep up to three option groups on one line",
+        "keep operands on the first line and each option with its value on its own line",
+        &mut findings,
+    );
     findings
 }
 
@@ -134,14 +416,15 @@ fn check_curl<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a s
     let mut last_rank = 0;
     let mut has_flags = false;
     while let Some(word) = words.get(index) {
-        if !is_option(word.text) {
-            if !(word.text.starts_with("https://") || word.text.starts_with("http://")) || word.text.contains(['[', ']', '{', '}']) || url.replace(index).is_some() {
+        let Some(text) = word.text else { return Vec::new() };
+        if !is_option(text) {
+            if !(text.starts_with("https://") || text.starts_with("http://")) || text.contains(['[', ']', '{', '}']) || url.replace(index).is_some() {
                 return Vec::new();
             }
             index += 1;
             continue;
         }
-        let (key, inline) = word.text.split_once('=').map_or((word.text, None), |(key, value)| (key, Some(value)));
+        let (key, inline) = text.split_once('=').map_or((text, None), |(key, value)| (key, Some(value)));
         let (rank, short) = match key {
             "-fsSL" if inline.is_none() => (0, None),
             "-X" => (1, None),
@@ -157,6 +440,7 @@ fn check_curl<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a s
         }
         let end = index + usize::from(rank != 0 && inline.is_none());
         let Some(value) = words.get(end) else { return Vec::new() };
+        let Some(value_text) = value.text else { return Vec::new() };
         if let Some(message) = short {
             violations.push((word.node, "sh-curl", message));
         }
@@ -164,7 +448,7 @@ fn check_curl<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a s
             violations.push((word.node, "sh-curl", "order -fsSL, -X, -H, and data options as in the template"));
         }
         if rank == 2
-            && let Some((header, _)) = inline.unwrap_or(value.text).split_once(':')
+            && let Some((header, _)) = inline.unwrap_or(value_text).split_once(':')
             && !header.starts_with('@')
             && header.bytes().any(|b| b.is_ascii_uppercase())
         {
@@ -182,11 +466,25 @@ fn check_curl<'a>(call: &'a serde_json::Value, words: &[Word<'a>]) -> Vec<(&'a s
     if !has_flags {
         violations.push((words[0].node, "sh-curl", "use -fsSL in the curl template"));
     }
-    add_fold(call, words, &groups, &mut violations);
+    add_fold(
+        call,
+        words,
+        &groups,
+        "keep up to three option groups on one line",
+        "keep operands on the first line and each option with its value on its own line",
+        &mut violations,
+    );
     violations
 }
 
-fn add_fold<'a>(call: &'a serde_json::Value, words: &[Word<'a>], groups: &[Group<'_>], findings: &mut Vec<(&'a serde_json::Value, &'static str, &'static str)>) {
+fn add_fold<'a>(
+    call: &'a serde_json::Value,
+    words: &[Word<'a>],
+    groups: &[Group<'_>],
+    inline_message: &'static str,
+    spaced_message: &'static str,
+    findings: &mut Vec<(&'a serde_json::Value, &'static str, &'static str)>,
+) {
     if words.iter().any(|word| word.multiline) {
         return;
     }
@@ -207,11 +505,7 @@ fn add_fold<'a>(call: &'a serde_json::Value, words: &[Word<'a>], groups: &[Group
             && next == words.len()
     };
     if !valid {
-        let message = if groups.len() <= 3 {
-            "keep up to three option groups on one line"
-        } else {
-            "keep operands on the first line and each option with its value on its own line"
-        };
+        let message = if groups.len() <= 3 { inline_message } else { spaced_message };
         findings.push((call, "sh-command-fold", message));
     }
 }

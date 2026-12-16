@@ -216,7 +216,7 @@ fn explicit_bash_and_zsh_files_are_rejected_as_unsupported() {
 #[test]
 fn explicit_shell_dialects_apply_to_file_inputs() {
     let dir = TempDir::new();
-    let script = dir.write("zsh-only.sh", "x=${(q)value}\nprint -r -- $x\n");
+    let script = dir.write("zsh-only.sh", "x=\"${(q)value}\"\nprint -r -- \"${x}\"\n");
     let zsh = run(&["check", "--dialect", "zsh", script.to_str().expect("path")], None);
     assert_eq!(zsh.status.code(), Some(0), "{zsh:?}");
     assert!(String::from_utf8_lossy(&zsh.stdout).contains("checked 1 files, 1 blocks, 0 findings"), "{zsh:?}");
@@ -235,12 +235,76 @@ fn rules_and_explain_show_shell_metadata_without_running_parser() {
     let stdout = String::from_utf8_lossy(&rules.stdout);
     assert!(stdout.contains("sh-args"), "{stdout}");
     assert!(stdout.contains("sh-no-variadic-args"), "{stdout}");
+    assert!(stdout.contains("sh-quote-data"), "{stdout}");
+    assert!(stdout.contains("sh-var-ref"), "{stdout}");
+    for code in [
+        "sh-short-circuit-jump",
+        "sh-array-ref",
+        "sh-declare-assign",
+        "sh-array-fold",
+        "sh-heredoc-delimiter",
+        "sh-no-eval-source",
+        "sh-sudo-tee",
+    ] {
+        assert!(stdout.contains(code), "{stdout}");
+    }
     let explain = run_with_path(&["explain", "sh-no-variadic-args"], None, path);
     assert_eq!(explain.status.code(), Some(0), "{explain:?}");
     let stdout = String::from_utf8_lossy(&explain.stdout);
     assert!(stdout.contains("Applies to:"), "{stdout}");
     assert!(stdout.contains("$@"), "{stdout}");
     assert!(explain.stderr.is_empty(), "{explain:?}");
+    let explain_quote = run_with_path(&["explain", "sh-quote-data"], None, path);
+    assert_eq!(explain_quote.status.code(), Some(0), "{explain_quote:?}");
+    let stdout = String::from_utf8_lossy(&explain_quote.stdout);
+    assert!(stdout.contains("sh-quote-data") && stdout.contains("Applies to:"), "{stdout}");
+    assert!(explain_quote.stderr.is_empty(), "{explain_quote:?}");
+    let explain_var = run_with_path(&["explain", "sh-var-ref"], None, path);
+    assert_eq!(explain_var.status.code(), Some(0), "{explain_var:?}");
+    let stdout = String::from_utf8_lossy(&explain_var.stdout);
+    assert!(stdout.contains("sh-var-ref") && stdout.contains("Applies to:"), "{stdout}");
+    assert!(explain_var.stderr.is_empty(), "{explain_var:?}");
+    let explain_eval = run_with_path(&["explain", "sh-no-eval-source"], None, path);
+    assert_eq!(explain_eval.status.code(), Some(0), "{explain_eval:?}");
+    let stdout = String::from_utf8_lossy(&explain_eval.stdout);
+    assert!(stdout.contains("sh-no-eval-source") && stdout.contains("Applies to:"), "{stdout}");
+    assert!(explain_eval.stderr.is_empty(), "{explain_eval:?}");
+    let explain_array = run_with_path(&["explain", "sh-array-fold"], None, path);
+    assert_eq!(explain_array.status.code(), Some(0), "{explain_array:?}");
+    let stdout = String::from_utf8_lossy(&explain_array.stdout);
+    assert!(stdout.contains("sh-array-fold") && stdout.contains("Applies to:"), "{stdout}");
+    assert!(explain_array.stderr.is_empty(), "{explain_array:?}");
+}
+#[test]
+fn check_stdin_reports_check_only_structure_and_command_rules() {
+    let source = b"function setup() {\n    local out\n    out=\"value\"\n    false || return 1\n    printf '%s\\n' ${items[@]}\n}\ncat <<END\nliteral\nEND\neval \"${payload}\"\ncat > /etc/app.conf\n";
+    let checked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(source));
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    let findings = body["findings"].as_array().expect("findings array");
+    let expected = [
+        ("sh-declare-assign", "sh-structure"),
+        ("sh-short-circuit-jump", "sh-structure"),
+        ("sh-array-ref", "sh-structure"),
+        ("sh-heredoc-delimiter", "sh-command"),
+        ("sh-no-eval-source", "sh-command"),
+        ("sh-sudo-tee", "sh-command"),
+    ];
+    assert_eq!(findings.len(), expected.len(), "{body}");
+    for (code, rule) in expected {
+        let matched: Vec<_> = findings.iter().filter(|finding| finding["code"] == code).collect();
+        assert_eq!(matched.len(), 1, "{body}");
+        assert_eq!(matched[0]["rule"], rule, "{body}");
+        assert_eq!(matched[0]["fixable"], false, "{body}");
+    }
+    let fixed = run(&["fix", "--stdin", "--lang", "sh"], Some(source));
+    assert_eq!(fixed.status.code(), Some(1), "{fixed:?}");
+    assert_eq!(fixed.stdout, source);
+    let stderr = String::from_utf8_lossy(&fixed.stderr);
+    for (code, _) in expected {
+        assert!(stderr.contains(code), "{stderr}");
+    }
 }
 #[test]
 fn fix_stdin_preserves_nonfixable_and_clean_shell_source() {
@@ -296,6 +360,126 @@ fn fix_previews_and_rechecks_only_the_function_header_edit() {
     assert_eq!(second.status.code(), Some(0), "{second:?}");
     assert_eq!(second.stdout, first.stdout);
     assert!(second.stderr.is_empty(), "{second:?}");
+}
+#[test]
+fn fix_stdin_folds_bash_array_elements_to_one_per_line() {
+    let source = b"#!/usr/bin/env bash\ndirectories=(bin \"etc\"\n    \"lib\")\n";
+    let fixed = b"#!/usr/bin/env bash\ndirectories=(\n    \"bin\"\n    \"etc\"\n    \"lib\"\n)\n";
+    let checked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(source));
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    let findings = body["findings"].as_array().expect("findings array");
+    assert_eq!(findings.len(), 2, "{body}");
+    assert_eq!(findings[0]["rule"], "sh-structure", "{body}");
+    assert_eq!(findings[0]["code"], "sh-array-fold", "{body}");
+    assert_eq!(findings[0]["line"], 2, "{body}");
+    assert_eq!(findings[0]["column"], 13, "{body}");
+    assert_eq!(findings[0]["fixable"], true, "{body}");
+    assert_eq!(findings[1]["code"], "sh-quote-data", "{body}");
+    assert_eq!(findings[1]["fixable"], true, "{body}");
+    let first = run(&["fix", "--stdin", "--lang", "sh"], Some(source));
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(first.stdout, fixed);
+    assert!(String::from_utf8_lossy(&first.stderr).contains("applied_codes=[\"sh-array-fold\", \"sh-quote-data\"]"), "{first:?}");
+    let second = run(&["fix", "--stdin", "--lang", "sh"], Some(&first.stdout));
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert_eq!(second.stdout, fixed);
+    assert!(second.stderr.is_empty(), "{second:?}");
+}
+#[test]
+fn fix_quotes_plain_assignment_data_without_losing_trailing_comments() {
+    let dir = TempDir::new();
+    let source = "#!/usr/bin/env bash\nREQUIRED_RUBY_VERSION=3.4 # Homebrew formula requires Ruby 3.4\n";
+    let fixed = "#!/usr/bin/env bash\nREQUIRED_RUBY_VERSION=\"3.4\" # Homebrew formula requires Ruby 3.4\n";
+    let script = dir.write("formula.sh", source);
+    let path = script.to_str().expect("path");
+    let checked = run(&["check", "--json", path], None);
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    assert_eq!(body["summary"], serde_json::json!({"files": 1, "blocks": 1, "findings": 1}), "{body}");
+    let findings = body["findings"].as_array().expect("findings array");
+    assert_eq!(findings.len(), 1, "{body}");
+    assert_eq!(findings[0]["rule"], "sh-structure", "{body}");
+    assert_eq!(findings[0]["code"], "sh-quote-data", "{body}");
+    assert_eq!(findings[0]["line"], 2, "{body}");
+    assert_eq!(findings[0]["fixable"], true, "{body}");
+    let dry = run(&["fix", "--dry-run", "--diff", "--file", path], None);
+    assert_eq!(dry.status.code(), Some(1), "{dry:?}");
+    let patch = String::from_utf8_lossy(&dry.stdout);
+    assert!(patch.contains("-REQUIRED_RUBY_VERSION=3.4 # Homebrew formula requires Ruby 3.4\n"), "{patch}");
+    assert!(patch.contains("+REQUIRED_RUBY_VERSION=\"3.4\" # Homebrew formula requires Ruby 3.4\n"), "{patch}");
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("applied_codes=[\"sh-quote-data\"]"), "{dry:?}");
+    assert_eq!(std::fs::read_to_string(&script).expect("unchanged file"), source);
+    let written = run(&["fix", "--write", "--file", path], None);
+    assert_eq!(written.status.code(), Some(0), "{written:?}");
+    assert!(String::from_utf8_lossy(&written.stdout).contains("applied_codes=[\"sh-quote-data\"]"), "{written:?}");
+    assert!(written.stderr.is_empty(), "{written:?}");
+    assert_eq!(std::fs::read_to_string(&script).expect("fixed file"), fixed);
+    let rechecked = run(&["check", "--json", path], None);
+    assert_eq!(rechecked.status.code(), Some(0), "{rechecked:?}");
+    let after: serde_json::Value = serde_json::from_slice(&rechecked.stdout).expect("check JSON");
+    assert_eq!(after["summary"]["findings"], 0, "{after}");
+    assert_eq!(after["findings"], serde_json::json!([]), "{after}");
+}
+#[test]
+fn dynamic_assignment_rhs_stays_check_only() {
+    let source = b"#!/usr/bin/env bash\nREQUIRED_RUBY_VERSION=${RUBY_VERSION:-3.4}\n";
+    let checked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(source));
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    assert_eq!(body["findings"].as_array().expect("findings array").len(), 1, "{body}");
+    assert_eq!(body["findings"][0]["code"], "sh-quote-data", "{body}");
+    assert_eq!(body["findings"][0]["fixable"], false, "{body}");
+    let fixed = run(&["fix", "--stdin", "--lang", "sh"], Some(source));
+    assert_eq!(fixed.status.code(), Some(1), "{fixed:?}");
+    assert_eq!(fixed.stdout, source);
+    assert!(String::from_utf8_lossy(&fixed.stderr).contains("sh-quote-data"), "{fixed:?}");
+}
+#[test]
+fn fix_stdin_braces_quoted_reference_and_keeps_bare_argument_check_only() {
+    let source = b"readonly ARG_P1=\"$1\"\nreadonly ARG_P2=\"${2}\"\nprintf '%s\\n' \"$x\" $x\nprintf '%s\\n' \"$0\" $0\n";
+    let checked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(source));
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    assert_eq!(body["summary"], serde_json::json!({"files": 1, "blocks": 1, "findings": 5}), "{body}");
+    let findings = body["findings"].as_array().expect("findings array");
+    assert_eq!(findings.len(), 5, "{body}");
+    let expected = [(1, 18, true), (3, 16, true), (3, 20, false), (4, 16, true), (4, 20, false)];
+    for (finding, (line, column, fixable)) in findings.iter().zip(expected) {
+        assert_eq!(finding["rule"], "sh-structure", "{body}");
+        assert_eq!(finding["code"], "sh-var-ref", "{body}");
+        assert_eq!(finding["line"], line, "{body}");
+        assert_eq!(finding["column"], column, "{body}");
+        assert_eq!(finding["fixable"], fixable, "{body}");
+    }
+    let fixed = run(&["fix", "--stdin", "--lang", "sh"], Some(source));
+    assert_eq!(fixed.status.code(), Some(1), "{fixed:?}");
+    assert_eq!(
+        fixed.stdout,
+        b"readonly ARG_P1=\"${1}\"\nreadonly ARG_P2=\"${2}\"\nprintf '%s\\n' \"${x}\" $x\nprintf '%s\\n' \"${0}\" $0\n"
+    );
+    let stderr = String::from_utf8_lossy(&fixed.stderr);
+    assert!(stderr.contains("applied_codes=[\"sh-var-ref\"]"), "{stderr}");
+    assert!(stderr.contains("stdin.sh:3:22: sh-structure sh-var-ref warning:"), "{stderr}");
+    assert!(stderr.contains("stdin.sh:4:22: sh-structure sh-var-ref warning:"), "{stderr}");
+    let rechecked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(&fixed.stdout));
+    assert_eq!(rechecked.status.code(), Some(1), "{rechecked:?}");
+    assert!(rechecked.stderr.is_empty(), "{rechecked:?}");
+    let after: serde_json::Value = serde_json::from_slice(&rechecked.stdout).expect("check JSON");
+    assert_eq!(after["summary"], serde_json::json!({"files": 1, "blocks": 1, "findings": 2}), "{after}");
+    let remaining = after["findings"].as_array().expect("findings array");
+    assert_eq!(remaining.len(), 2, "{after}");
+    for (finding, (line, column)) in remaining.iter().zip([(3, 22), (4, 22)]) {
+        assert_eq!(finding["rule"], "sh-structure", "{after}");
+        assert_eq!(finding["code"], "sh-var-ref", "{after}");
+        assert_eq!(finding["line"], line, "{after}");
+        assert_eq!(finding["column"], column, "{after}");
+        assert_eq!(finding["fixable"], false, "{after}");
+    }
 }
 #[cfg(unix)]
 #[test]

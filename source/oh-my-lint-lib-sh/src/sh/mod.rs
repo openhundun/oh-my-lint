@@ -142,6 +142,7 @@ fn shebang_dialect(path: &Path, text: &str) -> Result<Option<Dialect>> {
 #[cfg(test)]
 mod tests {
     use super::{Dialect, analyze, fix, format};
+    use oh_my_lint_lib_core::engine::LocatedFinding;
     use std::path::Path;
     fn codes(source: &str) -> Vec<String> {
         analyze(Path::new("script.sh"), source, None)
@@ -150,6 +151,33 @@ mod tests {
             .into_iter()
             .map(|located| located.finding.code.expect("rule code"))
             .collect()
+    }
+    fn var_ref_findings<'a>(text: &'a str, findings: &[LocatedFinding]) -> Vec<(bool, &'a str)> {
+        findings
+            .iter()
+            .filter(|located| located.finding.code.as_deref() == Some("sh-var-ref"))
+            .map(|located| {
+                assert_eq!(located.finding.rule, "sh-structure");
+                (located.fixable, &text[located.finding.span.start..located.finding.span.end])
+            })
+            .collect()
+    }
+    fn var_refs(source: &str, hint: Option<Dialect>) -> Vec<(bool, &str)> {
+        let analysis = analyze(Path::new("script.sh"), source, hint).expect("analyze");
+        var_ref_findings(source, &analysis.findings)
+    }
+    fn assert_rule_check_only(source: &str, hint: Option<Dialect>, rule: &str, code: &str, expected: usize) {
+        let analysis = analyze(Path::new("script.sh"), source, hint).expect("analyze");
+        let target: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some(code)).collect();
+        assert_eq!(target.len(), expected, "{code}: {:?}", analysis.findings);
+        assert!(target.iter().all(|located| located.finding.rule == rule && !located.fixable), "{code}: {:?}", target);
+        let result = fix(Path::new("script.sh"), source, hint).expect("fix");
+        assert_eq!(result.text, source);
+        assert!(result.applied.is_empty(), "{code}: {:?}", result.applied);
+        assert!(result.applied_codes.is_empty(), "{code}: {:?}", result.applied_codes);
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some(code)).collect();
+        assert_eq!(remaining.len(), expected);
+        assert!(remaining.iter().all(|located| located.finding.rule == rule && !located.fixable));
     }
     #[test]
     fn resolves_dialect_from_hint_and_shebang() {
@@ -218,12 +246,12 @@ mod tests {
     }
     #[test]
     fn rejects_positional_reads_outside_their_own_leading_capture() {
-        let source = "set -eu\nreadonly ARG_PATH=\"${1:-}\"\nreadonly ARG_P2=\"${2:-}\"\nreadonly ARG_P4=\"${3:-}\"\nfunction show() {\n    local arg_from=\"${1:-}\"\n    echo \"${arg_from}\"\n    local arg_p2=\"${2:-}\"\n    echo \"${10}\"\n}\nshow \"${ARG_PATH}\" \"$2\"\n";
+        let source = "set -eu\nreadonly ARG_PATH=\"${1:-}\"\nreadonly ARG_P2=\"${2:-}\"\nreadonly ARG_P4=\"${3:-}\"\nfunction show() {\n    local arg_from=\"${1:-}\"\n    echo \"${arg_from}\"\n    local arg_p2=\"${2:-}\"\n    echo \"${10}\"\n}\nshow \"${ARG_PATH}\" \"${2}\"\n";
         assert_eq!(codes(source), ["sh-script-args", "sh-function-args", "sh-function-args", "sh-script-args"]);
     }
     #[test]
     fn flags_variadic_reads_and_positional_replacement() {
-        let source = "#!/usr/bin/env bash\nfunction f() {\n    echo \"$@\" \"${*}\"\n    builtin shift\n    command set -e \"--\" a b\n    set alpha beta\n}\n";
+        let source = "#!/usr/bin/env bash\nfunction f() {\n    echo \"$@\" \"${*}\"\n    builtin shift\n    command set -e -- a\n    set alpha beta\n}\n";
         let analysis = analyze(Path::new("script.sh"), source, None).expect("analyze");
         let codes: Vec<_> = analysis.findings.iter().filter_map(|located| located.finding.code.as_deref()).collect();
         assert_eq!(codes, ["sh-no-variadic-args", "sh-no-variadic-args", "sh-no-shift", "sh-no-set-positional", "sh-no-set-positional"]);
@@ -290,6 +318,38 @@ mod tests {
         );
     }
     #[test]
+    fn folds_ordinary_command_arguments_from_the_first_option() {
+        let message = |source: &str| analyze(Path::new("script.sh"), source, None).expect("analyze").findings[0].finding.message.clone();
+        assert!(codes("retry 5 \"${git}\" \"fetch\" \"${progress[@]}\" \"--force\" \"origin\"\n").is_empty());
+        assert!(codes("retry 5 \"${git}\" \"fetch\" \"${progress[@]}\" \"--force\" \"--tags\" \"origin\"\n").is_empty());
+        assert!(codes("execute \"${git}\" config \"--bool\" \"fetch.prune\" \"true\"\n").is_empty());
+        assert!(codes("execute \"${git}\" config \"remote.origin.url\" \"${remote}\"\n").is_empty());
+        assert!(codes("sleep 1 \"a\" \"b\" \"c\" \"d\"\n").is_empty());
+        assert!(codes("printf '%s\\n' \"${a}\" \"${b}\"\n").is_empty());
+        let spaced = "execute \"${git}\" checkout \\\n    \"--quiet\" \\\n    \"--force\" \\\n    \"-B\" \"stable\"\n";
+        assert!(codes(spaced).is_empty());
+        let packed = "execute \"${git}\" checkout \"--quiet\" \"--force\" \"-B\" \"stable\"\n";
+        assert_eq!(codes(packed), ["sh-command-fold"]);
+        assert_eq!(message(packed), "keep the call prefix on the first line and each option group on its own line");
+        let partial = "execute \"${git}\" checkout \"--quiet\" \\\n    \"--force\" \"-B\" \"stable\"\n";
+        assert_eq!(codes(partial), ["sh-command-fold"]);
+        let split_prefix = "echo \"a\" \\\n    \"b\"\n";
+        assert_eq!(codes(split_prefix), ["sh-command-fold"]);
+        assert_eq!(message(split_prefix), "keep up to three argument groups on one line");
+        assert!(codes("printf '%s\\n' \"${a}\" \"line1\nline2\" \"${b}\"\n").is_empty());
+        assert!(codes("\"${cmd}\" \"a\" \"b\" \"c\" \"d\" \"e\" \"f\"\n").is_empty());
+        assert!(codes("\"$(printf a)\" \"x\" \"y\" \"z\" \"w\" \"v\"\n").is_empty());
+        let read_packed = "IFS='' read -r -n 1 -d '' \"${path}\"\n";
+        assert_eq!(codes(read_packed), ["sh-command-fold"]);
+        assert_eq!(message(read_packed), "keep the call prefix on the first line and each option group on its own line");
+        assert!(codes("IFS='' read \\\n    -r \\\n    -n 1 \\\n    -d '' \"${path}\"\n").is_empty());
+        assert_eq!(codes("IFS='' read -r \\\n    -n 1 \\\n    -d '' \"${path}\"\n"), ["sh-command-fold"]);
+        assert!(codes("grep -E \"pattern\" -q \"${file}\"\n").is_empty());
+        assert!(codes("echo a b c d\n").is_empty());
+        assert!(codes("sleep 1s \"a\" \"b\" \"c\" \"d\"\n").is_empty());
+        assert!(codes("echo \"a\" \"b\" \"c\" \"d\" -- \"e\"\n").is_empty());
+    }
+    #[test]
     fn formats_bash_text_through_stdin() {
         let source = "if true;then\necho  hi\nfi\n";
         let formatted = format(Path::new("script.sh"), source, None).expect("format");
@@ -309,5 +369,761 @@ mod tests {
         let error = format(Path::new("script.sh"), "if then\n", None).expect_err("format failure");
         assert!(error.to_string().contains("could not format"), "{error}");
         assert!(format(Path::new("script.sh"), "#!/usr/bin/env python3\n", None).is_err());
+    }
+    #[test]
+    fn quotes_plain_bash_assignment_data_with_crlf_utf8_and_comment_boundaries() {
+        let source = concat!(
+            "REQUIRED_RUBY_VERSION=3.4\r\n",
+            "local TAG=alpha_1\r\n",
+            "readonly DATA=/tmp/数据.txt\r\n",
+            "export APP_ENV=prod\r\n",
+            "declare MODE=fast\r\n",
+            "APP_MODE=prod APP_ENV=fast printf '%s\\n' plain \"${APP_ENV}\" # keep=raw\r\n",
+            "MAP[2]=index_val\r\n",
+            "APPEND+=tail_val\r\n",
+            "LIST=(one \"two\" 3.4)\r\n",
+            "LIST+=(x-y)\r\n",
+            "EMPTY=\r\n",
+            "local NO_VALUE\r\n",
+            "readonly QUOTED_ONE='one'\r\n",
+            "export QUOTED_TWO=\"two\"\r\n",
+            "GLOB=*.txt\r\n",
+            "TILDE=~/bin\r\n",
+            "BRACE=a{b,c}\r\n",
+            "BACKSLASH=foo\\ bar\r\n",
+        );
+        let expected = concat!(
+            "REQUIRED_RUBY_VERSION=\"3.4\"\r\n",
+            "local TAG=\"alpha_1\"\r\n",
+            "readonly DATA=\"/tmp/数据.txt\"\r\n",
+            "export APP_ENV=\"prod\"\r\n",
+            "declare MODE=\"fast\"\r\n",
+            "APP_MODE=\"prod\" APP_ENV=\"fast\" printf '%s\\n' plain \"${APP_ENV}\" # keep=raw\r\n",
+            "MAP[2]=\"index_val\"\r\n",
+            "APPEND+=\"tail_val\"\r\n",
+            "LIST=(\"one\" \"two\" \"3.4\")\r\n",
+            "LIST+=(\"x-y\")\r\n",
+            "EMPTY=\"\"\r\n",
+            "local NO_VALUE\r\n",
+            "readonly QUOTED_ONE='one'\r\n",
+            "export QUOTED_TWO=\"two\"\r\n",
+            "GLOB=*.txt\r\n",
+            "TILDE=~/bin\r\n",
+            "BRACE=a{b,c}\r\n",
+            "BACKSLASH=foo\\ bar\r\n",
+        );
+        let analysis = analyze(Path::new("script.sh"), source, None).expect("analyze bash assignments");
+        let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(quote.len(), 13);
+        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure" && located.fixable));
+        let spans: Vec<_> = quote.iter().map(|located| &source[located.finding.span.start..located.finding.span.end]).collect();
+        assert_eq!(
+            spans,
+            ["3.4", "alpha_1", "/tmp/数据.txt", "prod", "fast", "prod", "fast", "index_val", "tail_val", "one", "3.4", "x-y", ""]
+        );
+        let result = fix(Path::new("script.sh"), source, None).expect("fix bash assignments");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied, ["sh-structure"]);
+        assert_eq!(result.applied_codes, ["sh-quote-data"]);
+        assert!(result.remaining.iter().all(|located| located.finding.code.as_deref() != Some("sh-quote-data")));
+    }
+    #[test]
+    fn quotes_plain_zsh_scalar_data_and_checks_array_elements() {
+        let source = concat!(
+            "PLAIN=release-1.2+build,3:4%5@host\n",
+            "typeset ZTAG=zsh_1\n",
+            "declare ZDECL=zdecl\n",
+            "readonly ZDATA=/tmp/数据\n",
+            "local ZLOCAL=loc\n",
+            "export ZENV=env\n",
+            "print plain \"${PLAIN}\" # keep=raw\n",
+            "ZMAP[1]=zval\n",
+            "ZAPPEND+=ztail\n",
+            "ZLIST=(zplain \"zkept\" 3.5)\n",
+            "ZLIST+=(z-more)\n",
+            "ZEMPTY=\n",
+            "typeset NO_Z\n",
+            "ZQUOTED='one'\n",
+            "ZGLOB=*.zsh\n",
+            "ZTILDE=~/zsh\n",
+            "ZBRACE={a,b}\n",
+            "ZBACK=x\\ y\n",
+            "ZEQ==ls\n",
+        );
+        let expected = concat!(
+            "PLAIN=\"release-1.2+build,3:4%5@host\"\n",
+            "typeset ZTAG=\"zsh_1\"\n",
+            "declare ZDECL=\"zdecl\"\n",
+            "readonly ZDATA=\"/tmp/数据\"\n",
+            "local ZLOCAL=\"loc\"\n",
+            "export ZENV=\"env\"\n",
+            "print plain \"${PLAIN}\" # keep=raw\n",
+            "ZMAP[1]=\"zval\"\n",
+            "ZAPPEND+=\"ztail\"\n",
+            "ZLIST=(zplain \"zkept\" 3.5)\n",
+            "ZLIST+=(z-more)\n",
+            "ZEMPTY=\"\"\n",
+            "typeset NO_Z\n",
+            "ZQUOTED='one'\n",
+            "ZGLOB=*.zsh\n",
+            "ZTILDE=~/zsh\n",
+            "ZBRACE={a,b}\n",
+            "ZBACK=x\\ y\n",
+            "ZEQ==ls\n",
+        );
+        let analysis = analyze(Path::new("script.sh"), source, Some(Dialect::Zsh)).expect("analyze zsh assignments");
+        let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(quote.len(), 12);
+        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure"));
+        let diagnostics: Vec<_> = quote.iter().map(|located| (&source[located.finding.span.start..located.finding.span.end], located.fixable)).collect();
+        assert_eq!(
+            diagnostics,
+            [
+                ("release-1.2+build,3:4%5@host", true),
+                ("zsh_1", true),
+                ("zdecl", true),
+                ("/tmp/数据", true),
+                ("loc", true),
+                ("env", true),
+                ("zval", true),
+                ("ztail", true),
+                ("zplain", false),
+                ("3.5", false),
+                ("z-more", false),
+                ("", true)
+            ]
+        );
+        let result = fix(Path::new("script.sh"), source, Some(Dialect::Zsh)).expect("fix zsh assignments");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied, ["sh-structure"]);
+        assert_eq!(result.applied_codes, ["sh-quote-data"]);
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        let remaining_spans: Vec<_> = remaining.iter().map(|located| &result.text[located.finding.span.start..located.finding.span.end]).collect();
+        assert_eq!(remaining_spans, ["zplain", "3.5", "z-more"]);
+        assert!(remaining.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+    }
+    #[test]
+    fn reports_dynamic_and_nested_assignments_as_check_only() {
+        let dynamic = concat!(
+            "PARAM=$value printf ok\n",
+            "PARAM_PREFIX=prefix-$value\n",
+            "CMD=$(printf ok)\n",
+            "CMD_PREFIX=prefix-$(printf ok)\n",
+            "ARITH=$((1 + 2))\n",
+            "ARITH_PREFIX=prefix-$((1 + 2))\n",
+        );
+        let analysis = analyze(Path::new("script.sh"), dynamic, None).expect("analyze dynamic assignments");
+        let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(quote.len(), 6);
+        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+        let spans: Vec<_> = quote.iter().map(|located| &dynamic[located.finding.span.start..located.finding.span.end]).collect();
+        assert_eq!(spans, ["$value", "prefix-$value", "$(printf ok)", "prefix-$(printf ok)", "$((1 + 2))", "prefix-$((1 + 2))"]);
+        let result = fix(Path::new("script.sh"), dynamic, None).expect("check dynamic assignments");
+        assert_eq!(result.text, dynamic);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(remaining.len(), 6);
+        assert!(remaining.iter().all(|located| !located.fixable));
+        let zsh = "ZQ=${(q)word}\nZQ_MIXED=prefix-${(q)word}-suffix\n";
+        let analysis = analyze(Path::new("script.sh"), zsh, Some(Dialect::Zsh)).expect("analyze zsh dynamic assignments");
+        let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(quote.len(), 2);
+        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+        let result = fix(Path::new("script.sh"), zsh, Some(Dialect::Zsh)).expect("check zsh dynamic assignments");
+        assert_eq!(result.text, zsh);
+        assert!(result.applied_codes.is_empty());
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|located| !located.fixable));
+        let nested = concat!(
+            "cat <<EOF\n",
+            "literal=plain\n",
+            "$(INNER=1 echo hi)\n",
+            "EOF\n",
+            "cat <<'EOF'\n",
+            "QUOTED=still_literal\n",
+            "EOF\n",
+            "printf '%s\\n' `BACK=2`\n",
+        );
+        let analysis = analyze(Path::new("script.sh"), nested, None).expect("analyze nested assignments");
+        let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(quote.len(), 2);
+        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+        let spans: Vec<_> = quote.iter().map(|located| &nested[located.finding.span.start..located.finding.span.end]).collect();
+        assert_eq!(spans, ["1", "2"]);
+        let result = fix(Path::new("script.sh"), nested, None).expect("check nested assignments");
+        assert_eq!(result.text, nested);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|located| !located.fixable));
+    }
+    #[test]
+    fn braces_quoted_variable_references_without_changing_utf8_or_crlf() {
+        let source = "printf '%s\\n' \"pré-$name\" \"数据-$value\"\r\n";
+        let expected = "printf '%s\\n' \"pré-${name}\" \"数据-${value}\"\r\n";
+        for (path, hint) in [("script.sh", None), (".zshrc", Some(Dialect::Zsh))] {
+            assert_eq!(var_refs(source, hint), [(true, "$name"), (true, "$value")]);
+            let result = fix(Path::new(path), source, hint).expect("fix quoted refs");
+            assert_eq!(result.text, expected);
+            assert_eq!(result.applied_codes, ["sh-var-ref"]);
+            assert!(result.remaining.is_empty(), "{:?}", result.remaining);
+            let again = fix(Path::new(path), &result.text, hint).expect("second fix");
+            assert_eq!(again.text, result.text);
+            assert!(again.applied_codes.is_empty());
+        }
+    }
+    #[test]
+    fn resets_quote_context_in_command_and_process_substitution() {
+        let source = "printf '%s\\n' '$(echo \"$literal\")' \"$(echo \"$nested\")\" \"$(echo $inner)\" <(printf '%s' \"$proc\")\n";
+        let expected = "printf '%s\\n' '$(echo \"$literal\")' \"$(echo \"${nested}\")\" \"$(echo $inner)\" <(printf '%s' \"${proc}\")\n";
+        assert_eq!(var_refs(source, None), vec![(true, "$nested"), (false, "$inner"), (true, "$proc")]);
+        let result = fix(Path::new("script.sh"), source, None).expect("fix nested refs");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied, ["sh-structure"]);
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        assert_eq!(result.remaining.len(), 1, "{:?}", result.remaining);
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), vec![(false, "$inner")]);
+        let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
+        assert_eq!(again.text, result.text);
+        assert!(again.applied.is_empty());
+        assert!(again.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&again.text, &again.remaining), vec![(false, "$inner")]);
+    }
+    #[test]
+    fn keeps_non_scalar_and_zsh_assignments_check_only() {
+        let bash = "copy=prefix-$bare\ncopy_list=($bare ${naked})\nENV=$bare printf %s ${naked}\n";
+        let bash_expected = [(false, "$bare"), (false, "$bare"), (false, "${naked}"), (false, "$bare"), (false, "${naked}")];
+        assert_eq!(var_refs(bash, Some(Dialect::Bash)), bash_expected);
+        let result = fix(Path::new("script.sh"), bash, Some(Dialect::Bash)).expect("check bash assignments");
+        assert_eq!(result.text, bash);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), bash_expected);
+        assert!(result.remaining.iter().all(|located| !located.fixable));
+        let zsh = "zcopy=$bare\nzbraced=${naked}\nzmix=prefix-${naked}\nzlist=($bare ${naked})\n";
+        let zsh_expected = [(false, "$bare"), (false, "${naked}"), (false, "${naked}"), (false, "$bare"), (false, "${naked}")];
+        assert_eq!(var_refs(zsh, Some(Dialect::Zsh)), zsh_expected);
+        let result = fix(Path::new(".zshrc"), zsh, Some(Dialect::Zsh)).expect("check zsh assignments");
+        assert_eq!(result.text, zsh);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), zsh_expected);
+        assert!(result.remaining.iter().all(|located| !located.fixable));
+    }
+    #[test]
+    fn autowraps_bash_standalone_scalar_assignments_only() {
+        let source = "copy=$x\r\ncopy_braced=${x}\ncopy_quoted=\"$x\"\ncopy_arr[1]=$x\ncopy_append+=$x\ncopy_mixed=prefix-$x\n";
+        let source_expected = [(true, "$x"), (true, "${x}"), (true, "$x"), (false, "$x"), (false, "$x"), (false, "$x")];
+        assert_eq!(var_refs(source, Some(Dialect::Bash)), source_expected);
+        let result = fix(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("fix bash scalar assignments");
+        let expected = "copy=\"${x}\"\r\ncopy_braced=\"${x}\"\ncopy_quoted=\"${x}\"\ncopy_arr[1]=$x\ncopy_append+=$x\ncopy_mixed=prefix-$x\n";
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied, ["sh-structure"]);
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        let remaining = [(false, "$x"), (false, "$x"), (false, "$x")];
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), remaining);
+        assert!(result.remaining.iter().all(|located| !located.fixable));
+        let again = fix(Path::new("script.sh"), &result.text, Some(Dialect::Bash)).expect("second fix");
+        assert_eq!(again.text, result.text);
+        assert!(again.applied.is_empty());
+        assert!(again.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&again.text, &again.remaining), remaining);
+    }
+    #[test]
+    fn fixes_quoted_numeric_positionals_and_retains_function_argument_diagnostics() {
+        let source = concat!(
+            "function retry() {\n",
+            "    local tries=\"$1\"\n",
+            "    local n=\"$1\"\n",
+            "    printf '%s\\n' \"$name\" \"$0\"\n",
+            "}\n",
+        );
+        let expected = concat!(
+            "function retry() {\n",
+            "    local tries=\"${1}\"\n",
+            "    local n=\"${1}\"\n",
+            "    printf '%s\\n' \"${name}\" \"${0}\"\n",
+            "}\n",
+        );
+        for (path, hint) in [("script.sh", Some(Dialect::Bash)), (".zshrc", Some(Dialect::Zsh))] {
+            assert_eq!(var_refs(source, hint), [(true, "$1"), (true, "$1"), (true, "$name"), (true, "$0")]);
+            let result = fix(Path::new(path), source, hint).expect("fix quoted positional refs");
+            assert_eq!(result.text, expected);
+            assert_eq!(result.applied, ["sh-structure"]);
+            assert_eq!(result.applied_codes, ["sh-var-ref"]);
+            let positional: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-function-args")).collect();
+            assert_eq!(positional.len(), 2);
+            assert!(positional.iter().all(|located| located.finding.rule == "sh-args" && !located.fixable));
+            let spans: Vec<_> = positional.iter().map(|located| &result.text[located.finding.span.start..located.finding.span.end]).collect();
+            assert_eq!(spans, ["${1}", "${1}"]);
+            assert!(var_ref_findings(&result.text, &result.remaining).is_empty());
+            let again = fix(Path::new(path), &result.text, hint).expect("second fix");
+            assert_eq!(again.text, result.text);
+            assert!(again.applied.is_empty());
+            assert!(again.applied_codes.is_empty());
+        }
+    }
+    #[test]
+    fn keeps_positional_diagnostics_across_bash_standalone_numeric_assignment_fixes() {
+        let source = "VALUE=$1\nBRACED=${1}\n";
+        let expected = "VALUE=\"${1}\"\nBRACED=\"${1}\"\n";
+        assert_eq!(var_refs(source, Some(Dialect::Bash)), [(true, "$1"), (true, "${1}")]);
+        let analysis = analyze(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("analyze standalone positional assignments");
+        let before: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-script-args")).collect();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|located| located.finding.rule == "sh-args" && !located.fixable));
+        let result = fix(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("fix standalone positional assignments");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied, ["sh-structure"]);
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-script-args")).collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|located| located.finding.rule == "sh-args" && !located.fixable));
+        let spans: Vec<_> = remaining.iter().map(|located| &result.text[located.finding.span.start..located.finding.span.end]).collect();
+        assert_eq!(spans, ["${1}", "${1}"]);
+        assert!(var_ref_findings(&result.text, &result.remaining).is_empty());
+        let again = fix(Path::new("script.sh"), &result.text, Some(Dialect::Bash)).expect("second fix");
+        assert_eq!(again.text, result.text);
+        assert!(again.applied.is_empty());
+        assert!(again.applied_codes.is_empty());
+        assert!(var_ref_findings(&again.text, &again.remaining).is_empty());
+    }
+    #[test]
+    fn handles_numeric_digit_suffixes_in_quoted_positional_references() {
+        let bash = "printf '%s\\n' \"$10\"\n";
+        assert_eq!(var_refs(bash, Some(Dialect::Bash)), [(true, "$1")]);
+        let result = fix(Path::new("script.sh"), bash, Some(Dialect::Bash)).expect("fix bash digit suffix");
+        assert_eq!(result.text, "printf '%s\\n' \"${1}0\"\n");
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        assert!(var_ref_findings(&result.text, &result.remaining).is_empty());
+        let zsh = "print \"$10\" \"$1\\\n0\"\n";
+        assert_eq!(var_refs(zsh, Some(Dialect::Zsh)), [(false, "$1"), (false, "$1")]);
+        assert_rule_check_only(zsh, Some(Dialect::Zsh), "sh-structure", "sh-var-ref", 2);
+    }
+    #[test]
+    fn diagnoses_brace_only_patterns_regexes_and_modifiers_without_fix() {
+        let source = concat!(
+            "case \"${subject}\" in\n",
+            "    $pattern) printf '%s\\n' \"${ok}\" ;;\n",
+            "    ${braced}) printf '%s\\n' \"${done}\" ;;\n",
+            "esac\n",
+            "[[ \"${subject}\" == $pattern ]]\n",
+            "[[ \"${subject}\" != ${braced} ]]\n",
+            "[[ \"${subject}\" =~ $regex ]]\n",
+            "printf '%s\\n' \"${value#$prefix}\" \"${value%$suffix}\"\n",
+            "printf '%s\\n' \"${value/$old/$new}\"\n",
+            "printf '%s\\n' \"${value#${prefix}}\" \"${value%${suffix}}\"\n",
+            "printf '%s\\n' \"${value/${old}/${new}}\"\n",
+        );
+        let expected = [
+            (false, "$pattern"),
+            (false, "$pattern"),
+            (false, "$regex"),
+            (false, "$prefix"),
+            (false, "$suffix"),
+            (false, "$old"),
+            (false, "$new"),
+        ];
+        assert_eq!(var_refs(source, None), expected);
+        let result = fix(Path::new("script.sh"), source, None).expect("check patterns and modifiers");
+        assert_eq!(result.text, source);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), expected);
+        assert_eq!(result.remaining.len(), expected.len());
+        assert!(result.remaining.iter().all(|located| !located.fixable));
+    }
+    #[test]
+    fn skips_arithmetic_numeric_comparisons_and_non_identifiers() {
+        let source = concat!(
+            "printf '%s\\n' $(( $x + 1 )) \"${arr[$index]}\" \"${arr[@]:$offset:$slice}\" '${literal}' \\$escaped \"$变量\" \"${0}\" \"$$\" \"$?\" \"$#\" \"$!\" \"$-\"\n",
+            "[[ $left -eq $right ]]\n",
+        );
+        for (path, hint) in [("script.sh", None), (".zshrc", Some(Dialect::Zsh))] {
+            let analysis = analyze(Path::new(path), source, hint).expect("analyze arithmetic");
+            assert!(analysis.findings.is_empty(), "{:?}", analysis.findings);
+            let result = fix(Path::new(path), source, hint).expect("check arithmetic");
+            assert_eq!(result.text, source);
+            assert!(result.applied.is_empty());
+            assert!(result.applied_codes.is_empty());
+            assert!(result.remaining.is_empty(), "{:?}", result.remaining);
+        }
+    }
+    #[test]
+    fn keeps_heredoc_backticks_and_translation_strings_check_only() {
+        let source = concat!(
+            "cat <<EOF\n",
+            "$plain ${braced}\n",
+            "$(printf '%s\\n' \"$nested\")\n",
+            "EOF\n",
+            "cat <<'EOF'\n",
+            "$x $literal\n",
+            "EOF\n",
+            "printf '%s\\n' `echo \"$legacy\"`\n",
+            "printf '%s\\n' $\"$translated\"\n",
+        );
+        let expected = [(false, "$plain"), (false, "$nested"), (false, "$legacy"), (false, "$translated")];
+        assert_eq!(var_refs(source, None), expected);
+        let result = fix(Path::new("script.sh"), source, None).expect("check heredoc and backticks");
+        assert_eq!(result.text, source);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), expected);
+        assert_eq!(result.remaining.len(), expected.len());
+        assert!(result.remaining.iter().all(|located| !located.fixable));
+    }
+    #[test]
+    fn keeps_zsh_unbraced_modifiers_and_subscripts_check_only() {
+        let source = "print \"$x:h\" \"$x[1]\" \"${x:h}\" \"${x[1]}\" \"$x\\\n:h\"\nprint $x:h $x[1]\n";
+        let expected = [(false, "$x"), (false, "$x[1]"), (false, "$x"), (false, "$x"), (false, "$x[1]")];
+        assert_eq!(var_refs(source, Some(Dialect::Zsh)), expected);
+        let result = fix(Path::new(".zshrc"), source, Some(Dialect::Zsh)).expect("check zsh modifiers");
+        assert_eq!(result.text, source);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), expected);
+        assert_eq!(result.remaining.len(), expected.len());
+        assert!(result.remaining.iter().all(|located| !located.fixable));
+    }
+    #[test]
+    fn reports_short_circuit_jumps_but_not_nested_functions_or_substitutions() {
+        let source = concat!(
+            "function flow() {\n",
+            "    true && return\n",
+            "    false || exit\n",
+            "    while true; do\n",
+            "        true && break\n",
+            "    done\n",
+            "    for item in one two; do\n",
+            "        true && continue\n",
+            "    done\n",
+            "    true && echo \"$(return)\"\n",
+            "    false || echo 'return'\n",
+            "    true && if true; then\n",
+            "        return\n",
+            "    fi\n",
+            "    true && helper() {\n",
+            "        return\n",
+            "    }\n",
+            "}\n",
+        );
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            assert_rule_check_only(source, hint, "sh-structure", "sh-short-circuit-jump", 5);
+        }
+        let clean = concat!(
+            "function flow() {\n",
+            "    true && echo ready\n",
+            "    false || echo failed\n",
+            "    if true; then\n",
+            "        return\n",
+            "    fi\n",
+            "    while false; do\n",
+            "        break\n",
+            "    done\n",
+            "    if false; then\n",
+            "        exit\n",
+            "    fi\n",
+            "    for item in one two; do\n",
+            "        continue\n",
+            "    done\n",
+            "}\n",
+        );
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            assert_rule_check_only(clean, hint, "sh-structure", "sh-short-circuit-jump", 0);
+        }
+        assert!(codes(clean).is_empty());
+    }
+    #[test]
+    fn reports_custom_heredoc_delimiters_and_keeps_clean_heredocs() {
+        let custom = concat!("cat <<END\n", "body\n", "END\n", "cat <<'END'\n", "body\n", "END\n",);
+        assert_rule_check_only(custom, None, "sh-command", "sh-heredoc-delimiter", 2);
+        let clean = concat!(
+            "cat <<EOF\n",
+            "cat <<END\n",
+            "body\n",
+            "EOF\n",
+            "cat <<-EOF\n",
+            "\tcat <<END\n",
+            "\tbody\n",
+            "\tEOF\n",
+            "cat <<< \"inline\"\n",
+        );
+        assert_rule_check_only(clean, None, "sh-command", "sh-heredoc-delimiter", 0);
+        assert!(codes(clean).is_empty());
+    }
+    #[test]
+    fn reports_eval_and_dynamic_source_paths_but_allows_static_paths() {
+        let dynamic = concat!("eval \"${command}\"\n", "source \"${path}\"\n", ". \"${path}\"\n",);
+        assert_rule_check_only(dynamic, None, "sh-command", "sh-no-eval-source", 3);
+        let plain = "source \"$path\"\n";
+        let analysis = analyze(Path::new("script.sh"), plain, None).expect("analyze plain source");
+        let target: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-no-eval-source")).collect();
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0].finding.rule, "sh-command");
+        assert!(!target[0].fixable);
+        let clean = concat!(
+            "source \"/etc/profile\"\n",
+            "source '/etc/profile'\n",
+            ". /etc/profile\n",
+            ". \"/etc/profile\"\n",
+            "# eval \"${command}\"\n",
+            "echo 'eval \"${command}\"'\n",
+            "echo 'source \"$path\"'\n",
+            "echo '. \"${path}\"'\n",
+        );
+        assert_rule_check_only(clean, None, "sh-command", "sh-no-eval-source", 0);
+        assert!(codes(clean).is_empty());
+    }
+    #[test]
+    fn reports_sudo_and_argumentless_cat_redirects_only() {
+        let source = concat!("sudo install >file\n", "sudo install >>file\n", "cat >file\n",);
+        assert_rule_check_only(source, None, "sh-command", "sh-sudo-tee", 3);
+        let clean = concat!("cat <<EOF\n", "body\n", "EOF\n", "cat input >file\n",);
+        assert_rule_check_only(clean, None, "sh-command", "sh-sudo-tee", 0);
+        assert!(codes(clean).is_empty());
+    }
+    #[test]
+    fn reports_unquoted_array_expansions_and_keeps_controls() {
+        let source = "printf '%s\\n' $arr[@] ${arr[*]}\nprintf '%s\\n' ${arr[@]}\n";
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            let analysis = analyze(Path::new("script.sh"), source, hint).expect("analyze array refs");
+            let findings: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-array-ref")).collect();
+            assert_eq!(findings.len(), 4, "{:?}", analysis.findings);
+            assert!(findings.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+            let short_offset = source.find("$arr[@]").expect("short array offset");
+            assert_eq!(findings.iter().filter(|located| located.finding.span.start == short_offset).count(), 2);
+            assert!(findings.iter().any(|located| &source[located.finding.span.start..located.finding.span.end] == "${arr[@]}"));
+            let result = fix(Path::new("script.sh"), source, hint).expect("fix array refs");
+            assert_eq!(result.text, source);
+            assert_eq!(result.remaining.len(), 4);
+        }
+        let clean = concat!(
+            "printf '%s\\n' \"${arr[@]}\" \"${arr[0]}\"\n",
+            "printf '%s\\n' ${arr[0]} ${arr[i]} $((arr[0]))\n",
+            "# printf '%s\\n' $arr[@] ${arr[@]} ${arr[*]}\n",
+            "echo '$arr[@] ${arr[@]} ${arr[*]}'\n",
+        );
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            assert_rule_check_only(clean, hint, "sh-structure", "sh-array-ref", 0);
+        }
+        assert!(codes(clean).is_empty());
+    }
+    #[test]
+    fn reports_declaration_followed_by_standalone_same_name_assignment() {
+        let source = concat!("function configure() {\n", "    local value\n", "    value=\"${path}\"\n", "}\n",);
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            assert_rule_check_only(source, hint, "sh-structure", "sh-declare-assign", 1);
+        }
+        let controls = concat!(
+            "function configure() {\n",
+            "    local interrupted\n",
+            "    echo ready\n",
+            "    interrupted=\"x\"\n",
+            "    local renamed\n",
+            "    other=\"x\"\n",
+            "    local conditional\n",
+            "    if true; then\n",
+            "        echo ready\n",
+            "    fi\n",
+            "    conditional=\"x\"\n",
+            "    local branch\n",
+            "    if true; then\n",
+            "        branch=\"x\"\n",
+            "    fi\n",
+            "    local prefixed\n",
+            "    prefixed=\"x\" printf '%s\\n' ok\n",
+            "    local items\n",
+            "    items=(\"a\")\n",
+            "    local appended\n",
+            "    appended+=\"x\"\n",
+            "}\n",
+        );
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            assert_rule_check_only(controls, hint, "sh-structure", "sh-declare-assign", 0);
+        }
+        assert!(codes(controls).is_empty());
+    }
+    #[test]
+    fn accepts_packed_and_one_per_line_array_layouts_for_bash_and_zsh() {
+        let source = concat!(
+            "EMPTY=()\n",
+            "EMPTY_LINES=(\n",
+            ")\n",
+            "SINGLE=(\"only\")\n",
+            "SINGLE_LINES=(\n",
+            "    \"only\"\n",
+            ")\n",
+            "PACKED=(\"one\" \"two\" \"three\")\n",
+            "FOLDED=(\n",
+            "    \"one\"\n",
+            "    \"two\"\n",
+            "    \"three\"\n",
+            ")\n",
+            "MULTILINE=(\n",
+            "    \"line one\n",
+            "line two\"\n",
+            "    \"tail\"\n",
+            ")\n",
+        );
+        for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
+            let analysis = analyze(Path::new("script.sh"), source, hint).expect("analyze clean arrays");
+            assert!(analysis.findings.is_empty(), "{hint:?}: {:?}", analysis.findings);
+            let result = fix(Path::new("script.sh"), source, hint).expect("fix clean arrays");
+            assert_eq!(result.text, source);
+            assert!(result.applied.is_empty());
+            assert!(result.applied_codes.is_empty());
+        }
+        let indexed = "INDEXED_PACKED=([1]=\"one\" [2]=\"two\")\nINDEXED_FOLDED=(\n    [1]=\"one\"\n    [2]=\"two\"\n)\n";
+        let analysis = analyze(Path::new("script.sh"), indexed, Some(Dialect::Bash)).expect("analyze clean indexed arrays");
+        assert!(analysis.findings.is_empty(), "{:?}", analysis.findings);
+    }
+    #[test]
+    fn reports_and_fixes_mixed_bash_arrays_to_one_element_per_line() {
+        let source = concat!(
+            "directories=(\n",
+            "    \"bin\" \"etc\" \"include\"\n",
+            "    \"lib\"\n",
+            ")\n",
+            "packed=(\n",
+            "    \"one\" \"two\"\n",
+            ")\n",
+            "function setup() {\n",
+            "    group=(\n",
+            "        \"alpha\"\n",
+            "        \"beta\" \"gamma\"\n",
+            "    )\n",
+            "}\n",
+        );
+        let expected = concat!(
+            "directories=(\n",
+            "    \"bin\"\n",
+            "    \"etc\"\n",
+            "    \"include\"\n",
+            "    \"lib\"\n",
+            ")\n",
+            "packed=(\n",
+            "    \"one\"\n",
+            "    \"two\"\n",
+            ")\n",
+            "function setup() {\n",
+            "    group=(\n",
+            "        \"alpha\"\n",
+            "        \"beta\"\n",
+            "        \"gamma\"\n",
+            "    )\n",
+            "}\n",
+        );
+        let analysis = analyze(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("analyze mixed arrays");
+        let findings: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-array-fold")).collect();
+        assert_eq!(findings.len(), 3, "{:?}", analysis.findings);
+        assert!(findings.iter().all(|located| located.finding.rule == "sh-structure" && located.fixable), "{:?}", findings);
+        let spans: Vec<_> = findings.iter().map(|located| &source[located.finding.span.start..located.finding.span.end]).collect();
+        assert_eq!(
+            spans,
+            [
+                "(\n    \"bin\" \"etc\" \"include\"\n    \"lib\"\n)",
+                "(\n    \"one\" \"two\"\n)",
+                "(\n        \"alpha\"\n        \"beta\" \"gamma\"\n    )",
+            ]
+        );
+        let result = fix(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("fix mixed arrays");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied, ["sh-structure"]);
+        assert_eq!(result.applied_codes, ["sh-array-fold"]);
+        assert!(result.remaining.is_empty(), "{:?}", result.remaining);
+        let second = fix(Path::new("script.sh"), &result.text, Some(Dialect::Bash)).expect("second fix");
+        assert_eq!(second.text, result.text);
+        assert!(second.applied.is_empty());
+        assert!(second.applied_codes.is_empty());
+        assert!(second.remaining.is_empty(), "{:?}", second.remaining);
+    }
+    #[test]
+    fn fixes_multiline_element_boundaries_and_preserves_content() {
+        let source = concat!(
+            "shared=(\n",
+            "    \"line one\n",
+            "line two\" \"after\"\n",
+            "    \"tail\"\n",
+            ")\n",
+            "values=(\n",
+            "    \"alpha\" \"beta\"\n",
+            "    \"line one\n",
+            "line two\"\n",
+            ")\n",
+        );
+        let expected = concat!(
+            "shared=(\n",
+            "    \"line one\n",
+            "line two\"\n",
+            "    \"after\"\n",
+            "    \"tail\"\n",
+            ")\n",
+            "values=(\n",
+            "    \"alpha\"\n",
+            "    \"beta\"\n",
+            "    \"line one\n",
+            "line two\"\n",
+            ")\n",
+        );
+        let analysis = analyze(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("analyze multiline arrays");
+        let findings: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-array-fold")).collect();
+        assert_eq!(findings.len(), 2, "{:?}", analysis.findings);
+        assert!(findings.iter().all(|located| located.finding.rule == "sh-structure" && located.fixable), "{:?}", findings);
+        let result = fix(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("fix multiline arrays");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied_codes, ["sh-array-fold"]);
+        assert!(result.remaining.is_empty(), "{:?}", result.remaining);
+        let second = fix(Path::new("script.sh"), &result.text, Some(Dialect::Bash)).expect("second fix");
+        assert_eq!(second.text, result.text);
+        assert!(second.applied_codes.is_empty());
+        assert!(second.remaining.is_empty(), "{:?}", second.remaining);
+    }
+    #[test]
+    fn keeps_zsh_mixed_arrays_check_only() {
+        let source = "alias -g HASH='#'\nvalues=(\n    \"one\" HASH \"two\"\n    \"three\"\n)\n";
+        let analysis = analyze(Path::new("script.sh"), source, Some(Dialect::Zsh)).expect("analyze zsh mixed arrays");
+        let findings: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-array-fold")).collect();
+        assert_eq!(findings.len(), 1, "{:?}", analysis.findings);
+        assert_eq!(findings[0].finding.rule, "sh-structure");
+        assert!(!findings[0].fixable);
+        let result = fix(Path::new("script.sh"), source, Some(Dialect::Zsh)).expect("fix zsh mixed arrays");
+        assert_eq!(result.text, source);
+        assert!(result.applied.is_empty());
+        assert!(result.applied_codes.is_empty());
+        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-array-fold")).collect();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+    }
+    #[test]
+    fn keeps_indexed_heredoc_and_commented_arrays_check_only() {
+        let source = concat!(
+            "indexed=(\n",
+            "    [1]=\"one\" [2]=\"two\"\n",
+            "    [3]=\"three\"\n",
+            ")\n",
+            "empty_index=(\n",
+            "    [1]=\"one\" [2]=\n",
+            "    [3]=\"three\"\n",
+            ")\n",
+            "heredoc=(\"$(cat <<EOF)\" \"after\"\n",
+            "payload\n",
+            "EOF\n",
+            "    \"tail\")\n",
+            "commented=(\n",
+            "    \"one\" \"two\" # keep together\n",
+            "    \"three\"\n",
+            ")\n",
+        );
+        assert_rule_check_only(source, Some(Dialect::Bash), "sh-structure", "sh-array-fold", 4);
+        let pending = "cat <<EOF && values=(\"a\" \"b\"\nEOF\n    \"c\")\n";
+        assert_rule_check_only(pending, Some(Dialect::Bash), "sh-structure", "sh-array-fold", 1);
+    }
+    #[test]
+    fn keeps_crlf_mixed_bash_arrays_check_only() {
+        let source = "directories=(\r\n    \"bin\" \"etc\"\r\n    \"lib\"\r\n)\r\n";
+        assert_rule_check_only(source, Some(Dialect::Bash), "sh-structure", "sh-array-fold", 1);
     }
 }

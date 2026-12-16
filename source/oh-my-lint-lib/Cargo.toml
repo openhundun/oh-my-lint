@@ -4,13 +4,15 @@ name    = "oh-my-lint-lib"
 version = { workspace = true }
 
 [features]
-default = ["sql", "sh", "py"]
+default = ["sql", "sh", "py", "dockerfile"]
+dockerfile = ["dep:oh-my-lint-lib-dockerfile"]
 py      = ["dep:oh-my-lint-lib-py"]
 sh      = ["dep:oh-my-lint-lib-sh"]
 sql     = ["dep:oh-my-lint-lib-sql"]
 
 [dependencies]
 oh-my-lint-lib-core = { workspace = true }
+oh-my-lint-lib-dockerfile = { workspace = true, optional = true }
 oh-my-lint-lib-py   = { workspace = true, optional = true }
 oh-my-lint-lib-sh   = { workspace = true, optional = true }
 oh-my-lint-lib-sql  = { workspace = true, optional = true }

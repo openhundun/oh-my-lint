@@ -1,0 +1,9 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-dockerfile"
+version = { workspace = true }
+
+[dependencies]
+oh-my-lint-lib-core       = { workspace = true }
+tree-sitter               = { workspace = true }
+tree-sitter-containerfile = { workspace = true }

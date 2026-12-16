@@ -1,4 +1,4 @@
-//! SQL 与 Shell 整文件作为一块, Python 也按整文件分析; 语言由调用方显式给出, 路径不参与判定;
+//! SQL 与 Shell 整文件作为一块, Python 与 Dockerfile 也按整文件分析; 语言由调用方显式给出, 路径不参与判定;
 
 /// 源文件与其中的源码块; 块区间使用文件字节坐标;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +91,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
         crate::model::Language::Sql => sql_blocks(text),
         crate::model::Language::Shell => shell_blocks(text),
         crate::model::Language::Python => python_blocks(text),
+        crate::model::Language::Dockerfile => dockerfile_blocks(text),
     }
 }
 
@@ -107,6 +108,14 @@ fn python_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Python,
+    }]
+}
+
+fn dockerfile_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Dockerfile,
     }]
 }
 
@@ -165,6 +174,21 @@ mod tests {
         assert_eq!(document.blocks.len(), 1);
         assert!(document.blocks[0].text.is_empty());
         assert_eq!(document.blocks[0].language, Language::Shell);
+    }
+
+    #[test]
+    fn loads_dockerfile_files_as_one_exact_block() {
+        let text = "FROM docker.io/library/ubuntu:24.04\r\nRUN echo hi\n";
+        let document = crate::source::Document::from_text(std::path::PathBuf::from("Dockerfile"), text.to_owned(), Language::Dockerfile).expect("load");
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(document.blocks[0].text, text);
+        assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
+        assert_eq!(document.blocks[0].language, Language::Dockerfile);
+        let empty = crate::source::Document::from_text(std::path::PathBuf::from("Dockerfile"), String::new(), Language::Dockerfile).expect("load");
+        assert_eq!(empty.blocks.len(), 1);
+        assert!(empty.blocks[0].text.is_empty());
+        assert_eq!(empty.blocks[0].span, crate::span::Span::new(0, 0));
+        assert_eq!(empty.blocks[0].language, Language::Dockerfile);
     }
 
     #[test]

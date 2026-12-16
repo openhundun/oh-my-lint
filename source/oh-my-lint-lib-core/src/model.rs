@@ -7,6 +7,7 @@ pub enum Language {
     Sql,
     Shell,
     Python,
+    Dockerfile,
 }
 
 /// 诊断级别；风格类规则默认 `Warning`。

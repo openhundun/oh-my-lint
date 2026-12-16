@@ -1,6 +1,9 @@
-//! 按 feature 聚合 SQL, Shell 与 Python 实现的统一入口;
+//! 按 feature 聚合 SQL, Shell, Python 与 Dockerfile 实现的统一入口;
 
 pub use oh_my_lint_lib_core as core;
+
+#[cfg(feature = "dockerfile")]
+pub use oh_my_lint_lib_dockerfile::dockerfile;
 
 #[cfg(feature = "py")]
 pub use oh_my_lint_lib_py::py;

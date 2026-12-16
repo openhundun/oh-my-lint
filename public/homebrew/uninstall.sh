@@ -6,7 +6,7 @@
 
 set -u
 
-abort() {
+function abort() {
     printf "%s\n" "$@" >&2
     exit 1
 }
@@ -25,7 +25,7 @@ fi
 
 shopt -s extglob
 
-strip_s() {
+function strip_s() {
     local s
     for s in "$@"; do
         s="${s## }"
@@ -33,7 +33,7 @@ strip_s() {
     done
 }
 
-dir_children() {
+function dir_children() {
     local p
     for p in "$@"; do
         [[ -d "${p}" ]] || continue
@@ -57,23 +57,23 @@ opt_dry_run=""
 opt_skip_cache_and_logs=""
 
 # global status to indicate whether there is anything wrong.
-failed=false
+failed="false"
 
 un="$(uname)"
 case "${un}" in
 Linux)
-    ostype=linux
-    homebrew_prefix_default=/home/linuxbrew/.linuxbrew
+    ostype="linux"
+    homebrew_prefix_default="/home/linuxbrew/.linuxbrew"
     ;;
 Darwin)
-    ostype=macos
+    ostype="macos"
     if [[ "$(uname -m)" == "arm64" ]]; then
-        homebrew_prefix_default=/opt/homebrew
+        homebrew_prefix_default="/opt/homebrew"
     else
-        homebrew_prefix_default=/usr/local
+        homebrew_prefix_default="/usr/local"
     fi
-    realpath() {
-        cd "$(dirname "$1")" && echo "$(pwd -P)/$(basename "$1")"
+    function realpath() {
+        cd "$(dirname "${1}")" && echo "$(pwd -P)/$(basename "${1}")"
     }
     ;;
 *)
@@ -83,11 +83,17 @@ esac
 
 # string formatters
 if [[ -t 1 ]]; then
-    tty_escape() { printf "\033[%sm" "$1"; }
+    function tty_escape() {
+        printf "\033[%sm" "${1}"
+    }
 else
-    tty_escape() { :; }
+    function tty_escape() {
+        :
+    }
 fi
-tty_mkbold() { tty_escape "1;${1:-39}"; }
+function tty_mkbold() {
+    tty_escape "1;${1:-39}"
+}
 tty_blue="$(tty_mkbold 34)"
 tty_red="$(tty_mkbold 31)"
 tty_bold="$(tty_mkbold 39)"
@@ -95,7 +101,7 @@ tty_reset="$(tty_escape 0)"
 
 unset HAVE_SUDO_ACCESS # unset this from the environment
 
-have_sudo_access() {
+function have_sudo_access() {
     if [[ ! -x "/usr/bin/sudo" ]]; then
         return 1
     fi
@@ -117,9 +123,9 @@ have_sudo_access() {
     return "${HAVE_SUDO_ACCESS}"
 }
 
-shell_join() {
+function shell_join() {
     local arg
-    printf "%s" "$1"
+    printf "%s" "${1}"
     shift
     for arg in "$@"; do
         printf " "
@@ -127,9 +133,11 @@ shell_join() {
     done
 }
 
-resolved_pathname() { realpath "$1"; }
+function resolved_pathname() {
+    realpath "${1}"
+}
 
-pretty_print_pathnames() {
+function pretty_print_pathnames() {
     local p
     for p in "$@"; do
         if [[ -L "${p}" ]]; then
@@ -142,25 +150,25 @@ pretty_print_pathnames() {
     done
 }
 
-chomp() {
+function chomp() {
     printf "%s" "${1/"$'\n'"/}"
 }
 
-ohai() {
+function ohai() {
     printf "${tty_blue}==>${tty_bold} %s${tty_reset}\n" "$(shell_join "$@")"
 }
 
-warn() {
-    printf "${tty_red}Warning${tty_reset}: %s\n" "$(chomp "$1")"
+function warn() {
+    printf "${tty_red}Warning${tty_reset}: %s\n" "$(chomp "${1}")"
 }
 
-execute() {
+function execute() {
     if ! "$@"; then
         abort "$(printf "Failed during: %s" "$(shell_join "$@")")"
     fi
 }
 
-execute_sudo() {
+function execute_sudo() {
     local -a args=("$@")
     if have_sudo_access; then
         if [[ -n "${SUDO_ASKPASS-}" ]]; then
@@ -174,10 +182,10 @@ execute_sudo() {
     fi
 }
 
-system() {
+function system() {
     if ! "$@"; then
         warn "Failed during: $(shell_join "$@")"
-        failed=true
+        failed="true"
     fi
 }
 
@@ -185,8 +193,8 @@ system() {
 
 homebrew_prefix_candidates=()
 
-usage() {
-    cat << EOS
+function usage() {
+    cat << EOF
 Homebrew Uninstaller
 Usage: [NONINTERACTIVE=1] $0 [options]
     -p, --path=PATH  Sets Homebrew prefix. Defaults to ${homebrew_prefix_default}.
@@ -197,29 +205,43 @@ Usage: [NONINTERACTIVE=1] $0 [options]
     -n, --dry-run    Simulate uninstall but don't remove anything.
     -h, --help       Display this message.
     NONINTERACTIVE   Imply --force if NONINTERACTIVE is non-empty.
-EOS
+EOF
     exit "${1:-0}"
 }
 
 while [[ $# -gt 0 ]]; do
-    case "$1" in
+    case "${1}" in
     -p)
-        homebrew_prefix_candidates+=("$2")
+        homebrew_prefix_candidates+=("${2}")
         shift
         ;;
     --path)
-        homebrew_prefix_candidates+=("$2")
+        homebrew_prefix_candidates+=("${2}")
         shift
         ;;
-    -p*) homebrew_prefix_candidates+=("${1#-p}") ;;
-    --path=*) homebrew_prefix_candidates+=("${1#--path=}") ;;
-    --skip-cache-and-logs) opt_skip_cache_and_logs=1 ;;
-    -f | --force) opt_force=1 ;;
-    -q | --quiet) opt_quiet=1 ;;
-    -d | -n | --dry-run) opt_dry_run=1 ;;
-    -h | --help) usage ;;
+    -p*)
+        homebrew_prefix_candidates+=("${1#-p}")
+        ;;
+    --path=*)
+        homebrew_prefix_candidates+=("${1#--path=}")
+        ;;
+    --skip-cache-and-logs)
+        opt_skip_cache_and_logs="1"
+        ;;
+    -f | --force)
+        opt_force="1"
+        ;;
+    -q | --quiet)
+        opt_quiet="1"
+        ;;
+    -d | -n | --dry-run)
+        opt_dry_run="1"
+        ;;
+    -h | --help)
+        usage
+        ;;
     *)
-        warn "Unrecognized option: '$1'"
+        warn "Unrecognized option: '${1}'"
         usage 1
         ;;
     esac
@@ -227,26 +249,26 @@ while [[ $# -gt 0 ]]; do
 done
 
 homebrew_prefix_markers=(
-    bin/brew
-    etc/bash_completion.d/brew
-    share/doc/homebrew
-    share/man/man1/brew.1
-    share/man/man1/brew-cask.1
-    share/zsh/site-functions/_brew
-    share/zsh/site-functions/_brew_cask
-    share/fish/vendor_completions.d/brew.fish
-    var/homebrew
+    "bin/brew"
+    "etc/bash_completion.d/brew"
+    "share/doc/homebrew"
+    "share/man/man1/brew.1"
+    "share/man/man1/brew-cask.1"
+    "share/zsh/site-functions/_brew"
+    "share/zsh/site-functions/_brew_cask"
+    "share/fish/vendor_completions.d/brew.fish"
+    "var/homebrew"
 )
 homebrew_prefix_paths=(
     "${homebrew_prefix_markers[@]}"
-    share/man/man1/README.md
+    "share/man/man1/README.md"
 )
 homebrew_path_markers=(
-    .git
-    Homebrew
-    Library/Homebrew
-    Cellar
-    Caskroom
+    ".git"
+    "Homebrew"
+    "Library/Homebrew"
+    "Cellar"
+    "Caskroom"
     "${homebrew_prefix_markers[@]}"
 )
 
@@ -315,7 +337,7 @@ fi
 if [[ -s "${HOMEBREW_REPOSITORY}/.gitignore" ]]; then
     gitignore="$(< "${HOMEBREW_REPOSITORY}/.gitignore")"
 else
-    gitignore="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/brew/HEAD/.gitignore)"
+    gitignore="$(curl "https://raw.githubusercontent.com/Homebrew/brew/HEAD/.gitignore" -fsSL)"
 fi
 [[ -n "${gitignore}" ]] || abort "Failed to fetch Homebrew .gitignore!"
 
@@ -342,14 +364,14 @@ fi
     echo "${HOMEBREW_PREFIX}/Caskroom"
     [[ -n "${homebrew_paths_file}" ]] && echo "${homebrew_paths_file}"
 
-    [[ -n ${opt_skip_cache_and_logs} ]] || cat <<- EOS
+    [[ -n ${opt_skip_cache_and_logs} ]] || cat <<- EOF
 ${HOME}/Library/Caches/Homebrew
 ${HOME}/Library/Logs/Homebrew
 /Library/Caches/Homebrew
 ${HOME}/.cache/Homebrew
 ${HOMEBREW_CACHE:-}
 ${HOMEBREW_LOGS:-}
-EOS
+EOF
     if [[ "${ostype}" == macos ]]; then
         dir_children "/Applications" "${HOME}/Applications" | while read -r p2; do
             [[ $(resolved_pathname "${p2}") == "${HOMEBREW_CELLAR}"/* ]] && echo "${p2}"
@@ -374,7 +396,7 @@ fi
 # shellcheck disable=SC2016
 if [[ -n "${NONINTERACTIVE-}" ]]; then
     ohai 'Running in non-interactive mode because `$NONINTERACTIVE` is set.'
-    opt_force=1
+    opt_force="1"
 fi
 
 if [[ -t 0 && -z "${opt_force}" && -z "${opt_dry_run}" ]]; then
@@ -383,8 +405,8 @@ if [[ -t 0 && -z "${opt_force}" && -z "${opt_dry_run}" ]]; then
 fi
 
 [[ -n "${opt_quiet}" ]] || ohai "Removing Homebrew installation..."
-remove_path() {
-    local file="$1"
+function remove_path() {
+    local file="${1}"
     local p
     local err
     if err="$(rm -fr "${file}" 2>&1)"; then
@@ -409,13 +431,13 @@ if [[ -e "${HOMEBREW_CELLAR}" || -L "${HOMEBREW_CELLAR}" ]]; then
 fi
 
 if [[ -d "${HOMEBREW_PREFIX}" ]]; then
-    args=("${HOMEBREW_PREFIX}" -type l ! -exec /bin/test -e '{}' ';')
+    args=("${HOMEBREW_PREFIX}" "-type" "l" ! "-exec" "/bin/test" "-e" '{}' ';')
     if [[ -n "${opt_dry_run}" ]]; then
-        args+=(-print)
+        args+=("-print")
         echo "Would delete broken symlinks:"
         system /usr/bin/find "${args[@]}"
     else
-        args+=(-delete)
+        args+=("-delete")
         /usr/bin/find "${args[@]}" &> /dev/null || execute_sudo /usr/bin/find "${args[@]}"
     fi
 fi
@@ -437,21 +459,21 @@ for p in bin etc include lib libexec opt sbin share var Caskroom Cellar Homebrew
 done
 if [[ "${#paths[@]}" -gt 0 ]]; then
     if [[ "${ostype}" == macos ]]; then
-        args=("${paths[@]}" -name .DS_Store)
+        args=("${paths[@]}" "-name" ".DS_Store")
         if [[ -n "${opt_dry_run}" ]]; then
-            args+=(-print)
+            args+=("-print")
             echo "Would delete:"
         else
-            args+=(-delete)
+            args+=("-delete")
         fi
         execute_sudo /usr/bin/find "${args[@]}"
     fi
-    args=("${paths[@]}" -depth -type d -empty)
+    args=("${paths[@]}" "-depth" "-type" "d" "-empty")
     if [[ -n "${opt_dry_run}" ]]; then
-        args+=(-print)
+        args+=("-print")
         echo "Would remove directories:"
     else
-        args+=(-exec rmdir '{}' ';')
+        args+=("-exec" "rmdir" '{}' ';')
     fi
     execute_sudo /usr/bin/find "${args[@]}"
 fi

@@ -75,7 +75,7 @@ function step__shell() {
             --format json1 \
             --include "${report_only}" \
             --norc \
-            --shell bash || status=$?
+            --shell bash || status="$?"
         if [[ "${status}" -gt 1 ]]; then
             echo "error: shellcheck failed to analyze ${script}" >&2
             false
@@ -103,9 +103,9 @@ function step__smoke() {
     SMOKE_DIR="$(mktemp -d)"
     local smoke_sql="${SMOKE_DIR}/fixture.sql"
     local smoke_json="${SMOKE_DIR}/check.json"
-    local status=0
+    local status="0"
     printf 'select a, b, c, d from t where x = 1\n' > "${smoke_sql}"
-    "${binary}" check "${smoke_sql}" --json > "${smoke_json}" || status=$?
+    "${binary}" check "${smoke_sql}" --json > "${smoke_json}" || status="$?"
     if [[ "${status}" -ne 1 ]]; then
         echo "error: expected exit code 1 for findings, got ${status}" >&2
         return 1
@@ -114,7 +114,7 @@ function step__smoke() {
     if ! command -v python3 > /dev/null; then
         python_bin="python"
     fi
-    "${python_bin}" - "${smoke_json}" << 'PY'
+    "${python_bin}" - "${smoke_json}" << 'EOF'
 import json
 import sys
 
@@ -130,7 +130,7 @@ for finding in findings:
     if missing:
         raise SystemExit(f"error: missing finding keys: {sorted(missing)}")
 print("[step__smoke] PASS")
-PY
+EOF
 }
 
 function job__check() {
@@ -194,7 +194,7 @@ function job__package() {
         archive_win="$(cygpath -w "${archive}")"
         powershell.exe -NoProfile -Command "Compress-Archive -Path '${binary_win}' -DestinationPath '${archive_win}' -Force"
     else
-        COPYFILE_DISABLE=1 tar -czf "${archive}" -C "$(dirname "${binary}")" "${APP_NAME}"
+        COPYFILE_DISABLE="1" tar -czf "${archive}" -C "$(dirname "${binary}")" "${APP_NAME}"
     fi
     echo "[package] ${archive}"
 }

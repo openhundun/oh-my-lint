@@ -14,7 +14,7 @@ struct Cli {
 enum Command {
     /// Check SQL, Shell, and Python sources in files or directories.
     Check(CheckArgs),
-    /// Fix SQL blocks and safe Shell function headers. File inputs default to a dry run.
+    /// Fix SQL blocks and safe Shell edits, including plain assignment data. File inputs default to a dry run.
     Fix(FixArgs),
     /// List built-in rule families and their rule IDs.
     Rules(RulesArgs),

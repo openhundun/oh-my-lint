@@ -6,7 +6,7 @@
 
 set -u
 
-abort() {
+function abort() {
     printf "%s\n" "$@" >&2
     exit 1
 }
@@ -47,66 +47,76 @@ fi
 
 # string formatters
 if [[ -t 1 ]]; then
-    tty_escape() { printf "\033[%sm" "$1"; }
+    function tty_escape() {
+        printf "\033[%sm" "${1}"
+    }
 else
-    tty_escape() { :; }
+    function tty_escape() {
+        :
+    }
 fi
-tty_mkbold() { tty_escape "1;$1"; }
+function tty_mkbold() {
+    tty_escape "1;${1}"
+}
 tty_underline="$(tty_escape "4;39")"
 tty_blue="$(tty_mkbold 34)"
 tty_red="$(tty_mkbold 31)"
 tty_bold="$(tty_mkbold 39)"
 tty_reset="$(tty_escape 0)"
 
-shell_join() {
+function shell_join() {
     local arg
-    printf "%s" "$1"
+    printf "%s" "${1}"
     shift
     for arg in "$@"; do
         printf " %s" "${arg// /\ }"
     done
 }
 
-chomp() {
+function chomp() {
     printf "%s" "${1/"$'\n'"/}"
 }
 
-ohai() {
+function ohai() {
     printf "${tty_blue}==>${tty_bold} %s${tty_reset}\n" "$(shell_join "$@")"
 }
 
-warn() {
-    printf "${tty_red}Warning${tty_reset}: %s\n" "$(chomp "$1")" >&2
+function warn() {
+    printf "${tty_red}Warning${tty_reset}: %s\n" "$(chomp "${1}")" >&2
 }
 
-usage() {
-    cat << EOS
+function usage() {
+    cat << EOF
 Homebrew Installer
 Usage: [NONINTERACTIVE=1] [CI=1] install.sh [options]
     -p, --path=PATH  Set the installation prefix (no longer than the default).
     -h, --help       Display this message.
     NONINTERACTIVE   Install without prompting for user input
     CI               Install in CI mode (e.g. do not prompt for user input)
-EOS
+EOF
     exit "${1:-0}"
 }
 
 HOMEBREW_PREFIX=""
 while [[ $# -gt 0 ]]; do
-    case "$1" in
+    case "${1}" in
     -p | --path)
-        [[ -n "${2-}" ]] || abort "$1 requires a path."
-        HOMEBREW_PREFIX="$2"
+        [[ -n "${2-}" ]] || abort "${1} requires a path."
+        HOMEBREW_PREFIX="${2}"
         shift
         ;;
-    -p*) HOMEBREW_PREFIX="${1#-p}" ;;
+    -p*)
+        HOMEBREW_PREFIX="${1#-p}"
+        ;;
     --path=*)
         HOMEBREW_PREFIX="${1#--path=}"
         [[ -n "${HOMEBREW_PREFIX}" ]] || abort "--path requires a path."
         ;;
-    -h | --help) usage ;;
+    -h | --help)
+        usage
+        ;;
     *)
-        warn "Unrecognized option: '$1'"
+        warn "Unrecognized option: '${1}'"
         usage 1
         ;;
     esac
@@ -120,11 +130,11 @@ done
 if [[ -z "${NONINTERACTIVE-}" ]]; then
     if [[ -n "${CI-}" ]]; then
         warn 'Running in non-interactive mode because `$CI` is set.'
-        NONINTERACTIVE=1
+        NONINTERACTIVE="1"
     elif [[ ! -t 0 ]]; then
         if [[ -z "${INTERACTIVE-}" ]]; then
             warn 'Running in non-interactive mode because `stdin` is not a TTY.'
-            NONINTERACTIVE=1
+            NONINTERACTIVE="1"
         else
             warn 'Running in interactive mode despite `stdin` not being a TTY because `$INTERACTIVE` is set.'
         fi
@@ -141,9 +151,15 @@ fi
 
 # First check OS.
 case $(uname) in
-Linux) HOMEBREW_ON_LINUX=1 ;;
-Darwin) HOMEBREW_ON_MACOS=1 ;;
-*) abort "Homebrew is only supported on macOS and Linux." ;;
+Linux)
+    HOMEBREW_ON_LINUX="1"
+    ;;
+Darwin)
+    HOMEBREW_ON_MACOS="1"
+    ;;
+*)
+    abort "Homebrew is only supported on macOS and Linux."
+    ;;
 esac
 
 # Default installation paths.
@@ -187,7 +203,7 @@ else
     GROUP="$(id -gn)"
     TOUCH=("/bin/touch")
 fi
-INSTALL=("/usr/bin/install" -d -o "${USER}" -g "${GROUP}" -m "0755")
+INSTALL=("/usr/bin/install" "-d" "-o" "${USER}" "-g" "${GROUP}" "-m" "0755")
 
 HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-"${HOMEBREW_PREFIX_DEFAULT}"}"
 HOMEBREW_PREFIX="${HOMEBREW_PREFIX%/}"
@@ -211,7 +227,7 @@ case "${HOMEBREW_PREFIX}/" in
 *) ;;
 esac
 (
-    LC_ALL=C
+    LC_ALL="C"
     [[ "${#HOMEBREW_PREFIX}" -le "${#HOMEBREW_PREFIX_DEFAULT}" ]]
 ) || abort "The Homebrew prefix \"${HOMEBREW_PREFIX}\" is longer than the default prefix \"${HOMEBREW_PREFIX_DEFAULT}\"."
 
@@ -242,24 +258,24 @@ MACOS_NEWEST_UNSUPPORTED="28.0"
 # TODO: bump version when new macOS is released
 MACOS_OLDEST_SUPPORTED="15.0"
 
-REQUIRED_GIT_VERSION=2.7.0 # HOMEBREW_MINIMUM_GIT_VERSION in brew.sh in Homebrew/brew
+REQUIRED_GIT_VERSION="2.7.0" # HOMEBREW_MINIMUM_GIT_VERSION in brew.sh in Homebrew/brew
 
 # For Homebrew on Linux
-REQUIRED_RUBY_VERSION=3.4    # https://github.com/Homebrew/brew/pull/19779
-REQUIRED_GLIBC_VERSION=2.13  # https://docs.brew.sh/Homebrew-on-Linux#requirements
-REQUIRED_CURL_VERSION=7.41.0 # HOMEBREW_MINIMUM_CURL_VERSION in brew.sh in Homebrew/brew
+REQUIRED_RUBY_VERSION="3.4"    # https://github.com/Homebrew/brew/pull/19779
+REQUIRED_GLIBC_VERSION="2.13"  # https://docs.brew.sh/Homebrew-on-Linux#requirements
+REQUIRED_CURL_VERSION="7.41.0" # HOMEBREW_MINIMUM_CURL_VERSION in brew.sh in Homebrew/brew
 
 # no analytics during installation
-export HOMEBREW_NO_ANALYTICS_THIS_RUN=1
-export HOMEBREW_NO_ANALYTICS_MESSAGE_OUTPUT=1
+export HOMEBREW_NO_ANALYTICS_THIS_RUN="1"
+export HOMEBREW_NO_ANALYTICS_MESSAGE_OUTPUT="1"
 
 unset HAVE_SUDO_ACCESS # unset this from the environment
 
 if [[ -z "${HOMEBREW_NO_SUDO-}" && ! -x /usr/bin/sudo ]]; then
-    export HOMEBREW_NO_SUDO=1
+    export HOMEBREW_NO_SUDO="1"
 fi
 
-have_sudo_access() {
+function have_sudo_access() {
     if [[ -n "${HOMEBREW_NO_SUDO-}" || ! -x "/usr/bin/sudo" ]]; then
         return 1
     fi
@@ -281,13 +297,16 @@ have_sudo_access() {
         # Keep conservative detection in sync with Homebrew/brew's Library/Homebrew/utils/sudo.sh.
         # Do not update cached credentials while checking privileges.
         local sudo_output
-        if ! sudo_output="$(LC_ALL=C /usr/bin/sudo -n -k -l 2>&1)"; then
+        if ! sudo_output="$(LC_ALL="C" /usr/bin/sudo \
+                                -n \
+                                -k \
+                                -l 2>&1)"; then
             case "${sudo_output}" in
             *'The "no new privileges" flag is set'* | \
                 *"effective uid is not 0"* | \
                 *"must be owned by uid 0 and have the setuid bit set"* | \
                 *" is not in the sudoers file."* | *" is not allowed to run sudo on "* | *" may not run sudo on "*)
-                export HOMEBREW_NO_SUDO=1
+                export HOMEBREW_NO_SUDO="1"
                 return 1
                 ;;
             *) ;;
@@ -310,14 +329,16 @@ have_sudo_access() {
     return "${HAVE_SUDO_ACCESS}"
 }
 
-execute() {
+function execute() {
     if ! "$@"; then
         abort "$(printf "Failed during: %s" "$(shell_join "$@")")"
     fi
 }
 
-retry() {
-    local tries="$1" n="$1" pause=2
+function retry() {
+    local tries="${1}"
+    local n="${1}"
+    local pause="2"
     shift
     if ! "$@"; then
         while [[ $((--n)) -gt 0 ]]; do
@@ -332,7 +353,7 @@ retry() {
     fi
 }
 
-execute_sudo() {
+function execute_sudo() {
     if "$@" 2> /dev/null; then
         return
     fi
@@ -350,22 +371,25 @@ execute_sudo() {
     fi
 }
 
-getc() {
+function getc() {
     local save_state
     save_state="$(/bin/stty -g)"
     /bin/stty raw -echo
-    IFS='' read -r -n 1 -d '' "$@"
+    IFS='' read \
+        -r \
+        -n 1 \
+        -d '' "$@"
     /bin/stty "${save_state}"
 }
 
-ring_bell() {
+function ring_bell() {
     # Use the shell's audible bell.
     if [[ -t 1 ]]; then
         printf "\a"
     fi
 }
 
-wait_for_user() {
+function wait_for_user() {
     local c
     echo
     echo "Press ${tty_bold}RETURN${tty_reset}/${tty_bold}ENTER${tty_reset} to continue or any other key to abort:"
@@ -376,21 +400,21 @@ wait_for_user() {
     fi
 }
 
-major_minor() {
+function major_minor() {
     echo "${1%%.*}.$(
         x="${1#*.}"
         echo "${x%%.*}"
     )"
 }
 
-version_ge() {
+function version_ge() {
     [[ "${1%.*}" -gt "${2%.*}" ]] || [[ "${1%.*}" -eq "${2%.*}" && "${1#*.}" -ge "${2#*.}" ]]
 }
-version_lt() {
+function version_lt() {
     [[ "${1%.*}" -lt "${2%.*}" ]] || [[ "${1%.*}" -eq "${2%.*}" && "${1#*.}" -lt "${2#*.}" ]]
 }
 
-check_run_command_as_root() {
+function check_run_command_as_root() {
     [[ "${EUID:-${UID}}" == "0" ]] || return
 
     # Allow Azure Pipelines/GitHub Actions/Docker/Concourse/Kubernetes to do everything as root (as it's normal there)
@@ -401,7 +425,7 @@ check_run_command_as_root() {
     abort "Don't run this as root!"
 }
 
-should_install_command_line_tools() {
+function should_install_command_line_tools() {
     if [[ -n "${HOMEBREW_ON_LINUX-}" ]]; then
         return 1
     fi
@@ -409,69 +433,70 @@ should_install_command_line_tools() {
     ! [[ -e "/Library/Developer/CommandLineTools/usr/bin/git" ]] && have_sudo_access
 }
 
-get_permission() {
-    "${STAT_PRINTF[@]}" "${PERMISSION_FORMAT}" "$1"
+function get_permission() {
+    "${STAT_PRINTF[@]}" "${PERMISSION_FORMAT}" "${1}"
 }
 
-user_only_chmod() {
-    [[ -d "$1" ]] && [[ "$(get_permission "$1")" != 75[0145] ]]
+function user_only_chmod() {
+    [[ -d "${1}" ]] && [[ "$(get_permission "${1}")" != 75[0145] ]]
 }
 
-exists_but_not_writable() {
-    [[ -e "$1" ]] && ! [[ -r "$1" && -w "$1" && -x "$1" ]]
+function exists_but_not_writable() {
+    [[ -e "${1}" ]] && ! [[ -r "${1}" && -w "${1}" && -x "${1}" ]]
 }
 
-get_owner() {
-    "${STAT_PRINTF[@]}" "%u" "$1"
+function get_owner() {
+    "${STAT_PRINTF[@]}" "%u" "${1}"
 }
 
-file_not_owned() {
-    [[ "$(get_owner "$1")" != "$(id -u)" ]]
+function file_not_owned() {
+    [[ "$(get_owner "${1}")" != "$(id -u)" ]]
 }
 
-get_group() {
-    "${STAT_PRINTF[@]}" "%g" "$1"
+function get_group() {
+    "${STAT_PRINTF[@]}" "%g" "${1}"
 }
 
-file_not_grpowned() {
-    [[ " $(id -G "${USER}") " != *" $(get_group "$1") "* ]]
+function file_not_grpowned() {
+    [[ " $(id -G "${USER}") " != *" $(get_group "${1}") "* ]]
 }
 
 # Please sync with 'test_ruby()' in 'Library/Homebrew/utils/ruby.sh' from the Homebrew/brew repository.
-test_ruby() {
-    if [[ ! -x "$1" ]]; then
+function test_ruby() {
+    if [[ ! -x "${1}" ]]; then
         return 1
     fi
 
-    "$1" --enable-frozen-string-literal --disable=gems,did_you_mean,rubyopt -rrubygems -e \
+    "${1}" --enable-frozen-string-literal --disable=gems,did_you_mean,rubyopt -rrubygems -e \
         "abort if Gem::Version.new(RUBY_VERSION) < \
               Gem::Version.new('${REQUIRED_RUBY_VERSION}')" 2> /dev/null
 }
 
-test_curl() {
-    if [[ ! -x "$1" ]]; then
+function test_curl() {
+    if [[ ! -x "${1}" ]]; then
         return 1
     fi
 
-    if [[ "$1" == "/snap/bin/curl" ]]; then
-        warn "Ignoring $1 (curl snap is too restricted)"
+    if [[ "${1}" == "/snap/bin/curl" ]]; then
+        warn "Ignoring ${1} (curl snap is too restricted)"
         return 1
     fi
 
-    local curl_version_output curl_name_and_version
-    curl_version_output="$("$1" --version 2> /dev/null)"
+    local curl_version_output
+    local curl_name_and_version
+    curl_version_output="$("${1}" --version 2> /dev/null)"
     curl_name_and_version="${curl_version_output%% (*}"
     version_ge "$(major_minor "${curl_name_and_version##* }")" "$(major_minor "${REQUIRED_CURL_VERSION}")"
 }
 
-test_git() {
+function test_git() {
     # Use the real developer-tools Git instead of Apple's installer stub.
-    if [[ ! -x "$1" ]] || [[ -n "${HOMEBREW_ON_MACOS-}" && "$1" == "/usr/bin/git" ]]; then
+    if [[ ! -x "${1}" ]] || [[ -n "${HOMEBREW_ON_MACOS-}" && "${1}" == "/usr/bin/git" ]]; then
         return 1
     fi
 
     local git_version_output
-    git_version_output="$("$1" --version 2> /dev/null)" || return 1
+    git_version_output="$("${1}" --version 2> /dev/null)" || return 1
     if [[ "${git_version_output}" =~ "git version "([^ ]*).* ]]; then
         version_ge "$(major_minor "${BASH_REMATCH[1]}")" "$(major_minor "${REQUIRED_GIT_VERSION}")"
     else
@@ -480,7 +505,7 @@ test_git() {
 }
 
 # Search for the given executable in PATH (avoids a dependency on the `which` command)
-which() {
+function which() {
     # Alias to Bash built-in command `type -P`
     type -P "$@"
 }
@@ -488,7 +513,7 @@ which() {
 # Search PATH for the specified program that satisfies Homebrew requirements
 # function which is set above
 # shellcheck disable=SC2230
-find_tool() {
+function find_tool() {
     if [[ $# -ne 1 ]]; then
         return 1
     fi
@@ -497,18 +522,18 @@ find_tool() {
     while read -r executable; do
         if [[ "${executable}" != /* ]]; then
             warn "Ignoring ${executable} (relative paths don't work)"
-        elif "test_$1" "${executable}"; then
+        elif "test_${1}" "${executable}"; then
             echo "${executable}"
             break
         fi
-    done < <(which -a "$1")
+    done < <(which -a "${1}")
 }
 
-no_usable_ruby() {
+function no_usable_ruby() {
     [[ -z "$(find_tool ruby)" ]] || ! ruby -e "require 'erb'"
 }
 
-outdated_glibc() {
+function outdated_glibc() {
     local glibc_version
     glibc_version="$(ldd --version | sed -n '1p' | grep -o '[0-9.]*$' | grep -o '^[0-9]\+\.[0-9]\+')"
     version_lt "${glibc_version}" "${REQUIRED_GLIBC_VERSION}"
@@ -517,16 +542,16 @@ outdated_glibc() {
 if [[ -n "${HOMEBREW_ON_LINUX-}" ]] && no_usable_ruby; then
     if outdated_glibc; then
         abort "$(
-            cat << EOABORT
+            cat << EOF
 Homebrew requires Ruby ${REQUIRED_RUBY_VERSION} which was not found on your system.
 Homebrew portable Ruby requires Glibc version ${REQUIRED_GLIBC_VERSION} or newer,
 and your Glibc version is too old. See:
   ${tty_underline}https://docs.brew.sh/Homebrew-on-Linux#requirements${tty_reset}
 Please install Ruby ${REQUIRED_RUBY_VERSION} and add its location to your PATH.
-EOABORT
+EOF
         )"
     else
-        export HOMEBREW_FORCE_VENDOR_RUBY=1
+        export HOMEBREW_FORCE_VENDOR_RUBY="1"
     fi
 fi
 
@@ -542,7 +567,7 @@ fi
 
 # Create the system PATH entry only when it can be managed.
 if [[ -d /etc/paths.d && "${HOMEBREW_PREFIX}" == /opt/homebrew ]] && have_sudo_access; then
-    ADD_PATHS_D=1
+    ADD_PATHS_D="1"
 fi
 HOMEBREW_CORE="${HOMEBREW_REPOSITORY}/Library/Taps/homebrew/homebrew-core"
 
@@ -550,12 +575,12 @@ check_run_command_as_root
 
 if [[ -d "${HOMEBREW_PREFIX}" && ! -x "${HOMEBREW_PREFIX}" ]]; then
     abort "$(
-        cat << EOABORT
+        cat << EOF
 The Homebrew prefix ${tty_underline}${HOMEBREW_PREFIX}${tty_reset} exists but is not searchable.
 If this is not intentional, please restore the default permissions and
 try running the installer again:
     sudo chmod 775 ${HOMEBREW_PREFIX}
-EOABORT
+EOF
     )"
 fi
 
@@ -582,13 +607,13 @@ if [[ -n "${HOMEBREW_ON_MACOS-}" ]]; then
         ohai "${who} do not provide support for this ${what}."
 
         echo "$(
-            cat << EOS
+            cat << EOF
 This installation may not succeed.
 After installation, you will encounter build failures with some formulae.
 Please create pull requests instead of asking for help on Homebrew\'s GitHub,
 Twitter or any other official channels. You are responsible for resolving any
 issues you experience while you are running this ${what}.
-EOS
+EOF
         )
 " | tr -d "\\"
     fi
@@ -608,14 +633,35 @@ fi
 # Keep relatively in sync with
 # https://github.com/Homebrew/brew/blob/HEAD/Library/Homebrew/keg.rb
 directories=(
-    bin etc include lib libexec sbin share opt var
-    Frameworks
-    etc/bash_completion.d lib/pkgconfig
-    share/aclocal share/doc share/info share/locale share/man
-    share/man/man1 share/man/man2 share/man/man3 share/man/man4
-    share/man/man5 share/man/man6 share/man/man7 share/man/man8
-    var/log var/homebrew var/homebrew/linked
-    bin/brew
+    "bin"
+    "etc"
+    "include"
+    "lib"
+    "libexec"
+    "sbin"
+    "share"
+    "opt"
+    "var"
+    "Frameworks"
+    "etc/bash_completion.d"
+    "lib/pkgconfig"
+    "share/aclocal"
+    "share/doc"
+    "share/info"
+    "share/locale"
+    "share/man"
+    "share/man/man1"
+    "share/man/man2"
+    "share/man/man3"
+    "share/man/man4"
+    "share/man/man5"
+    "share/man/man6"
+    "share/man/man7"
+    "share/man/man8"
+    "var/log"
+    "var/homebrew"
+    "var/homebrew/linked"
+    "bin/brew"
 )
 group_chmods=()
 for dir in "${directories[@]}"; do
@@ -625,17 +671,29 @@ for dir in "${directories[@]}"; do
 done
 
 # zsh refuses to read from these directories if group writable
-directories=(share/zsh share/zsh/site-functions)
+directories=("share/zsh" "share/zsh/site-functions")
 zsh_dirs=()
 for dir in "${directories[@]}"; do
     zsh_dirs+=("${HOMEBREW_PREFIX}/${dir}")
 done
 
 directories=(
-    bin etc include lib libexec sbin share var opt
-    share/zsh share/zsh/site-functions
-    var/homebrew var/homebrew/linked
-    Cellar Caskroom Frameworks
+    "bin"
+    "etc"
+    "include"
+    "lib"
+    "libexec"
+    "sbin"
+    "share"
+    "var"
+    "opt"
+    "share/zsh"
+    "share/zsh/site-functions"
+    "var/homebrew"
+    "var/homebrew/linked"
+    "Cellar"
+    "Caskroom"
+    "Frameworks"
 )
 mkdirs=()
 for dir in "${directories[@]}"; do
@@ -826,12 +884,12 @@ if [[ -n "${xcode_path}" && "${xcode_path}" != / && -x "${xcode_path}/usr/bin/cl
     ! output="$(/usr/bin/xcrun clang 2>&1)" && [[ "${output}" == *"license"* ]]
 then
     abort "$(
-        cat << EOABORT
+        cat << EOF
 You have not agreed to the Xcode license.
 Before running the installer again please agree to the license by opening
 Xcode.app or running:
     sudo xcodebuild -license
-EOABORT
+EOF
     )"
 fi
 
@@ -839,18 +897,18 @@ USABLE_GIT="$(find_tool git)"
 if [[ -n "${HOMEBREW_ON_LINUX-}" ]]; then
     if [[ -z "$(command -v git)" ]]; then
         abort "$(
-            cat << EOABORT
+            cat << EOF
   You must install Git before installing Homebrew. See:
     ${tty_underline}https://docs.brew.sh/Installation${tty_reset}
-EOABORT
+EOF
         )"
     fi
     if [[ -z "${USABLE_GIT}" ]]; then
         abort "$(
-            cat << EOABORT
+            cat << EOF
   The version of Git that was found does not satisfy requirements for Homebrew.
   Please install Git ${REQUIRED_GIT_VERSION} or newer and add it to your PATH.
-EOABORT
+EOF
         )"
     fi
 else
@@ -868,19 +926,19 @@ fi
 
 if ! command -v curl > /dev/null; then
     abort "$(
-        cat << EOABORT
+        cat << EOF
 You must install cURL before installing Homebrew. See:
   ${tty_underline}https://docs.brew.sh/Installation${tty_reset}
-EOABORT
+EOF
     )"
 elif [[ -n "${HOMEBREW_ON_LINUX-}" ]]; then
     USABLE_CURL="$(find_tool curl)"
     if [[ -z "${USABLE_CURL}" ]]; then
         abort "$(
-            cat << EOABORT
+            cat << EOF
 The version of cURL that was found does not satisfy requirements for Homebrew.
 Please install cURL ${REQUIRED_CURL_VERSION} or newer and add it to your PATH.
-EOABORT
+EOF
         )"
     elif [[ "${USABLE_CURL}" != /usr/bin/curl ]]; then
         export HOMEBREW_CURL_PATH="${USABLE_CURL}"
@@ -927,7 +985,10 @@ ohai "Downloading and installing Homebrew..."
     if [[ -z "${LATEST_GIT_TAG}" ]]; then
         abort "Failed to query latest Homebrew/brew Git tag."
     fi
-    execute "${USABLE_GIT}" "checkout" "--quiet" "--force" "-B" "stable" "${LATEST_GIT_TAG}"
+    execute "${USABLE_GIT}" "checkout" \
+        "--quiet" \
+        "--force" \
+        "-B" "stable" "${LATEST_GIT_TAG}"
 
     if [[ "${HOMEBREW_REPOSITORY}" != "${HOMEBREW_PREFIX}" ]]; then
         if [[ "${HOMEBREW_REPOSITORY}" == "${HOMEBREW_PREFIX}/Homebrew" ]]; then
@@ -951,8 +1012,7 @@ ohai "Downloading and installing Homebrew..."
             execute "${USABLE_GIT}" "config" "--bool" "fetch.prune" "true"
             execute "${USABLE_GIT}" "config" "--bool" "core.autocrlf" "false"
             execute "${USABLE_GIT}" "config" "--bool" "core.symlinks" "true"
-            retry 5 "${USABLE_GIT}" "fetch" "--force" "${quiet_progress[@]}" \
-                "origin" "refs/heads/main:refs/remotes/origin/main"
+            retry 5 "${USABLE_GIT}" "fetch" "--force" "${quiet_progress[@]}" "origin" "refs/heads/main:refs/remotes/origin/main"
             execute "${USABLE_GIT}" "remote" "set-head" "origin" "--auto" > /dev/null
             execute "${USABLE_GIT}" "reset" "--hard" "origin/main"
 
@@ -966,10 +1026,13 @@ ohai "Downloading and installing Homebrew..."
             paths_file="$(/usr/bin/mktemp)" || abort "Failed to create a temporary file for /etc/paths.d/homebrew."
             trap '/bin/rm -f "${paths_file}"' EXIT
             printf "%s\n" "${HOMEBREW_PREFIX}/bin" > "${paths_file}" || abort "Failed to write to ${paths_file}."
-            execute_sudo /usr/bin/install -o root -g wheel -m 0644 "${paths_file}" /etc/paths.d/homebrew
+            execute_sudo /usr/bin/install \
+                -o root \
+                -g wheel \
+                -m 0644 "${paths_file}" /etc/paths.d/homebrew
         ) || exit 1
     elif [[ ":${PATH}:" != *":${HOMEBREW_PREFIX}/bin:"* ]]; then
-        PATH_WARN=1
+        PATH_WARN="1"
     fi
 
     execute "${HOMEBREW_PREFIX}/bin/brew" "update" "--force" "--quiet"
@@ -989,19 +1052,19 @@ ring_bell
 # Use an extra newline and bold to avoid this being missed.
 ohai "Homebrew has enabled anonymous aggregate formulae and cask analytics."
 echo "$(
-    cat << EOS
+    cat << EOF
 ${tty_bold}Read the analytics documentation (and how to opt-out) here:
   ${tty_underline}https://docs.brew.sh/Analytics${tty_reset}
 No analytics data has been sent yet (nor will any be during this ${tty_bold}install${tty_reset} run).
-EOS
+EOF
 )
 "
 
 ohai "Homebrew is run entirely by unpaid volunteers. Please consider donating:"
 echo "$(
-    cat << EOS
+    cat << EOF
   ${tty_underline}https://github.com/Homebrew/brew#donations${tty_reset}
-EOS
+EOF
 )
 "
 
@@ -1041,18 +1104,18 @@ esac
 
 if grep -qs "eval \"\$(${HOMEBREW_PREFIX}/bin/brew shellenv[^\"]*)\"" "${shell_rcfile}"; then
     if ! [[ -x "$(command -v brew)" ]]; then
-        cat << EOS
+        cat << EOF
 - Run this command in your terminal to add Homebrew to your ${tty_bold}PATH${tty_reset}:
     eval "\$(${HOMEBREW_PREFIX}/bin/brew shellenv${shellenv_suffix})"
-EOS
+EOF
     fi
 else
-    cat << EOS
+    cat << EOF
 - Run these commands in your terminal to add Homebrew to your ${tty_bold}PATH${tty_reset}:
     echo >> ${shell_rcfile}
     echo 'eval "\$(${HOMEBREW_PREFIX}/bin/brew shellenv${shellenv_suffix})"' >> ${shell_rcfile}
     eval "\$(${HOMEBREW_PREFIX}/bin/brew shellenv${shellenv_suffix})"
-EOS
+EOF
 fi
 
 if [[ -n "${non_default_repos}" ]]; then
@@ -1094,15 +1157,15 @@ if [[ -n "${HOMEBREW_ON_LINUX-}" ]]; then
         echo "    sudo apk add build-base"
     fi
 
-    cat << EOS
+    cat << EOF
   For more information, see:
     ${tty_underline}https://docs.brew.sh/Homebrew-on-Linux${tty_reset}
-EOS
+EOF
 fi
 
-cat << EOS
+cat << EOF
 - Run ${tty_bold}brew help${tty_reset} to get started
 - Further documentation:
     ${tty_underline}https://docs.brew.sh${tty_reset}
 
-EOS
+EOF

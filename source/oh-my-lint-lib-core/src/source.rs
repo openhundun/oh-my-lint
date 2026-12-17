@@ -92,6 +92,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
         crate::model::Language::Shell => shell_blocks(text),
         crate::model::Language::Python => python_blocks(text),
         crate::model::Language::Dockerfile => dockerfile_blocks(text),
+        crate::model::Language::Rust => rust_blocks(text),
     }
 }
 
@@ -116,6 +117,14 @@ fn dockerfile_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Dockerfile,
+    }]
+}
+
+fn rust_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Rust,
     }]
 }
 
@@ -189,6 +198,16 @@ mod tests {
         assert!(empty.blocks[0].text.is_empty());
         assert_eq!(empty.blocks[0].span, crate::span::Span::new(0, 0));
         assert_eq!(empty.blocks[0].language, Language::Dockerfile);
+    }
+
+    #[test]
+    fn loads_rust_files_as_one_exact_block() {
+        let text = "fn main() {\n    println!(\"hi\");\n}\r\n";
+        let document = crate::source::Document::from_text(std::path::PathBuf::from("main.rs"), text.to_owned(), Language::Rust).expect("load");
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(document.blocks[0].text, text);
+        assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
+        assert_eq!(document.blocks[0].language, Language::Rust);
     }
 
     #[test]

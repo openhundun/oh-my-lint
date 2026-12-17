@@ -1,4 +1,4 @@
-//! SQL, Shell, Python 与 Dockerfile 的检查, 局部修复和规则查询入口;
+//! SQL, Shell, Python, Dockerfile 与 Rust 的检查, 局部修复和规则查询入口;
 
 const SKIP_DIRECTORIES: &[&str] = &[".git", ".venv", "__pycache__", ".ruff_cache", "build", "dist", "node_modules", "target"];
 
@@ -12,7 +12,7 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check SQL, Shell, Python, and Dockerfile sources in files or directories.
+    /// Check SQL, Shell, Python, Dockerfile, and Rust sources or Cargo manifests in files or directories.
     Check(CheckArgs),
     /// Fix SQL blocks and safe Shell edits, including plain assignment data. File inputs default to a dry run.
     Fix(FixArgs),
@@ -20,7 +20,7 @@ enum Command {
     Rules(RulesArgs),
     /// Show documentation for a rule family or rule ID.
     Explain(ExplainArgs),
-    /// Format SQL, Shell, or Python source text read from standard input.
+    /// Format SQL, Shell, Python, or Rust source and manifest text read from standard input.
     Fmt(FmtArgs),
 }
 
@@ -30,6 +30,7 @@ enum LanguageArg {
     Sh,
     Py,
     Dockerfile,
+    Rs,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -53,12 +54,24 @@ struct CheckArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, py, dockerfile).
+    /// Stdin language (sql, sh, py, dockerfile, rs).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Dialect for inputs of the matching language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
     #[arg(long, value_enum)]
     dialect: Option<DialectArg>,
+    /// Rust Cargo manifests: fill missing features = [] on member dependency entries.
+    #[arg(long)]
+    features: bool,
+    /// Rust Cargo manifests: expand crates.io default features for explicit dependency versions (network).
+    #[arg(long)]
+    default_features: bool,
+    /// Rust Cargo manifests: shrink bare numeric versions to the shortest caret-equivalent form.
+    #[arg(long)]
+    normalize_versions: bool,
+    /// Rust Cargo manifests: expand each Cargo.toml input to workspace members through cargo metadata.
+    #[arg(long)]
+    workspace: bool,
     /// Output JSON.
     #[arg(long)]
     json: bool,
@@ -90,9 +103,21 @@ struct FixArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long)]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, py, dockerfile).
+    /// Stdin language (sql, sh, py, dockerfile, rs).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
+    /// Rust Cargo manifests: fill missing features = [] on member dependency entries.
+    #[arg(long)]
+    features: bool,
+    /// Rust Cargo manifests: expand crates.io default features for explicit dependency versions (network).
+    #[arg(long)]
+    default_features: bool,
+    /// Rust Cargo manifests: shrink bare numeric versions to the shortest caret-equivalent form.
+    #[arg(long)]
+    normalize_versions: bool,
+    /// Rust Cargo manifests: expand each Cargo.toml input to workspace members through cargo metadata.
+    #[arg(long)]
+    workspace: bool,
     /// Preview fixes without writing files; exit with status 1 if changes are needed.
     #[arg(long, conflicts_with = "write")]
     dry_run: bool,
@@ -118,12 +143,21 @@ struct FmtArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, py, dockerfile).
+    /// Stdin language (sql, sh, py, dockerfile, rs).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Dialect for the selected language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
     #[arg(long, value_enum)]
     dialect: Option<DialectArg>,
+    /// Rust Cargo manifests: fill missing features = [] on member dependency entries.
+    #[arg(long)]
+    features: bool,
+    /// Rust Cargo manifests: expand crates.io default features for explicit dependency versions (network).
+    #[arg(long)]
+    default_features: bool,
+    /// Rust Cargo manifests: shrink bare numeric versions to the shortest caret-equivalent form.
+    #[arg(long)]
+    normalize_versions: bool,
 }
 
 #[derive(clap::Args)]
@@ -145,6 +179,7 @@ enum SourceKind {
     Shell(Option<oh_my_lint_lib::sh::Dialect>),
     Python,
     Dockerfile,
+    Rust,
 }
 
 impl From<DialectArg> for SourceKind {
@@ -169,6 +204,7 @@ impl SourceKind {
             Self::Shell(_) => oh_my_lint_lib::core::model::Language::Shell,
             Self::Python => oh_my_lint_lib::core::model::Language::Python,
             Self::Dockerfile => oh_my_lint_lib::core::model::Language::Dockerfile,
+            Self::Rust => oh_my_lint_lib::core::model::Language::Rust,
         }
     }
 
@@ -181,6 +217,9 @@ impl SourceKind {
         }
         if matches!(self, Self::Dockerfile) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for dockerfile inputs".to_owned()));
+        }
+        if matches!(self, Self::Rust) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for rust inputs".to_owned()));
         }
         let dialect = Self::from(dialect);
         if self.language() != dialect.language() {
@@ -196,6 +235,7 @@ impl SourceKind {
             Self::Shell(_) => "sh",
             Self::Python => "python",
             Self::Dockerfile => "dockerfile",
+            Self::Rust => "rust",
         };
         oh_my_lint_lib::core::error::Error::Rejected(format!("--dialect requires at least one {language} input"))
     }
@@ -297,10 +337,12 @@ fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let (path, kind) = stdin_input(args.stdin_filename.as_deref(), args.lang, args.dialect)?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+    let options = rust_options(args.features, args.default_features, args.normalize_versions);
     let formatted = match kind {
         SourceKind::Sql(dialect) => oh_my_lint_lib::sql::format_with(&text, dialect)?,
         SourceKind::Shell(dialect) => oh_my_lint_lib::sh::format(&path, &text, dialect)?,
         SourceKind::Python => oh_my_lint_lib::py::format(&path, &text)?,
+        SourceKind::Rust => oh_my_lint_lib::rs::format(&path, &text, &options)?,
         SourceKind::Dockerfile => {
             return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("{}: unsupported Dockerfile formatting", path.display())));
         }
@@ -324,10 +366,11 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
         vec![InputDocument { document, kind }]
     } else if args.paths.is_empty() {
-        load_paths(&[std::path::PathBuf::from(".")], args.dialect)?
+        load_paths(&[std::path::PathBuf::from(".")], args.dialect, args.workspace)?
     } else {
-        load_paths(&args.paths, args.dialect)?
+        load_paths(&args.paths, args.dialect, args.workspace)?
     };
+    let options = rust_options(args.features, args.default_features, args.normalize_versions);
     let mut findings = Vec::new();
     let mut blocks = 0usize;
     let mut engine = None;
@@ -348,6 +391,10 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             }
             SourceKind::Dockerfile => {
                 let analysis = oh_my_lint_lib::dockerfile::analyze(&document.path, &document.text)?;
+                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
+            }
+            SourceKind::Rust => {
+                let analysis = oh_my_lint_lib::rs::analyze(&document.path, &document.text, &options)?;
                 findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
             }
         }
@@ -420,10 +467,12 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
+    let options = rust_options(args.features, args.default_features, args.normalize_versions);
     let dialect = match kind {
         SourceKind::Shell(dialect) => return emit_whole_file_fix(&document, args, true, "shell", |document| shell_fix_out(document, dialect)),
         SourceKind::Python => return emit_whole_file_fix(&document, args, true, "python", python_fix_out),
         SourceKind::Dockerfile => return emit_whole_file_fix(&document, args, true, "dockerfile", dockerfile_fix_out),
+        SourceKind::Rust => return emit_whole_file_fix(&document, args, true, "rust", |document| rust_fix_out(document, &options)),
         SourceKind::Sql(dialect) => dialect,
     };
     let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
@@ -456,10 +505,12 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
 fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let kind = require_source_kind(file)?.with_dialect(args.dialect)?;
     let document = oh_my_lint_lib::core::source::Document::load(file, kind.language())?;
+    let options = rust_options(args.features, args.default_features, args.normalize_versions);
     let dialect = match kind {
         SourceKind::Shell(dialect) => return emit_whole_file_fix(&document, args, false, "shell", |document| shell_fix_out(document, dialect)),
         SourceKind::Python => return emit_whole_file_fix(&document, args, false, "python", python_fix_out),
         SourceKind::Dockerfile => return emit_whole_file_fix(&document, args, false, "dockerfile", dockerfile_fix_out),
+        SourceKind::Rust => return emit_whole_file_fix(&document, args, false, "rust", |document| rust_fix_out(document, &options)),
         SourceKind::Sql(dialect) => dialect,
     };
     let snippet = range.is_some();
@@ -469,7 +520,8 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
 }
 
 fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
-    let documents = load_paths(&args.paths, args.dialect)?;
+    let options = rust_options(args.features, args.default_features, args.normalize_versions);
+    let documents = load_paths(&args.paths, args.dialect, args.workspace)?;
     let previews: oh_my_lint_lib::core::error::Result<Vec<_>> = documents
         .iter()
         .map(|InputDocument { document, kind }| match *kind {
@@ -477,6 +529,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             SourceKind::Shell(dialect) => shell_fix_out(document, dialect),
             SourceKind::Python => python_fix_out(document),
             SourceKind::Dockerfile => dockerfile_fix_out(document),
+            SourceKind::Rust => rust_fix_out(document, &options),
         })
         .collect();
     let mut outcomes = Vec::new();
@@ -484,13 +537,14 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     for (InputDocument { document, kind }, preview) in documents.iter().zip(previews?) {
         let dialect = match *kind {
             SourceKind::Sql(dialect) => dialect,
-            SourceKind::Shell(_) | SourceKind::Python | SourceKind::Dockerfile => {
+            SourceKind::Shell(_) | SourceKind::Python | SourceKind::Dockerfile | SourceKind::Rust => {
                 if let Some(mut outcome) = preview {
                     if args.write && !outcome.applied.is_empty() {
                         let language = match *kind {
                             SourceKind::Shell(_) => "shell",
                             SourceKind::Python => "python",
                             SourceKind::Dockerfile => "dockerfile",
+                            SourceKind::Rust => "rust",
                             SourceKind::Sql(_) => unreachable!(),
                         };
                         write_source_atomic(&document.path, &outcome.fixed_text, language)?;
@@ -614,6 +668,15 @@ fn python_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_my_li
 fn dockerfile_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
     let result = oh_my_lint_lib::dockerfile::fix(&document.path, &document.text)?;
     Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
+}
+
+fn rust_fix_out(document: &oh_my_lint_lib::core::source::Document, options: &oh_my_lint_lib::rs::Options) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
+    let result = oh_my_lint_lib::rs::fix(&document.path, &document.text, options)?;
+    Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
+}
+
+fn rust_options(features: bool, default_features: bool, normalize_versions: bool) -> oh_my_lint_lib::rs::Options {
+    oh_my_lint_lib::rs::Options { features, default_features, normalize_versions }
 }
 
 fn whole_fix_out(
@@ -805,6 +868,11 @@ fn rules(args: RulesArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             .iter()
             .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
     );
+    rules.extend(
+        oh_my_lint_lib::rs::rule_families()
+            .iter()
+            .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
+    );
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rules).map_err(json_error)?);
     } else {
@@ -856,6 +924,15 @@ fn explain(args: ExplainArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         print_rule_doc(doc);
         return Ok(0);
     }
+    if let Some(family) = oh_my_lint_lib::rs::rule_families().iter().find(|family| family.id == args.rule) {
+        println!("{}", family.id);
+        println!("{}", family.description);
+        return Ok(0);
+    }
+    if let Some(doc) = oh_my_lint_lib::rs::rule_families().iter().flat_map(|family| family.codes).find(|doc| doc.code == args.rule) {
+        print_rule_doc(doc);
+        return Ok(0);
+    }
     Err(oh_my_lint_lib::core::error::Error::Rejected(format!("unknown rule: {}", args.rule)))
 }
 
@@ -868,7 +945,15 @@ fn print_rule_doc(doc: &oh_my_lint_lib::core::model::RuleDoc) {
 fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
     use oh_my_lint_lib::sh::Dialect;
 
-    match path.file_name().and_then(|name| name.to_str()) {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if matches!(
+        name,
+        Some("Cargo.toml" | "rustfmt.toml" | ".rustfmt.toml" | "clippy.toml" | ".clippy.toml" | "rust-toolchain.toml" | "rust-toolchain")
+    ) || name == Some("config.toml") && path.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str()) == Some(".cargo")
+    {
+        return Some(SourceKind::Rust);
+    }
+    match name {
         Some(".bashrc" | ".bash_profile") => Some(SourceKind::Shell(Some(Dialect::Bash))),
         Some(".zshrc" | ".zprofile") => Some(SourceKind::Shell(Some(Dialect::Zsh))),
         Some("Dockerfile") => Some(SourceKind::Dockerfile),
@@ -877,6 +962,7 @@ fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
             Some("sh") => Some(SourceKind::Shell(None)),
             Some("py" | "pyi") => Some(SourceKind::Python),
             Some("dockerfile") => Some(SourceKind::Dockerfile),
+            Some("rs") => Some(SourceKind::Rust),
             _ => None,
         },
     }
@@ -886,7 +972,7 @@ fn require_source_kind(path: &std::path::Path) -> oh_my_lint_lib::core::error::R
     source_kind(path).ok_or_else(|| oh_my_lint_lib::core::error::Error::Unsupported(format!("unsupported source file: {}", path.display())))
 }
 
-fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>) -> oh_my_lint_lib::core::error::Result<Vec<InputDocument>> {
+fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>, workspace: bool) -> oh_my_lint_lib::core::error::Result<Vec<InputDocument>> {
     let dialect = dialect.map(SourceKind::from);
     let mut documents = Vec::new();
     let mut saw_source = false;
@@ -911,7 +997,21 @@ fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>) -> oh_m
         if path.is_dir() {
             collect_directory(path, &mut load)?;
         } else if path.is_file() {
-            load(path, require_source_kind(path)?)?;
+            let kind = require_source_kind(path)?;
+            if workspace && matches!(kind, SourceKind::Rust) && path.file_name().and_then(|name| name.to_str()) == Some("Cargo.toml") {
+                let mut manifest_paths = vec![path.clone()];
+                manifest_paths.extend(oh_my_lint_lib::rs::workspace_manifest_paths(path)?);
+                let mut seen = std::collections::HashSet::new();
+                for manifest_path in manifest_paths {
+                    let key = std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
+                    if seen.insert(key) {
+                        let kind = require_source_kind(&manifest_path)?;
+                        load(&manifest_path, kind)?;
+                    }
+                }
+            } else {
+                load(path, kind)?;
+            }
         } else {
             return Err(oh_my_lint_lib::core::error::Error::Rejected(format!("path not found: {}", path.display())));
         }
@@ -925,6 +1025,9 @@ fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>) -> oh_m
         }
         if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Dockerfile)) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for dockerfile inputs".to_owned()));
+        }
+        if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Rust)) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for rust inputs".to_owned()));
         }
         return Err(dialect.dialect_language_error());
     }
@@ -962,8 +1065,9 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
         Some(LanguageArg::Sh) => SourceKind::Shell(None),
         Some(LanguageArg::Py) => SourceKind::Python,
         Some(LanguageArg::Dockerfile) => SourceKind::Dockerfile,
+        Some(LanguageArg::Rs) => SourceKind::Rust,
         None => {
-            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|py|dockerfile".to_owned()))?;
+            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|py|dockerfile|rs".to_owned()))?;
             require_source_kind(path)?
         }
     };
@@ -973,6 +1077,7 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
         SourceKind::Shell(_) => std::path::PathBuf::from("stdin.sh"),
         SourceKind::Python => std::path::PathBuf::from("stdin.py"),
         SourceKind::Dockerfile => std::path::PathBuf::from("stdin.dockerfile"),
+        SourceKind::Rust => std::path::PathBuf::from("stdin.rs"),
     });
     Ok((path, kind))
 }

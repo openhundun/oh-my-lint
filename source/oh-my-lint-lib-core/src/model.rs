@@ -8,6 +8,7 @@ pub enum Language {
     Shell,
     Python,
     Dockerfile,
+    Rust,
 }
 
 /// 诊断级别；风格类规则默认 `Warning`。

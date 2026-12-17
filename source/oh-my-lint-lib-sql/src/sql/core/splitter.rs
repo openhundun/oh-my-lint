@@ -242,7 +242,7 @@ pub fn statements(text: &str) -> Vec<oh_my_lint_lib_core::span::Span> {
                 bounds.push((start, index));
                 start = index + 1;
             }
-            b'\n' if depth == 0 && STATEMENT_BREAK.is_match(&masked[index..]) => {
+            b'\n' if depth == 0 && STATEMENT_BREAK.is_match(&masked[index..]) && !with_prefix_without_main_query(&masked[start..index]) => {
                 bounds.push((start, index));
                 start = index + 1;
             }
@@ -516,6 +516,68 @@ fn starts_with_statement(text: &str) -> bool {
     starts_with_word(&trimmed, "select") || starts_with_word(&trimmed, "with")
 }
 
+/// `with` 只包含 CTE 定义、尚未出现主查询时，后续空行和 `select` 仍属于同一条语句。
+fn with_prefix_without_main_query(masked: &str) -> bool {
+    let tokens: Vec<_> = crate::sql::lexer::tokens(masked.trim_start())
+        .into_iter()
+        .filter(|token| token.kind != crate::sql::lexer::Kind::Whitespace)
+        .collect();
+    if !tokens
+        .first()
+        .is_some_and(|token| token.kind == crate::sql::lexer::Kind::Word && token.text.eq_ignore_ascii_case("with"))
+    {
+        return false;
+    }
+    let mut index = 1;
+    if tokens
+        .get(index)
+        .is_some_and(|token| token.kind == crate::sql::lexer::Kind::Word && token.text.eq_ignore_ascii_case("recursive"))
+    {
+        index += 1;
+    }
+    let mut depth = 0i32;
+    let mut after_as = false;
+    let mut body_open = false;
+    let mut body_closed = false;
+    while let Some(token) = tokens.get(index) {
+        if token.kind == crate::sql::lexer::Kind::Punct {
+            match token.text {
+                "(" => {
+                    if depth == 0 && after_as {
+                        body_open = true;
+                        after_as = false;
+                    }
+                    depth += 1;
+                }
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 && body_open {
+                        body_open = false;
+                        body_closed = true;
+                    }
+                }
+                "," if depth == 0 && body_closed => {
+                    body_closed = false;
+                }
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        if token.kind == crate::sql::lexer::Kind::Word && depth == 0 {
+            let lower = token.text.to_ascii_lowercase();
+            if body_closed && matches!(lower.as_str(), "select" | "insert" | "update" | "delete" | "replace" | "merge" | "table" | "values") {
+                return false;
+            }
+            if !body_open && !body_closed && lower == "as" {
+                after_as = true;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
 /// 统计深度 0 的完整词，忽略字符串、注释与引号标识符。
 fn count_top_level_word(text: &str, word: &str) -> usize {
     let masked = crate::sql::lexer::mask(text);
@@ -718,6 +780,20 @@ mod tests {
         assert_eq!(spans.len(), 2);
         assert_eq!(&sql[spans[0].start..spans[0].end], "select a\nfrom t");
         assert_eq!(&sql[spans[1].start..spans[1].end], "select b\nfrom u");
+    }
+
+    #[test]
+    fn keeps_blank_line_between_cte_prefix_and_main_query() {
+        let sql = "with\na as (select 1),\nb as (select 2)\n\nselect *\nfrom a;";
+        let spans = crate::sql::splitter::statements(sql);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&sql[spans[0].start..spans[0].end], "with\na as (select 1),\nb as (select 2)\n\nselect *\nfrom a");
+        let sql = "with a as (select 1) select * from a\n\nselect 2";
+        assert_eq!(crate::sql::splitter::statements(sql).len(), 2);
+        let sql = "with replace as (select 1)\n\nselect * from replace;";
+        let spans = crate::sql::splitter::statements(sql);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&sql[spans[0].start..spans[0].end], "with replace as (select 1)\n\nselect * from replace");
     }
 
     #[test]

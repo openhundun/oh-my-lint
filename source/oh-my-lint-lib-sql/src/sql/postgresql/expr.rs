@@ -137,7 +137,7 @@ pub(crate) fn has_subquery(text: &str) -> bool {
     false
 }
 
-/// 文本是否含复杂函数调用：简单聚合、`cast`、`coalesce`/`nullif` 以及单参简单调用不算复杂。
+/// 文本是否含复杂函数调用：简单聚合、`cast`、`convert`/`convert_tz`、`coalesce`/`nullif` 以及单参简单调用不算复杂。
 fn has_complex_function_call(text: &str) -> bool {
     let tokens = crate::sql::lexer::tokens(text);
     let mut index = 0;
@@ -191,7 +191,7 @@ fn has_complex_function_call(text: &str) -> bool {
     false
 }
 
-/// 简单调用：`count(*)`、单字段聚合、`cast(单字段 as 类型)`、`coalesce`/`nullif` 与单参简单调用。
+/// 简单调用：`count(*)`、单字段聚合、`cast(单字段 as 类型)`、`convert`/`convert_tz`、`coalesce`/`nullif` 与单参简单调用。
 fn simple_call(call: &[crate::sql::lexer::Token<'_>]) -> bool {
     let call: Vec<crate::sql::lexer::Token<'_>> = call.iter().copied().filter(|token| token.kind != crate::sql::lexer::Kind::Whitespace).collect();
     if call.len() < 3 || call[1].text != "(" || call[call.len() - 1].text != ")" {
@@ -216,7 +216,12 @@ fn simple_call(call: &[crate::sql::lexer::Token<'_>]) -> bool {
     if matches!(name.as_str(), "current_date" | "current_timestamp") {
         return inner.is_empty();
     }
-    if matches!(name.as_str(), "coalesce" | "nullif") {
+    if name == "convert"
+        && let Some(using) = inner.iter().position(|token| token.kind == crate::sql::lexer::Kind::Word && token.text.eq_ignore_ascii_case("using"))
+    {
+        return using > 0 && simple_operand(&inner[..using]) && using + 1 < inner.len();
+    }
+    if matches!(name.as_str(), "coalesce" | "nullif" | "convert" | "convert_tz") {
         return split_arguments(inner).iter().all(|argument| !argument.is_empty() && simple_operand(argument));
     }
     let arguments = split_arguments(inner);
@@ -488,6 +493,10 @@ mod tests {
         assert!(!crate::sql::decision::is_complex("current_date()", "where"));
         assert!(!crate::sql::decision::is_complex("current_timestamp()", "where"));
         assert!(!crate::sql::decision::is_complex("stddev(a)", "where"));
+        assert!(!crate::sql::decision::is_complex("convert(a, char)", "where"));
+        assert!(!crate::sql::decision::is_complex("convert(a using utf8mb4)", "where"));
+        assert!(!crate::sql::decision::is_complex("convert_tz(a, 'UTC', 'UTC')", "where"));
+        assert!(crate::sql::decision::is_complex("convert_tz(concat(a, b), 'UTC', 'UTC')", "where"));
         assert!(crate::sql::decision::is_complex("coalesce(substring(x, 1, 2), '')", "where"));
         assert!(crate::sql::decision::is_complex("greatest(a, b)", "where"));
         assert!(crate::sql::decision::is_complex("least(a, b)", "where"));

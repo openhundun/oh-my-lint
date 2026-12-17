@@ -80,3 +80,10 @@ fn diff_and_json_remain_block_previews() {
         assert!(clean.stderr.is_empty(), "{clean:?}");
     }
 }
+
+#[test]
+fn mysql_dialect_formats_keywords_without_lowercasing_identifiers() {
+    let output = fix_stdin(b"SELECT SQL_CALC_FOUND_ROWS Foo FROM MyTable WHERE ID = 1;\n", &["--lang", "sql", "--dialect", "mysql"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"select sql_calc_found_rows Foo from MyTable where ID = 1;\n");
+}

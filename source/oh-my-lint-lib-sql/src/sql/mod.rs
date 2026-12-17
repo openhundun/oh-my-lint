@@ -2,6 +2,7 @@
 
 mod core;
 mod file_end;
+mod mysql;
 mod postgresql;
 pub(crate) mod rules;
 
@@ -159,6 +160,9 @@ fn finding(message: String, span: oh_my_lint_lib_core::span::Span) -> oh_my_lint
 
 /// 派发版式模块；`None` 表示该门类没有模块能渲染。
 fn layout(kind: StatementKind, sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
+    if dialect == Dialect::Mysql {
+        return mysql::layout_traced(kind, sql, changes);
+    }
     match kind {
         StatementKind::Delete | StatementKind::Explain | StatementKind::Update | StatementKind::Insert => postgresql::dml::layout_traced(sql, dialect, changes),
         StatementKind::CreateTable => {
@@ -232,7 +236,11 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
     }
     let output = format_values_and_conflict(&output, dialect, true, &source, &mut trace);
     confirm_restored_sources(&source, &output, &mut trace);
-    let output = groups::group_ddl_traced(&output, dialect, &mut trace, &source);
+    let output = if dialect == Dialect::Mysql {
+        mysql::group_ddl_traced(&output)
+    } else {
+        groups::group_ddl_traced(&output, dialect, &mut trace, &source)
+    };
     let output = realign::format_comment_blocks_traced(&output, dialect, &mut trace);
     let output = comments::trim_trailing_spaces_traced(&output, dialect, &mut trace);
     let output = comments::collapse_blank_lines_traced(&output, &mut trace);
@@ -253,7 +261,7 @@ fn format_values_and_conflict(text: &str, dialect: Dialect, conflict: bool, orig
     let mut values = Changes::new(trace.enabled());
     let mut on_conflict = Changes::new(trace.enabled());
     let mut rendered = values::format_traced_from(text, dialect, &mut values, original);
-    if conflict {
+    if conflict && dialect != Dialect::Mysql {
         let fixed = on_conflict::OnConflictRule::format_traced(&rendered, dialect, &mut on_conflict);
         on_conflict.remap(&rendered, original);
         rendered = fixed;
@@ -284,22 +292,26 @@ fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, trac
     }
     let output = match kind {
         StatementKind::Query => {
-            let mut current = crate::sql::token::normalize(statement);
-            // token 规范化可能让原本布局器拒绝的表达式变得可布局；继续跑到不动点。
-            for _ in 0..4 {
-                let Ok((formatted, pass)) = fix::format_with_changes(&current, dialect, track_rules) else {
-                    break;
-                };
-                let next = crate::sql::token::normalize(&formatted);
-                if next != current {
-                    clauses.extend(pass, &current, statement);
+            if dialect == Dialect::Mysql {
+                mysql::format_query(statement, &mut clauses, track_rules)
+            } else {
+                let mut current = crate::sql::token::normalize(statement);
+                // token 规范化可能让原本布局器拒绝的表达式变得可布局；继续跑到不动点。
+                for _ in 0..4 {
+                    let Ok((formatted, pass)) = fix::format_with_changes(&current, dialect, track_rules) else {
+                        break;
+                    };
+                    let next = crate::sql::token::normalize(&formatted);
+                    if next != current {
+                        clauses.extend(pass, &current, statement);
+                    }
+                    if next == current {
+                        break;
+                    }
+                    current = next;
                 }
-                if next == current {
-                    break;
-                }
-                current = next;
+                current
             }
-            current
         }
         StatementKind::Delete | StatementKind::Explain | StatementKind::Update | StatementKind::CreateTable | StatementKind::CreateIndex | StatementKind::AlterTable | StatementKind::Insert => {
             layout(kind, statement, dialect, &mut trace)
@@ -316,7 +328,11 @@ fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, trac
 
 /// DQL 布局器不支持的语句仍执行 token 规范化；结构版式保持原样。
 fn token_only(statement: &str, dialect: Dialect) -> Option<String> {
-    let normalized = crate::sql::token::normalize(statement);
+    let normalized = if dialect == Dialect::Mysql {
+        mysql::normalize(statement)
+    } else {
+        crate::sql::token::normalize(statement)
+    };
     if normalized == statement {
         return None;
     }

@@ -242,7 +242,7 @@ fn layout(sql: &str, dialect: Dialect) -> Option<String> {
 }
 
 /// 渲染普通 `CREATE TABLE`；CTAS 与无法渲染的语句交给调用方。
-pub(crate) fn layout_traced(sql: &str, _dialect: Dialect, changes: &mut Changes) -> Option<String> {
+pub(crate) fn layout_traced(sql: &str, dialect: Dialect, changes: &mut Changes) -> Option<String> {
     let normalized = token::normalize(sql);
     let text = normalized.trim();
     let text = text.strip_suffix(';').unwrap_or(text).trim_end();
@@ -253,7 +253,7 @@ pub(crate) fn layout_traced(sql: &str, _dialect: Dialect, changes: &mut Changes)
     let parsed = parse_statement(text, &toks)?;
     let mut trace = Trace { source: text, changes: Changes::new(changes.enabled()) };
     let output = if let Some(source_body) = parsed.body {
-        let body = parse_body(source_body, parsed.typed, &mut trace)?;
+        let body = parse_body(source_body, parsed.typed, dialect, &mut trace)?;
         let properties = parse_properties(parsed.tail, &mut trace)?;
         render(parsed, body, &properties, &mut trace)
     } else {
@@ -850,7 +850,7 @@ fn is_exclude_option_start(toks: &[Token<'_>], index: usize) -> bool {
     })
 }
 
-fn parse_body<'a>(source: &'a str, typed: bool, trace: &mut Trace<'_>) -> Option<Body<'a>> {
+fn parse_body<'a>(source: &'a str, typed: bool, dialect: Dialect, trace: &mut Trace<'_>) -> Option<Body<'a>> {
     let mut body = Body {
         source,
         parts: split_top_level(source),
@@ -889,7 +889,7 @@ fn parse_body<'a>(source: &'a str, typed: bool, trace: &mut Trace<'_>) -> Option
             let foreign_head = if kind == ConstraintKind::Foreign { foreign_key_head(&text) } else { None };
             body.constraints.push(Constraint { kind, source: Some((part, keyword)), prefix_end, foreign_head, text });
         } else {
-            let mut column = parse_column(part, &toks, typed, trace)?;
+            let mut column = parse_column(part, &toks, typed, dialect, trace)?;
             if let Some((_, keyword)) = highest_constraint {
                 order_change.get_or_insert(keyword);
             }
@@ -990,7 +990,7 @@ fn table_constraint(toks: &[Token<'_>]) -> Option<(ConstraintKind, usize)> {
     Some((kind, index))
 }
 
-fn parse_column<'a>(element: &'a str, toks: &[Token<'a>], typed: bool, trace: &mut Trace<'_>) -> Option<Column<'a>> {
+fn parse_column<'a>(element: &'a str, toks: &[Token<'a>], typed: bool, dialect: Dialect, trace: &mut Trace<'_>) -> Option<Column<'a>> {
     let name = toks.first()?;
     if !is_ident(name) {
         return None;
@@ -1020,7 +1020,7 @@ fn parse_column<'a>(element: &'a str, toks: &[Token<'a>], typed: bool, trace: &m
         if index == start {
             return None;
         }
-        column.ty = canonical_type(slice(element, toks, start, index), trace);
+        column.ty = canonical_type(slice(element, toks, start, index), dialect, trace);
     }
     if let Some(fields) = &mut fields {
         fields[1] = Span::new(toks[1].start, token_end(&toks[index - 1]));
@@ -1316,7 +1316,7 @@ fn attach(prefix: &Option<String>, body: &str) -> String {
 }
 
 /// R36：类型位置的名字归一；`collate numeric` 不在类型位置，故不受影响。
-fn canonical_type(text: &str, trace: &mut Trace<'_>) -> String {
+fn canonical_type(text: &str, dialect: Dialect, trace: &mut Trace<'_>) -> String {
     let toks = significant(text);
     if toks.is_empty() {
         return collapse(text);
@@ -1331,6 +1331,9 @@ fn canonical_type(text: &str, trace: &mut Trace<'_>) -> String {
     let lower = first.text.to_ascii_lowercase();
 
     if lower == "timestamp" || lower == "time" {
+        if dialect == Dialect::Mysql {
+            return collapse(text);
+        }
         let depth = depths(&toks);
         let mut suffix = None;
         for (index, level) in depth.iter().enumerate().skip(1) {
@@ -1364,7 +1367,7 @@ fn canonical_type(text: &str, trace: &mut Trace<'_>) -> String {
     let mut replacement: Option<(&str, usize)> = None;
     match lower.as_str() {
         "double" if word_at(&toks, 1, "precision") => {
-            replacement = Some(("float8", 2));
+            replacement = Some((if dialect == Dialect::Mysql { "double" } else { "float8" }, 2));
         }
         "character" | "char" if word_at(&toks, 1, "varying") => {
             replacement = Some(("varchar", 2));
@@ -1375,7 +1378,7 @@ fn canonical_type(text: &str, trace: &mut Trace<'_>) -> String {
         "int8" => replacement = Some(("bigint", 1)),
         "bool" => replacement = Some(("boolean", 1)),
         "numeric" => replacement = Some(("decimal", 1)),
-        "real" => replacement = Some(("float4", 1)),
+        "real" if dialect != Dialect::Mysql => replacement = Some(("float4", 1)),
         _ => {}
     }
     let Some((name, count)) = replacement else {

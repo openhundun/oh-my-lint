@@ -53,3 +53,101 @@ const NON_FUNCTION_WORDS: [&str; 45] = [
 pub(crate) fn is_function_name(word: &str) -> bool {
     !NON_FUNCTION_WORDS.iter().any(|candidate| word.eq_ignore_ascii_case(candidate))
 }
+
+const RESERVED_ALIAS_WORDS: &[&str] = &[
+    "ALL",
+    "ALTER",
+    "AND",
+    "AS",
+    "ASC",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "CHANGE",
+    "CHECK",
+    "COLUMN",
+    "COMMIT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "DATABASE",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DESCRIBE",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "ESCAPE",
+    "EXISTS",
+    "FALSE",
+    "FOR",
+    "FOREIGN",
+    "FULL",
+    "GRANT",
+    "ILIKE",
+    "IN",
+    "INDEX",
+    "INSERT",
+    "IS",
+    "KEY",
+    "LEFT",
+    "LIKE",
+    "LOCK",
+    "MERGE",
+    "NATURAL",
+    "NOT",
+    "NULL",
+    "ON",
+    "OR",
+    "OUTER",
+    "OVER",
+    "PRIMARY",
+    "PROCEDURE",
+    "REFERENCES",
+    "REGEXP",
+    "RENAME",
+    "REPLACE",
+    "RETURNING",
+    "REVOKE",
+    "RIGHT",
+    "RLIKE",
+    "ROLLBACK",
+    "SCHEMA",
+    "SELECT",
+    "SET",
+    "SHOW",
+    "TABLE",
+    "THEN",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUE",
+    "TRUNCATE",
+    "UNIQUE",
+    "UNKNOWN",
+    "UNLOCK",
+    "UPDATE",
+    "USE",
+    "USING",
+    "VALUES",
+    "VIEW",
+    "WHEN",
+    "WINDOW",
+    "WITH",
+    "XOR",
+];
+
+/// 别名是否需要保留引号：SQL 保留字和结构关键字不能作为裸别名。
+pub(crate) fn is_reserved_alias(word: &str) -> bool {
+    let upper = word.to_ascii_uppercase();
+    if RESERVED_ALIAS_WORDS.contains(&upper.as_str()) {
+        return true;
+    }
+    let Ok(index) = sqlparser::keywords::ALL_KEYWORDS.binary_search(&upper.as_str()) else {
+        return false;
+    };
+    let keyword = sqlparser::keywords::ALL_KEYWORDS_INDEX[index];
+    sqlparser::keywords::RESERVED_FOR_COLUMN_ALIAS.contains(&keyword) || sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS.contains(&keyword)
+}

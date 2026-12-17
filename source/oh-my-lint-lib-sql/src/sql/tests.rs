@@ -6,12 +6,12 @@ fn three_aliased_fields_break() {
     use oh_my_lint_lib_core::span::Span;
 
     let sql = "select a x, b y, c as \"Z\"\nfrom t;";
-    let expected = "select\n    a as x,\n    b as y,\n    c as \"Z\"\nfrom t;";
+    let expected = "select\n    a as x,\n    b as y,\n    c as z\nfrom t;";
     let findings = crate::sql::check(sql);
     let coded: Vec<_> = findings.iter().filter_map(|finding| finding.code.as_deref().map(|code| (finding.span, code))).collect();
     assert!(coded.contains(&(Span::new(0, "select".len()), "break-three-aliased-projections")), "{coded:?}");
     let fix = crate::sql::SqlRule::default().fix(&block(sql)).expect("fix aliased projections");
-    assert_eq!(fix.codes, ["add-field-alias-as", "break-three-aliased-projections"]);
+    assert_eq!(fix.codes, ["add-field-alias-as", "break-three-aliased-projections", "quote-field-alias"]);
     assert_eq!(fix.edits[0].replacement, expected);
     assert!(crate::sql::check(expected).is_empty());
 }
@@ -405,6 +405,116 @@ fn dialect_controls_statement_handling() {
         assert!(findings.iter().all(|finding| !finding.message.contains("does not parse")), "{dialect:?}: {findings:?}");
     }
     assert_eq!(crate::sql::format_with(sql, crate::sql::Dialect::Postgres).expect("format"), sql);
+}
+
+#[test]
+fn mysql_formats_company_query_shapes() {
+    let sql = "SET @STORE_ID = NULL;\nSET SESSION group_concat_max_len = 102400;\nWITH\nshape_size AS (\n    SELECT '圆' AS rug_type, 1 AS sort_no\n    UNION ALL SELECT '方', 2\n),\nshape_dim AS (\n    SELECT DISTINCT rug_type, sort_no\n    FROM shape_size\n)\n\nSELECT\n    sd.rug_type,\n    group_concat(DISTINCT ss.rug_type ORDER BY ss.rug_type SEPARATOR ' | ') AS rug_types,\n    CASE WHEN COUNT(*) = 0 THEN '0%' ELSE concat(round(100.0 / COUNT(*), 2), '%') END AS rate_pct\nFROM shape_dim AS sd\nINNER JOIN shape_size AS ss ON ss.rug_type = sd.rug_type\nWHERE\n    (sd.sort_no <=> 1)\n    AND COALESCE(sd.sort_no, 0) > 0\n    AND CAST(sd.sort_no AS CHAR) <> ''\nGROUP BY sd.rug_type\nORDER BY sd.sort_no;\n";
+    let formatted = crate::sql::format_with(sql, crate::sql::Dialect::Mysql).expect("format mysql query");
+    assert!(formatted.contains("set @store_id = null;"), "{formatted}");
+    assert!(formatted.contains("set session group_concat_max_len = 102400;"), "{formatted}");
+    assert!(formatted.contains("group_concat(distinct ss.rug_type order by ss.rug_type separator ' | ')"), "{formatted}");
+    assert!(!formatted.contains("group_concat(\n"), "{formatted}");
+    assert!(formatted.contains("sd.sort_no <=> 1"), "{formatted}");
+    assert!(formatted.contains("cast(sd.sort_no as char)"), "{formatted}");
+    assert!(crate::sql::parse::parse(&formatted, crate::sql::Dialect::Mysql).is_ok(), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat mysql query"), formatted);
+}
+
+#[test]
+fn mysql_layout_folds_join_on_and_anchors_groups() {
+    let sql = "select coalesce(a.qty, 0) * 100.0\n    / b.total as rate, a.pid\nfrom t as a\ninner join u as b\n    on b.id = a.id\nwhere (\n    a.pid is not null\n    and a.status = 1\n    and a.kind = 2\n    and (\n        a.start_date is null\n        or a.created_at >= convert_tz(\n            a.start_date,\n            a.tz,\n            'UTC'\n        )\n        or ( a.asin is null and a.sku <=> b.sku )\n    )\n);";
+    let formatted = crate::sql::format_with(sql, crate::sql::Dialect::Mysql).expect("format mysql join and groups");
+    assert!(formatted.contains("join u as b on b.id = a.id"), "{formatted}");
+    assert!(!formatted.contains("inner join"), "{formatted}");
+    assert!(formatted.contains("1 = 0"), "{formatted}");
+    assert!(formatted.contains("or a.start_date is null"), "{formatted}");
+    assert!(formatted.contains("convert_tz(a.start_date, a.tz, 'UTC')"), "{formatted}");
+    assert!(formatted.contains("(a.asin is null and a.sku <=> b.sku)"), "{formatted}");
+    assert!(formatted.contains("\n    )\n);"), "{formatted}");
+    assert!(formatted.contains("* 100.0 / b.total"), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat mysql join and groups"), formatted);
+}
+
+#[test]
+fn field_aliases_are_normalized_by_dialect() {
+    let sql = "select a as Foo, b y, c as 中文 from t;";
+    let pg = crate::sql::format_with(sql, crate::sql::Dialect::Postgres).expect("format postgres alias");
+    assert!(pg.contains("as foo") && pg.contains("as y") && pg.contains("as \"中文\""), "{pg}");
+    assert!(!pg.contains("\"foo\"") && !pg.contains("\"y\""), "{pg}");
+    assert!(crate::sql::check_with(&pg, crate::sql::Dialect::Postgres).is_empty(), "{pg}");
+    let mysql = crate::sql::format_with(sql, crate::sql::Dialect::Mysql).expect("format mysql alias");
+    assert!(mysql.contains("as foo") && mysql.contains("as y") && mysql.contains("as `中文`"), "{mysql}");
+    assert!(!mysql.contains("`foo`") && !mysql.contains("`y`"), "{mysql}");
+    assert!(crate::sql::check_with(&mysql, crate::sql::Dialect::Mysql).is_empty(), "{mysql}");
+    assert_eq!(crate::sql::format_with(&mysql, crate::sql::Dialect::Mysql).expect("reformat mysql alias"), mysql);
+}
+
+#[test]
+fn mysql_select_modifier_is_not_rewritten_as_alias() {
+    let sql = "SELECT SQL_CALC_FOUND_ROWS a, b FROM t WHERE id = 1;";
+    let formatted = crate::sql::format_with(sql, crate::sql::Dialect::Mysql).expect("format mysql select modifier");
+    assert!(formatted.contains("sql_calc_found_rows a, b"), "{formatted}");
+    assert!(!formatted.contains("sql_calc_found_rows as a"), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat mysql select modifier"), formatted);
+    let aliased = crate::sql::format_with("SELECT SQL_CALC_FOUND_ROWS a b FROM t;", crate::sql::Dialect::Mysql).expect("format mysql modifier alias");
+    assert!(aliased.contains("sql_calc_found_rows a as b"), "{aliased}");
+    let distinct = crate::sql::format_with("SELECT DISTINCT a b FROM t;", crate::sql::Dialect::Mysql).expect("format mysql distinct alias");
+    assert!(distinct.contains("distinct a as b"), "{distinct}");
+}
+
+#[test]
+fn reserved_field_aliases_keep_quotes() {
+    let pg = crate::sql::format_with("select 1 as \"select\";", crate::sql::Dialect::Postgres).expect("format postgres reserved alias");
+    assert_eq!(pg, "select 1 as \"select\";");
+    let mysql = crate::sql::format_with("select 1 as `select`;", crate::sql::Dialect::Mysql).expect("format mysql reserved alias");
+    assert_eq!(mysql, "select 1 as `select`;");
+}
+
+#[test]
+fn mysql_keeps_subquery_calls_multiline() {
+    let sql = "select coalesce(\n    (select max(a) from t),\n    0\n) from t;";
+    let formatted = crate::sql::format_with(sql, crate::sql::Dialect::Mysql).expect("format mysql subquery call");
+    assert!(formatted.contains("coalesce(\n"), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat mysql subquery call"), formatted);
+}
+
+#[test]
+fn mysql_formats_ddl_and_upsert() {
+    let create = "CREATE TABLE t (a INTEGER, b REAL, c DOUBLE PRECISION, d NUMERIC(10, 2), ts TIMESTAMP NULL) ENGINE=InnoDB;";
+    let formatted = crate::sql::format_with(create, crate::sql::Dialect::Mysql).expect("format mysql ddl");
+    assert!(formatted.contains("a int"), "{formatted}");
+    assert!(formatted.contains("b real"), "{formatted}");
+    assert!(formatted.contains("c double"), "{formatted}");
+    assert!(formatted.contains("d decimal(10, 2)"), "{formatted}");
+    assert!(formatted.contains("ts timestamp"), "{formatted}");
+    assert!(!formatted.contains("ts timestamp null"), "{formatted}");
+    assert!(!formatted.contains("float4") && !formatted.contains("float8"), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat mysql ddl"), formatted);
+    let upsert = "INSERT INTO t (a, b) VALUES (1, 2) ON DUPLICATE KEY UPDATE b = VALUES(b);";
+    let formatted = crate::sql::format_with(upsert, crate::sql::Dialect::Mysql).expect("format mysql upsert");
+    assert!(formatted.contains("on duplicate key update"), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat mysql upsert"), formatted);
+    let ddls = "CREATE TABLE t (a INT);\n\nCREATE INDEX i ON t (a);";
+    let formatted = crate::sql::format_with(ddls, crate::sql::Dialect::Mysql).expect("format mysql ddls");
+    assert!(
+        formatted.find("create table").is_some_and(|table| formatted.find("create index").is_some_and(|index| table < index)),
+        "{formatted}"
+    );
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    let plain = "CREATE TABLE t (a REAL, b DOUBLE PRECISION);";
+    let formatted = crate::sql::format_with(plain, crate::sql::Dialect::Mysql).expect("format plain mysql ddl");
+    assert!(formatted.contains("a real"), "{formatted}");
+    assert!(formatted.contains("b double"), "{formatted}");
+    assert!(!formatted.contains("float4") && !formatted.contains("float8"), "{formatted}");
+    assert!(crate::sql::check_with(&formatted, crate::sql::Dialect::Mysql).is_empty(), "{formatted}");
+    assert_eq!(crate::sql::format_with(&formatted, crate::sql::Dialect::Mysql).expect("reformat plain mysql ddl"), formatted);
 }
 
 #[test]

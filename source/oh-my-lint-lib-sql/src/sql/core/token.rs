@@ -203,6 +203,16 @@ pub(crate) enum TokenRule {
     )]
     FieldAlias,
     #[rule(
+        code = "quote-field-alias",
+        description = "Normalize field aliases after AS",
+        trigger = "A SELECT field alias after AS contains non-ASCII text, cannot be a bare identifier, is reserved, or is a quoted ASCII alias.",
+        layout = "Quote the alias in double quotes for PostgreSQL or backticks for MySQL when it contains non-ASCII text, cannot be a bare identifier, or is reserved; otherwise remove quotes and lowercase it.",
+        rationale = "Quote only aliases that require quoting; plain ASCII aliases stay readable without unnecessary quotes.",
+        before = "select a as 中文;",
+        after = "select a as \"中文\";"
+    )]
+    QuotedFieldAlias,
+    #[rule(
         code = "parenthesize-standalone-case",
         description = "Parenthesize standalone CASE expressions",
         trigger = "A standalone CASE expression outside function arguments is not already parenthesized.",
@@ -419,7 +429,7 @@ fn edits(sql: &str, tokens: &[Token]) -> Vec<Edit> {
         edits.push(Edit::new(Span::empty(wrap.start), "(", TokenRule::ConditionParentheses, "ambiguous condition should be parenthesized"));
         edits.push(Edit::new(Span::empty(wrap.end), ")", TokenRule::ConditionParentheses, "ambiguous condition should be parenthesized"));
     }
-    lowercase_edits(tokens, &mut edits);
+    lowercase_edits(tokens, sql, &mut edits);
     symbol_edits(tokens, sql, &mut edits);
     spacing_edits(tokens, sql, &mut edits);
     keyword_edits(tokens, sql, &mut edits);
@@ -435,15 +445,57 @@ fn edits(sql: &str, tokens: &[Token]) -> Vec<Edit> {
 }
 
 /// Lowercase unquoted words, preserving quoted text.
-fn lowercase_edits(tokens: &[Token], edits: &mut Vec<Edit>) {
-    for token in tokens {
+fn lowercase_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
+    let mysql = crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql;
+    let flavors = mysql.then(|| statement_flavors(tokens, sql));
+    for (index, token) in tokens.iter().enumerate() {
         if token.kind != Kind::Word || !token.text.bytes().any(|byte| byte.is_ascii_uppercase() || !byte.is_ascii()) {
+            continue;
+        }
+        if mysql && !mysql_lowercase_word(tokens, index, flavors.as_deref().unwrap_or(&[])) {
             continue;
         }
         let lower = token.text.to_lowercase();
         if lower != token.text {
             edits.push(Edit::new(span(token), lower, TokenRule::LowercaseWords, "keywords and bare identifiers should be lowercase"));
         }
+    }
+}
+
+fn mysql_lowercase_word(tokens: &[Token], index: usize, flavors: &[(Span, StatementFlavor)]) -> bool {
+    let lower = tokens[index].text.to_ascii_lowercase();
+    let previous = previous_non_ws(tokens, index);
+    let next = next_non_ws(tokens, index);
+    if lower == "character" && next.is_some_and(|next| word_is(&tokens[next], "set")) {
+        return true;
+    }
+    if crate::sql::mysql::is_type_word(&lower) {
+        return false;
+    }
+    match lower.as_str() {
+        "engine" | "charset" => {
+            matches!(
+                flavor_at(flavors, tokens[index].start),
+                StatementFlavor::CreateTable | StatementFlavor::CreateIndex | StatementFlavor::AlterTable
+            ) && (next.is_some_and(|next| punct(&tokens[next], "=")) || previous.is_some_and(|previous| word_is(&tokens[previous], "default") || word_is(&tokens[previous], "character")))
+        }
+        "session" | "global" | "local" => previous.is_some_and(|previous| word_is(&tokens[previous], "set") || punct(&tokens[previous], "@") || punct(&tokens[previous], "@@")),
+        "start" => {
+            next.is_some_and(|next| ["transaction", "slave", "replica", "group_replication"].iter().any(|word| word_is(&tokens[next], word)))
+                || previous.is_none_or(|previous| punct(&tokens[previous], ";"))
+        }
+        "temporary" => next.is_some_and(|next| word_is(&tokens[next], "table")) && previous.is_some_and(|previous| word_is(&tokens[previous], "create") || word_is(&tokens[previous], "replace")),
+        "modify" | "after" | "change" | "rename" => {
+            flavor_at(flavors, tokens[index].start) == StatementFlavor::AlterTable
+                && !previous.is_some_and(|previous| {
+                    matches!(
+                        tokens[previous].text.to_ascii_lowercase().as_str(),
+                        "column" | "add" | "table" | "modify" | "change" | "rename" | "to" | "after" | "before" | "first"
+                    )
+                })
+        }
+        "duplicate" => previous.is_some_and(|previous| word_is(&tokens[previous], "on")),
+        _ => crate::sql::mysql::lowercase_word(tokens[index].text),
     }
 }
 
@@ -670,6 +722,14 @@ fn keyword_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                     if before.kind == Kind::Word && matches!(before.text.to_ascii_lowercase().as_str(), "left" | "right" | "full") {
                         push_gap(edits, sql, token_end(before), token_end(token), "", TokenRule::RedundantDefault, "left outer join should be left join");
                     }
+                }
+            }
+            "inner" if crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql => {
+                let Some(join) = next_non_ws(tokens, index) else {
+                    continue;
+                };
+                if word_is(&tokens[join], "join") {
+                    edits.push(Edit::new(Span::new(token.start, tokens[join].start), "", TokenRule::RedundantDefault, "inner join should be join"));
                 }
             }
             "asc" => {
@@ -1589,6 +1649,7 @@ fn interval_abbreviation(word: &str) -> Option<&'static str> {
 
 /// R36：类型位置上的类型别名归一。
 fn type_alias_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
+    let mysql = crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql;
     let flavors = statement_flavors(tokens, sql);
     let mut index = 0;
     while index < tokens.len() {
@@ -1604,7 +1665,11 @@ fn type_alias_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
             index += 1;
             continue;
         };
-        if next_non_ws(tokens, last).is_some_and(|next| tokens[next].kind == Kind::String) {
+        if sql[tokens[index].start..token_end(&tokens[last])] == replacement {
+            index = last + 1;
+            continue;
+        }
+        if !mysql && next_non_ws(tokens, last).is_some_and(|next| tokens[next].kind == Kind::String) {
             index = last + 1;
             continue;
         }
@@ -1623,17 +1688,42 @@ fn type_alias_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
 }
 
 fn type_alias_at(tokens: &[Token], sql: &str, index: usize) -> Option<(usize, String)> {
+    let mysql = crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql;
     let lower = tokens[index].text.to_ascii_lowercase();
+    if mysql {
+        match lower.as_str() {
+            "timestamp" | "time" => return mysql_temporal_type_at(tokens, sql, index, &lower),
+            "double" => {
+                if let Some(next) = next_non_ws(tokens, index)
+                    && word_is(&tokens[next], "precision")
+                {
+                    return Some((next, "double".to_owned()));
+                }
+                return Some((index, "double".to_owned()));
+            }
+            "real" | "float" | "boolean" | "int" | "bigint" | "smallint" | "tinyint" | "mediumint" | "bit" | "decimal" | "date" | "datetime" | "year" | "json" | "varchar" | "binary" | "varbinary"
+            | "text" | "tinytext" | "mediumtext" | "longtext" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "enum" => return Some((index, lower.clone())),
+            "char" => {
+                if let Some(next) = next_non_ws(tokens, index)
+                    && word_is(&tokens[next], "varying")
+                {
+                    return Some((next, "varchar".to_owned()));
+                }
+                return Some((index, "char".to_owned()));
+            }
+            _ => {}
+        }
+    }
     match lower.as_str() {
         "int4" | "integer" => Some((index, "int".to_owned())),
         "int8" => Some((index, "bigint".to_owned())),
         "int2" => Some((index, "smallint".to_owned())),
         "bool" => Some((index, "boolean".to_owned())),
         "numeric" => Some((index, "decimal".to_owned())),
-        "real" => Some((index, "float4".to_owned())),
+        "real" => (!mysql).then(|| (index, "float4".to_owned())),
         "double" => {
             let next = next_non_ws(tokens, index)?;
-            word_is(&tokens[next], "precision").then(|| (next, "float8".to_owned()))
+            word_is(&tokens[next], "precision").then(|| (next, if mysql { "double" } else { "float8" }.to_owned()))
         }
         "character" => {
             let next = next_non_ws(tokens, index);
@@ -1652,6 +1742,9 @@ fn type_alias_at(tokens: &[Token], sql: &str, index: usize) -> Option<(usize, St
             word_is(&tokens[next], "varying").then(|| (next, "varchar".to_owned()))
         }
         "timestamp" | "time" => {
+            if mysql {
+                return None;
+            }
             let next = next_non_ws(tokens, index)?;
             let mut modifier = String::new();
             let mut cursor = next;
@@ -1691,6 +1784,32 @@ fn type_alias_at(tokens: &[Token], sql: &str, index: usize) -> Option<(usize, St
     }
 }
 
+fn mysql_temporal_type_at(tokens: &[Token], sql: &str, index: usize, lower: &str) -> Option<(usize, String)> {
+    let mut last = index;
+    let mut modifier = String::new();
+    if let Some(next) = next_non_ws(tokens, index)
+        && punct(&tokens[next], "(")
+    {
+        let close = matching_paren(tokens, next)?;
+        modifier = sql[tokens[next].start..token_end(&tokens[close])].to_owned();
+        last = close;
+    }
+    if let Some(cursor) = next_non_ws(tokens, last)
+        && (word_is(&tokens[cursor], "with") || word_is(&tokens[cursor], "without"))
+    {
+        let with = word_is(&tokens[cursor], "with");
+        if let Some(time) = next_non_ws(tokens, cursor)
+            && word_is(&tokens[time], "time")
+            && let Some(zone) = next_non_ws(tokens, time)
+            && word_is(&tokens[zone], "zone")
+        {
+            let qualifier = if with { "with" } else { "without" };
+            return Some((zone, format!("{lower}{modifier} {qualifier} time zone")));
+        }
+    }
+    Some((last, format!("{lower}{modifier}")))
+}
+
 fn character_terminates(tokens: &[Token], next: Option<usize>) -> bool {
     let Some(next) = next else {
         return true;
@@ -1712,7 +1831,13 @@ fn type_context(tokens: &[Token], flavors: &[(Span, StatementFlavor)], index: us
     if previous_non_ws(tokens, index).is_some_and(|previous| punct(&tokens[previous], "::")) {
         return true;
     }
-    if in_cast_type(tokens, index) {
+    if in_cast_type(tokens, index) || in_convert_type(tokens, index) {
+        return true;
+    }
+    if crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql
+        && crate::sql::mysql::is_type_word(&tokens[index].text.to_ascii_lowercase())
+        && next_non_ws(tokens, index).is_some_and(|next| tokens[next].kind == Kind::String)
+    {
         return true;
     }
     match flavor_at(flavors, tokens[index].start) {
@@ -1746,6 +1871,36 @@ fn in_cast_type(tokens: &[Token], index: usize) -> bool {
             }
         } else if depth == 0 && word_is(token, "as") {
             seen_as = true;
+        }
+    }
+    false
+}
+
+fn in_convert_type(tokens: &[Token], index: usize) -> bool {
+    let mut depth = 0;
+    let mut seen_comma = false;
+    let mut probe = index;
+    while probe > 0 {
+        probe -= 1;
+        let token = &tokens[probe];
+        if token.kind == Kind::Punct {
+            match token.text {
+                ")" => depth += 1,
+                "(" => {
+                    if depth == 0 {
+                        if !seen_comma {
+                            return false;
+                        }
+                        let Some(name) = previous_non_ws(tokens, probe) else {
+                            return false;
+                        };
+                        return tokens[name].kind == Kind::Word && word_is(&tokens[name], "convert");
+                    }
+                    depth -= 1;
+                }
+                "," if depth == 0 => seen_comma = true,
+                _ => {}
+            }
         }
     }
     false
@@ -1789,7 +1944,7 @@ fn in_alter_type(tokens: &[Token], index: usize) -> bool {
     let Some(before) = previous_non_ws(tokens, previous) else {
         return false;
     };
-    word_is(&tokens[before], "column") || word_is(&tokens[before], "add")
+    word_is(&tokens[before], "column") || word_is(&tokens[before], "add") || word_is(&tokens[before], "modify") || word_is(&tokens[before], "change")
 }
 
 fn non_type_leader(lower: &str) -> bool {
@@ -1889,12 +2044,141 @@ fn table_alias_edits(statement: &str, base: usize, from_ranges: &[Span], edits: 
     }
 }
 
+fn top_level_as_index(tokens: &[Token<'_>]) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut found = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind == Kind::Punct {
+            if token.text == "(" {
+                depth += 1;
+                continue;
+            }
+            if token.text == ")" {
+                depth -= 1;
+                continue;
+            }
+        }
+        if depth == 0 && token.kind == Kind::Word && token.text.eq_ignore_ascii_case("as") {
+            found = Some(index);
+        }
+    }
+    found
+}
+
+fn normalize_alias(text: &str, mysql_string: bool) -> String {
+    let content = if mysql_string { Cow::Owned(mysql_string_alias_content(text)) } else { unquote_alias(text) };
+    if !content.is_ascii() || !is_bare_alias(&content) || crate::sql::core::keywords::is_reserved_alias(&content) {
+        let mysql = crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql;
+        let delimiter = if mysql { '`' } else { '"' };
+        let mut output = String::with_capacity(content.len() + 2);
+        output.push(delimiter);
+        for character in content.chars() {
+            if character == delimiter {
+                output.push(delimiter);
+            }
+            output.push(character);
+        }
+        output.push(delimiter);
+        output
+    } else {
+        content.to_ascii_lowercase()
+    }
+}
+
+fn unquote_alias(text: &str) -> Cow<'_, str> {
+    if text.len() >= 2 {
+        let bytes = text.as_bytes();
+        let quote = bytes[0];
+        if quote == bytes[text.len() - 1] && matches!(quote, b'"' | b'`' | b'\'') {
+            let quote_char = quote as char;
+            let inner = &text[1..text.len() - 1];
+            if inner.contains(&format!("{quote_char}{quote_char}")) {
+                let mut output = String::with_capacity(inner.len());
+                let mut characters = inner.chars().peekable();
+                while let Some(character) = characters.next() {
+                    output.push(character);
+                    if character == quote_char && characters.peek() == Some(&quote_char) {
+                        characters.next();
+                    }
+                }
+                return Cow::Owned(output);
+            }
+            return Cow::Borrowed(inner);
+        }
+    }
+    Cow::Borrowed(text)
+}
+
+fn is_bare_alias(text: &str) -> bool {
+    let mut characters = text.chars();
+    matches!(characters.next(), Some(character) if character.is_ascii_alphabetic() || character == '_') && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn mysql_string_alias_content(text: &str) -> String {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 {
+        return text.to_owned();
+    }
+    let quote = bytes[0];
+    if quote != bytes[bytes.len() - 1] || !matches!(quote, b'\'' | b'"') {
+        return text.to_owned();
+    }
+    let inner = &text[1..text.len() - 1];
+    let mut output = String::with_capacity(inner.len());
+    let mut characters = inner.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            match characters.next() {
+                Some('0') => output.push('\0'),
+                Some('b') => output.push('\u{0008}'),
+                Some('n') => output.push('\n'),
+                Some('r') => output.push('\r'),
+                Some('t') => output.push('\t'),
+                Some('Z') => output.push('\u{001a}'),
+                Some('\\') => output.push('\\'),
+                Some('\'') => output.push('\''),
+                Some('"') => output.push('"'),
+                Some(next @ ('%' | '_')) => {
+                    output.push('\\');
+                    output.push(next);
+                }
+                Some(other) => output.push(other),
+                None => output.push('\\'),
+            }
+        } else if character == quote as char {
+            if characters.peek() == Some(&(quote as char)) {
+                characters.next();
+            }
+            output.push(quote as char);
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn mysql_select_modifier(token: &Token<'_>) -> bool {
+    token.kind == Kind::Word
+        && matches!(
+            token.text.to_ascii_lowercase().as_str(),
+            "all" | "distinct" | "distinctrow" | "high_priority" | "straight_join" | "sql_small_result" | "sql_big_result" | "sql_buffer_result" | "sql_no_cache" | "sql_cache" | "sql_calc_found_rows"
+        )
+}
+
 fn field_alias_edits(body: &str, sql: &str, base: usize, edits: &mut Vec<Edit>) {
+    let mysql = crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Mysql;
     for element in comma_spans(body) {
         let element_text = &body[element.start..element.end];
-        let tokens: Vec<Token> = tokens(element_text).into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
+        let mut tokens: Vec<Token> = tokens(element_text).into_iter().filter(|token| token.kind != Kind::Whitespace).collect();
         if tokens.is_empty() {
             continue;
+        }
+        if mysql {
+            let modifiers = tokens.iter().take_while(|token| mysql_select_modifier(token)).count();
+            tokens.drain(..modifiers);
+            if tokens.is_empty() {
+                continue;
+            }
         }
         if tokens.iter().any(|token| token.kind == Kind::Word && token.text.eq_ignore_ascii_case("into")) {
             continue;
@@ -1912,6 +2196,24 @@ fn field_alias_edits(body: &str, sql: &str, base: usize, edits: &mut Vec<Edit>) 
                 .windows(2)
                 .any(|pair| pair[0].kind == Kind::Word && pair[0].text.eq_ignore_ascii_case("on") && pair[1].kind == Kind::Word && pair[1].text.eq_ignore_ascii_case("commit"));
         if trailing_ddl {
+            continue;
+        }
+        if let Some(as_index) = top_level_as_index(&tokens) {
+            if as_index + 2 == tokens.len() {
+                let alias = &tokens[as_index + 1];
+                if matches!(alias.kind, Kind::Word | Kind::QuotedIdent) || (mysql && alias.kind == Kind::String && matches!(alias.text.as_bytes().first(), Some(b'"' | b'\''))) {
+                    let normalized = normalize_alias(alias.text, mysql && alias.kind == Kind::String);
+                    if normalized != alias.text {
+                        let start = base + element.start + alias.start;
+                        edits.push(Edit::new(
+                            Span::new(start, start + alias.text.len()),
+                            normalized,
+                            TokenRule::QuotedFieldAlias,
+                            "field alias should be normalized",
+                        ));
+                    }
+                }
+            }
             continue;
         }
         let has_as = tokens.iter().any(|token| token.kind == Kind::Word && token.text.eq_ignore_ascii_case("as"));
@@ -1951,7 +2253,9 @@ fn field_alias_edits(body: &str, sql: &str, base: usize, edits: &mut Vec<Edit>) 
             continue;
         }
         let _ = sql;
-        edits.push(Edit::new(Span::empty(base + element.start + last.start), "as ", TokenRule::FieldAlias, "field alias needs as"));
+        let start = base + element.start + last.start;
+        let replacement = format!("as {}", normalize_alias(last.text, false));
+        edits.push(Edit::new(Span::new(start, start + last.text.len()), replacement, TokenRule::FieldAlias, "field alias needs as"));
     }
 }
 
@@ -2521,6 +2825,52 @@ mod tests {
     }
 
     #[test]
+    fn quotes_field_aliases() {
+        assert_fixed("select a as \"Foo\" from t", "select a as foo from t");
+        assert_fixed("select a as Foo from t", "select a as foo from t");
+        assert_fixed("select a as 中文 from t", "select a as \"中文\" from t");
+        assert_fixed("select a as \"中文\" from t", "select a as \"中文\" from t");
+        assert_fixed("select a as \"上架SKU总数\" from t", "select a as \"上架SKU总数\" from t");
+        assert_fixed("select a as \"select\" from t", "select a as \"select\" from t");
+        assert_fixed("select a as \"update\" from t", "select a as \"update\" from t");
+        assert_fixed("select a as \"create\" from t", "select a as \"create\" from t");
+        assert_fixed("select a as \"table\" from t", "select a as \"table\" from t");
+        assert_fixed("select a as size from t", "select a as size from t");
+        use crate::sql::lexer::with_dialect;
+        use crate::sql::parse::Dialect;
+        with_dialect(Dialect::Mysql, || {
+            assert_eq!(normalized("select a as `Foo` from t"), "select a as foo from t");
+            assert_eq!(normalized("select a as \"Foo\" from t"), "select a as foo from t");
+            assert_eq!(normalized("select a as 'Foo' from t"), "select a as foo from t");
+            assert_eq!(normalized("select a as 中文 from t"), "select a as `中文` from t");
+            assert_eq!(normalized("select a as \"中文\" from t"), "select a as `中文` from t");
+            assert_eq!(normalized("select distinct a b from t"), "select distinct a as b from t");
+            assert_eq!(normalized("select sql_calc_found_rows a b from t"), "select sql_calc_found_rows a as b from t");
+            assert_eq!(normalized("select a as `select` from t"), "select a as `select` from t");
+            assert_eq!(normalized("select a as `update` from t"), "select a as `update` from t");
+            assert_eq!(normalized("select a as `create` from t"), "select a as `create` from t");
+            assert_eq!(normalized("select a as `table` from t"), "select a as `table` from t");
+            assert_eq!(normalized("select a as 'it\\'s' from t"), "select a as `it's` from t");
+            assert_eq!(normalized("select a as size from t"), "select a as size from t");
+            assert_eq!(
+                normalized("SELECT Date, Time, Year, Json, Engine, Charset, Session, Start, Modify, After, Temporary FROM Date"),
+                "select Date, Time, Year, Json, Engine, Charset, Session, Start, Modify, After, Temporary from Date"
+            );
+            assert_eq!(normalized("CREATE TABLE Date (Time Date)"), "create table Date (Time date)");
+            assert_eq!(normalized("SELECT a FROM t LIMIT 1 OFFSET 2"), "select a from t limit 1 offset 2");
+            assert_eq!(normalized("SELECT 1 DIV 2, 1 XOR 2, 1 REGEXP 'x', 1 RLIKE 'y'"), "select 1 div 2, 1 xor 2, 1 regexp 'x', 1 rlike 'y'");
+            assert_eq!(normalized("SELECT ROLLUP, WINDOW, LATERAL FROM t"), "select rollup, window, lateral from t");
+            assert_eq!(normalized("SELECT 1 INTERSECT SELECT 2 EXCEPT SELECT 3"), "select 1 intersect select 2 except select 3");
+            assert_eq!(normalized("SELECT CONVERT(1, CHAR) FROM t"), "select convert(1, char) from t");
+            assert_eq!(normalized("SET SESSION group_concat_max_len = 102400"), "set session group_concat_max_len = 102400");
+            assert_eq!(
+                normalized("CREATE TEMPORARY TABLE Temporary (Engine INT) ENGINE=InnoDB"),
+                "create temporary table Temporary (Engine int) engine = InnoDB"
+            );
+        });
+    }
+
+    #[test]
     fn adds_table_alias_as() {
         assert_fixed("select a from t x, (select 1) y", "select a from t as x, (select 1) as y");
         assert_fixed("select a from t as x, (select 1) as y", "select a from t as x, (select 1) as y");
@@ -2559,6 +2909,30 @@ mod tests {
         with_dialect(Dialect::Postgres, || {
             assert_eq!(normalized("SELECT DATE '2020-01-01'"), "select '2020-01-01'::date");
             assert_eq!(normalized("select interval '8 HOURS'"), "select '8 hour'::interval");
+        });
+    }
+
+    #[test]
+    fn mysql_keeps_pg_only_type_names_and_null_constraint() {
+        use crate::sql::lexer::with_dialect;
+        use crate::sql::parse::Dialect;
+
+        with_dialect(Dialect::Mysql, || {
+            assert_eq!(
+                normalized("create table t (a INTEGER, b REAL, c DOUBLE PRECISION, d NUMERIC(10, 2), e BOOL, f TIMESTAMP WITH TIME ZONE)"),
+                "create table t (a int, b real, c double, d decimal(10, 2), e boolean, f timestamp with time zone)"
+            );
+            assert_eq!(normalized("create table t (a timestamp null, b int null)"), "create table t (a timestamp, b int)");
+            assert_eq!(normalized("SELECT SQL_CALC_FOUND_ROWS a FROM t"), "select sql_calc_found_rows a from t");
+            assert_eq!(normalized("SELECT Foo AS Bar FROM MyTable"), "select Foo as bar from MyTable");
+            assert_eq!(normalized("SET @STORE_ID = NULL"), "set @store_id = null");
+            assert_eq!(normalized("select a from t inner join u on t.id = u.id"), "select a from t join u on t.id = u.id");
+        });
+        with_dialect(Dialect::Postgres, || {
+            assert_eq!(
+                normalized("create table t (a real, b double precision, c timestamp with time zone, d int null)"),
+                "create table t (a float4, b float8, c timestamptz, d int)"
+            );
         });
     }
 

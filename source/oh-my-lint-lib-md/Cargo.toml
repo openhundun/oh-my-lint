@@ -1,0 +1,8 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-md"
+version = { workspace = true }
+
+[dependencies]
+oh-my-lint-lib-core = { workspace = true }
+pulldown-cmark      = { workspace = true }

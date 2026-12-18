@@ -9,6 +9,7 @@ pub enum Language {
     Python,
     Dockerfile,
     Rust,
+    Markdown,
 }
 
 /// 诊断级别；风格类规则默认 `Warning`。

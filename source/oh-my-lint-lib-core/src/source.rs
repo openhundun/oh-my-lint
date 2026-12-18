@@ -93,6 +93,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
         crate::model::Language::Python => python_blocks(text),
         crate::model::Language::Dockerfile => dockerfile_blocks(text),
         crate::model::Language::Rust => rust_blocks(text),
+        crate::model::Language::Markdown => markdown_blocks(text),
     }
 }
 
@@ -125,6 +126,14 @@ fn rust_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Rust,
+    }]
+}
+
+fn markdown_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Markdown,
     }]
 }
 
@@ -208,6 +217,16 @@ mod tests {
         assert_eq!(document.blocks[0].text, text);
         assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
         assert_eq!(document.blocks[0].language, Language::Rust);
+    }
+
+    #[test]
+    fn loads_markdown_files_as_one_exact_block() {
+        let text = "# 标题\n\n正文\n";
+        let document = crate::source::Document::from_text(std::path::PathBuf::from("README.md"), text.to_owned(), Language::Markdown).expect("load");
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(document.blocks[0].text, text);
+        assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
+        assert_eq!(document.blocks[0].language, Language::Markdown);
     }
 
     #[test]

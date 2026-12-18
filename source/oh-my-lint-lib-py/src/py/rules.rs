@@ -273,6 +273,49 @@ static STYLE_CODES: &[RuleDoc] = &[
     },
 ];
 
+static PROJECT_CODES: &[RuleDoc] = &[
+    RuleDoc {
+        code: "py-project-format",
+        description: "Format pyproject.toml layout deterministically",
+        applies_to: "Python pyproject.toml manifests",
+        when: "pyproject.toml layout, key ordering, alignment, trailing whitespace, or final newline differs from canonical layout.",
+        layout: "Use LF, sort keys within each table, align = and trailing comments per table, collapse extra blank lines to one, and end with one LF.",
+        rationale: "One canonical layout keeps pyproject diffs free of whitespace churn; the Python plugin owns pyproject.toml formatting.",
+        before: "[project]\nversion = \"0.1.0\"\nname = \"app\"\n",
+        after: "[project]\nname    = \"app\"\nversion = \"0.1.0\"\n",
+    },
+    RuleDoc {
+        code: "py-project-dependency-format",
+        description: "Normalize PEP 508 dependency requirement spelling in pyproject.toml",
+        applies_to: "pyproject.toml project dependencies, optional dependencies, dependency groups, build-system requires, and uv dependency arrays",
+        when: "A requirement uses noncanonical package name, extra ordering, operator or comma spacing, or marker separator spacing.",
+        layout: "Normalize package names to PEP 503 lowercase hyphen form, sort and deduplicate extras, remove whitespace around version operators and commas, and write a single space after the marker semicolon; preserve markers, direct URLs, and unparsable entries.",
+        rationale: "Canonical requirement strings make dependencies predictable and comparable without changing version meaning.",
+        before: "[project]\ndependencies = [\"Requests [Socks,security] >= 2.0.0 , < 3\"]\n",
+        after: "[project]\ndependencies = [\"requests[security,socks]>=2.0.0,<3\"]\n",
+    },
+    RuleDoc {
+        code: "py-project-requires-python-format",
+        description: "Normalize the requires-python version specifier spelling",
+        applies_to: "pyproject.toml project requires-python specifier",
+        when: "requires-python uses noncanonical whitespace around specifier operators or commas.",
+        layout: "Remove whitespace around operators and commas and join clauses with commas; leave unparsable values unchanged.",
+        rationale: "One version specifier spelling avoids noise in project metadata diffs.",
+        before: "[project]\nrequires-python = \">= 3.11\"\n",
+        after: "[project]\nrequires-python = \">=3.11\"\n",
+    },
+    RuleDoc {
+        code: "py-project-version-normalize",
+        description: "Shrink redundant trailing zero release segments in Python version specifiers",
+        applies_to: "pyproject.toml dependency specifiers and requires-python with --normalize-versions",
+        when: "The --normalize-versions option is enabled and a safe PEP 440 numeric release specifier has redundant trailing zeros or leading zeros.",
+        layout: "Shorten >=1.0.0 to >=1 and >=2.3.0 to >=2.3 while skipping ~=, wildcard ==1.0.*, ===, prerelease, postrelease, dev, local, and epoch versions; keep project.version unchanged.",
+        rationale: "PEP 440 compares release segments with zero padding, so shortening safe numeric bounds preserves semantics while reducing noise.",
+        before: "[project]\ndependencies = [\"requests>=2.0.0\"]\n",
+        after: "[project]\ndependencies = [\"requests>=2\"]\n",
+    },
+];
+
 pub(crate) static FAMILIES: &[RuleFamily] = &[
     RuleFamily {
         id: "py-structure",
@@ -285,6 +328,11 @@ pub(crate) static FAMILIES: &[RuleFamily] = &[
         id: "py-style",
         description: "Python expression, naming, typing, and model rules",
         codes: STYLE_CODES,
+    },
+    RuleFamily {
+        id: "py-project",
+        description: "Python pyproject.toml layout, dependency requirement, and version rules",
+        codes: PROJECT_CODES,
     },
 ];
 

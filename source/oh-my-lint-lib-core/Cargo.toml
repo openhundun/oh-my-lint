@@ -4,5 +4,6 @@ name    = "oh-my-lint-lib-core"
 version = { workspace = true }
 
 [dependencies]
-serde   = { workspace = true }
-similar = { workspace = true }
+serde     = { workspace = true }
+similar   = { workspace = true }
+toml_edit = { workspace = true }

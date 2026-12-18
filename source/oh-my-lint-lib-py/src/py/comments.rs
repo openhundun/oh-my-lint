@@ -263,7 +263,7 @@ mod tests {
     const COMMENT_CODES: [&str; 3] = [COMMENT_MINIMAL, TODO_MARKERS, NO_LINT_EXEMPTIONS];
 
     fn findings(source: &str, code: &str) -> Vec<Finding> {
-        let analysis = crate::py::analyze(Path::new("sample.py"), source).expect("sample parses");
+        let analysis = crate::py::analyze(Path::new("sample.py"), source, &crate::py::Options::default()).expect("sample parses");
         analysis
             .findings
             .into_iter()
@@ -273,7 +273,7 @@ mod tests {
     }
 
     fn comment_findings(source: &str) -> Vec<Finding> {
-        let analysis = crate::py::analyze(Path::new("sample.py"), source).expect("sample parses");
+        let analysis = crate::py::analyze(Path::new("sample.py"), source, &crate::py::Options::default()).expect("sample parses");
         analysis
             .findings
             .into_iter()

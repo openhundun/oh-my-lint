@@ -6,11 +6,11 @@
 
 `--dialect` 为 SQL 选择 `postgres`, `mysql`, `duckdb` 或 `hive`, 为 Shell 选择 `bash` 或 `zsh`; Python, Dockerfile 与 Rust 不使用方言;
 
-Python 自有规则全部为 check-only, 使用与 Ruff 同源的 parser; 格式化由 `ruff format` 负责, 需要本机可用的 `ruff`; Ruff lint/fix 继续在外部工作流按项目配置单独运行;
+Python 插件 (`oh-my-lint-lib-py`) 接管 `.py`, `.pyi` 与 `pyproject.toml`: `.py`/`.pyi` 使用与 Ruff 同源的 parser 执行 25 条源码规则 (全部 check-only), 格式化由 `ruff format` 负责并需要本机可用的 `ruff`; `pyproject.toml` 执行规范 TOML 布局, PEP 508 依赖书写形式归一化与 `requires-python` 归一化, 并支持 `--normalize-versions` 的 PEP 440 安全尾零收缩, 不依赖 Ruff; Ruff lint/fix 继续在外部工作流按项目配置单独运行;
 
 Dockerfile 初版由 `tree-sitter-containerfile` 解析, 共 2 规则族 5 条规则, 全部为 check-only; 其中 `dockerfile-run-layout` 要求多行 shell-form RUN 的首个物理行只写 RUN 与可选 `--` flags 并以 `\` 结尾, RUN 内命令布局仍交给 Shell 层, 单行 RUN 与内联 heredoc 命令头保持不变; 文件发现只接收 `Dockerfile` 与 `*.dockerfile`, 支持 `--lang dockerfile`, `fmt` 暂不支持 Dockerfile;
 
-Rust 插件 (`oh-my-lint-lib-rs`) 接管 `.rs`, `Cargo.toml` 与 Rust 工具链配置 (`rustfmt.toml`/`.rustfmt.toml`, `clippy.toml`/`.clippy.toml`, `rust-toolchain.toml`/`rust-toolchain`, `.cargo/config.toml`): `.rs` 由 syn 解析并执行 `rs-source` 规则 (仅 `rs-match-arm-order` 对相邻简单臂提供安全交换, 其余 check-only), `fmt --stdin` 委托 `rustfmt`; `Cargo.toml` 始终执行点键展开、依赖条目内联表与规范 TOML 布局, `--features`/`--default-features`/`--normalize-versions`/`--workspace` 显式启用对应 `rs-cargo-*` 规则, 工具链配置执行 `rs-toolchain-config-format`;
+Rust 插件 (`oh-my-lint-lib-rs`) 接管 `.rs`, `Cargo.toml` 与 Rust 工具链配置 (`rustfmt.toml`/`.rustfmt.toml`, `clippy.toml`/`.clippy.toml`, `rust-toolchain.toml`/`rust-toolchain`, `.cargo/config.toml`): `.rs` 由 syn 解析并执行 `rs-source` 规则 (仅 `rs-match-arm-order` 对相邻简单臂提供安全交换, 其余 check-only), `fmt --stdin` 委托 `rustfmt`; `Cargo.toml` 始终执行点键展开、依赖条目内联表、规范 TOML 布局与 cargo-sort 排序 (依赖键、嵌套依赖表、workspace members/exclude 数组和顶层 Cargo 表顺序), `--features`/`--default-features`/`--normalize-versions`/`--workspace` 显式启用对应 `rs-cargo-*` 规则, 工具链配置执行 `rs-toolchain-config-format`;
 
 ## usage
 
@@ -19,6 +19,7 @@ Rust 插件 (`oh-my-lint-lib-rs`) 接管 `.rs`, `Cargo.toml` 与 Rust 工具链�
 oh-my-lint check source
 oh-my-lint check query.sql script/run.sh module.py --dialect mysql
 oh-my-lint check Dockerfile app.dockerfile
+oh-my-lint check pyproject.toml
 
 # 预览修复; 文件输入默认只预览, 只有 --write 写回文件
 oh-my-lint fix source --dry-run --diff
@@ -40,6 +41,7 @@ oh-my-lint fix --stdin --lang sql < query.sql > fixed.sql
 oh-my-lint check --stdin --lang dockerfile < Dockerfile
 oh-my-lint fmt --stdin --lang sh --dialect bash < script/run.sh
 oh-my-lint fmt --stdin --lang py --stdin-filename module.py < module.py
+oh-my-lint fmt --stdin --stdin-filename pyproject.toml --normalize-versions < pyproject.toml
 oh-my-lint check --stdin --stdin-filename Cargo.toml --features --json < Cargo.toml
 oh-my-lint fmt --stdin --lang rs --stdin-filename Cargo.toml < Cargo.toml
 ```
@@ -50,13 +52,13 @@ oh-my-lint fmt --stdin --lang rs --stdin-filename Cargo.toml < Cargo.toml
 - Shell 按启动文件名或 shebang 推断方言, 无提示时用 Bash
 - 显式 Shell 方言优先于文件名提示, 与 shebang 冲突时报告 `dialect conflict` 并退出 `2`
 - `--dialect` 只作用于对应语言的输入, 有源码输入但没有匹配语言时退出 `2`; Python 与 Dockerfile 输入不接受 `--dialect`
-- Python 文件发现只接收 `.py` 与 `.pyi`; `fmt --stdin --lang py` 通过 `ruff format --stdin-filename <path> -` 输出格式化文本, 缺 `ruff` 或解析失败退出 `2`
+- Python 文件发现接收 `.py`, `.pyi` 与 basename 为 `pyproject.toml` 的文件; `.py`/`.pyi` 的 `fmt --stdin --lang py` 通过 `ruff format --stdin-filename <path> -` 输出格式化文本, 缺 `ruff` 或解析失败退出 `2`; `pyproject.toml` 使用自有 TOML 格式化, 不调用 Ruff
 - Dockerfile 规则对 `check` 为 check-only, `fix --write` 不写回文件; `fmt --stdin --lang dockerfile` 或由 `.dockerfile` 推断时退出 `2` 并报告不支持
 - Rust 文件发现包含 `.rs`, `Cargo.toml`, `rustfmt.toml`/`.rustfmt.toml`, `clippy.toml`/`.clippy.toml`, `rust-toolchain.toml`/`rust-toolchain` 与 `.cargo/config.toml`; `fmt --stdin --lang rs` 对 `.rs` 调用 `rustfmt`, 对清单和工具链配置应用规范 TOML 布局
-- `--features` 为成员依赖补 `features = []`; `--default-features` 联网查询 crates.io 默认特性; `--normalize-versions` 收缩裸数字版本; `--workspace` 通过 `cargo metadata` 展开 Cargo.toml 输入的 workspace 成员; 四项只作用于 Cargo.toml 输入
+- `--features` 为成员依赖补 `features = []`; `--default-features` 联网查询 crates.io 默认特性; `--normalize-versions` 对 Cargo 收缩裸数字版本, 对 `pyproject.toml` 收缩语义等价的 PEP 440 版本尾零; `--workspace` 通过 `cargo metadata` 展开 Cargo.toml 输入的 workspace 成员; `--features`, `--default-features` 与 `--workspace` 只作用于 Cargo.toml 输入
 - Rust 修复按整文件处理并拒绝 `--range`, Rust 输入拒绝 `--dialect`
 
-`fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; Python 与 Dockerfile 自有规则目前全部 check-only, 有发现时保留原文并退出 `1`; Rust 有可修复规则时按整文件输出候选修复; `fmt --stdin` 只输出格式化文本;
+`fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; Python 源码与 Dockerfile 自有规则为 check-only, 有发现时保留原文并退出 `1`; `pyproject.toml`, Shell 与 Rust 的可修复规则按整文件输出候选修复; `fmt --stdin` 只输出格式化文本;
 
 规则条目和修复边界用 `rules` 与 `explain <rule>` 查询;
 

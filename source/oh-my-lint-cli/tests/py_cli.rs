@@ -174,7 +174,7 @@ fn rules_and_explain_show_python_metadata_without_ruff() {
     let body: serde_json::Value = serde_json::from_slice(&rules.stdout).expect("rules JSON");
     let families = body.as_array().expect("families");
     let python_families: Vec<_> = families.iter().filter(|family| family["id"].as_str().is_some_and(|id| id.starts_with("py-"))).collect();
-    assert_eq!(python_families.len(), 4, "{body}");
+    assert_eq!(python_families.len(), 5, "{body}");
     let codes: Vec<_> = python_families
         .iter()
         .flat_map(|family| family["codes"].as_array().expect("codes"))
@@ -188,6 +188,10 @@ fn rules_and_explain_show_python_metadata_without_ruff() {
         "py-comment-minimal",
         "py-no-chained-comparison",
         "py-call-style",
+        "py-project-format",
+        "py-project-dependency-format",
+        "py-project-requires-python-format",
+        "py-project-version-normalize",
     ] {
         assert!(codes.contains(&code), "{code}: {body}");
     }
@@ -199,4 +203,71 @@ fn rules_and_explain_show_python_metadata_without_ruff() {
     let family = run_with_path(&["explain", "py-strings"], None, path);
     assert_eq!(family.status.code(), Some(0), "{family:?}");
     assert!(String::from_utf8_lossy(&family.stdout).contains("Python multiline string and docstring rules"), "{family:?}");
+    let project_family = run_with_path(&["explain", "py-project"], None, path);
+    assert_eq!(project_family.status.code(), Some(0), "{project_family:?}");
+    assert!(String::from_utf8_lossy(&project_family.stdout).contains("pyproject.toml"), "{project_family:?}");
+}
+#[test]
+fn directory_scan_and_fix_route_pyproject_without_ruff() {
+    let dir = TempDir::new();
+    let manifest = dir.write(
+        "pyproject.toml",
+        "[project]\nversion = \"0.1.0\"\nname = \"demo\"\nrequires-python = \">= 3.11.0\"\ndependencies = [\"Requests >= 2.0.0\"]\n",
+    );
+    let no_ruff_path = Some(dir.path().as_os_str());
+    let checked = run_with_path(&["check", "--normalize-versions", "--json", dir.path().to_str().expect("path")], None, no_ruff_path);
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    assert_eq!(body["summary"]["files"], 1, "{body}");
+    let findings = body["findings"].as_array().expect("findings");
+    for code in ["py-project-format", "py-project-dependency-format", "py-project-requires-python-format", "py-project-version-normalize"] {
+        assert!(
+            findings.iter().any(|finding| finding["code"] == code && finding["rule"] == "py-project" && finding["fixable"] == true),
+            "missing {code}: {body}"
+        );
+    }
+    let fixed = run_with_path(&["fix", "--write", "--normalize-versions", dir.path().to_str().expect("path")], None, no_ruff_path);
+    assert_eq!(fixed.status.code(), Some(0), "{fixed:?}");
+    let text = std::fs::read_to_string(&manifest).expect("read manifest");
+    assert!(text.contains("dependencies    = [\"requests>=2\"]"), "{text}");
+    assert!(text.contains("requires-python = \">=3.11\""), "{text}");
+    assert!(text.contains("\"0.1.0\""), "{text}");
+    let second = run_with_path(&["fix", "--write", "--normalize-versions", dir.path().to_str().expect("path")], None, no_ruff_path);
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert_eq!(std::fs::read_to_string(&manifest).expect("read manifest"), text);
+}
+#[test]
+fn pyproject_stdin_format_and_check_without_ruff() {
+    let dir = TempDir::new();
+    let input = "[project]\nversion = \"0.1.0\"\nname = \"demo\"\ndependencies = [\"Requests >= 2.0.0\"]\n";
+    let no_ruff_path = Some(dir.path().as_os_str());
+    let formatted = run_with_path(&["fmt", "--stdin", "--stdin-filename", "pyproject.toml", "--normalize-versions"], Some(input.as_bytes()), no_ruff_path);
+    assert_eq!(formatted.status.code(), Some(0), "{formatted:?}");
+    assert!(formatted.stderr.is_empty(), "{formatted:?}");
+    let output = String::from_utf8(formatted.stdout.clone()).expect("formatted");
+    assert!(output.contains("dependencies = [\"requests>=2\"]"), "{output}");
+    let checked = run_with_path(
+        &["check", "--stdin", "--stdin-filename", "pyproject.toml", "--normalize-versions"],
+        Some(formatted.stdout.as_slice()),
+        no_ruff_path,
+    );
+    assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("checked 1 files, 1 blocks, 0 findings"), "{checked:?}");
+}
+#[test]
+fn check_and_fix_pyproject_report_parse_errors_and_reject_ranges() {
+    let invalid = b"[project\nname = \"demo\"\n";
+    let checked = run(&["check", "--stdin", "--stdin-filename", "pyproject.toml"], Some(invalid));
+    assert_eq!(checked.status.code(), Some(2), "{checked:?}");
+    assert!(checked.stdout.is_empty(), "{checked:?}");
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("could not parse pyproject.toml"), "{checked:?}");
+    let fixed = run(&["fix", "--stdin", "--stdin-filename", "pyproject.toml"], Some(invalid));
+    assert_eq!(fixed.status.code(), Some(2), "{fixed:?}");
+    assert_eq!(fixed.stdout, invalid, "{fixed:?}");
+    assert!(String::from_utf8_lossy(&fixed.stderr).contains("could not parse pyproject.toml"), "{fixed:?}");
+    let range = run(&["fix", "--stdin", "--stdin-filename", "pyproject.toml", "--range", "1:1-1:2"], Some(b"[project]\nname = \"demo\"\n"));
+    assert_eq!(range.status.code(), Some(2), "{range:?}");
+    assert!(range.stdout.is_empty(), "{range:?}");
+    assert!(String::from_utf8_lossy(&range.stderr).contains("range is not supported for python files"), "{range:?}");
 }

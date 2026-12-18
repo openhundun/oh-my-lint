@@ -173,7 +173,7 @@ fn check_fix_and_format_cargo_manifest_via_stdin() {
     for code in ["rs-cargo-features-fill", "rs-cargo-version-normalize"] {
         assert!(!findings.iter().any(|finding| finding["code"] == code), "unexpected {code}: {body}");
     }
-    let expected = "[package]\nedition = { workspace = true }\nname    = \"smoke\"\nversion = \"0.1.0\"\n\n[dependencies]\n# relocated comment\nalpha = { workspace = true, features = [] }\nbeta  = { version = \"1\", features = [] }\ndelta = { version = \"=1.2.3\", features = [] }\ngamma = { version = \"0.0.4\", features = [] }\n\n[workspace.dependencies]\nepsilon = { version = \"2.3\" }\n";
+    let expected = "[package]\nedition = { workspace = true }\nname    = \"smoke\"\nversion = \"0.1.0\"\n\n[workspace.dependencies]\nepsilon = { version = \"2.3\" }\n\n[dependencies]\n# relocated comment\nalpha = { workspace = true, features = [] }\nbeta  = { version = \"1\", features = [] }\ndelta = { version = \"=1.2.3\", features = [] }\ngamma = { version = \"0.0.4\", features = [] }\n";
     let fixed = run(
         &["fix", "--stdin", "--lang", "rs", "--stdin-filename", "Cargo.toml", "--features", "--normalize-versions"],
         Some(source.as_bytes()),
@@ -234,4 +234,20 @@ fn rust_toolchain_config_format_and_workspace_expansion() {
             .any(|finding| finding["file"].as_str().is_some_and(|file| file.ends_with("member/Cargo.toml")) && finding["code"] == "rs-cargo-manifest-format"),
         "{body}"
     );
+}
+#[test]
+fn cargo_manifest_stdin_sorts_entries_and_reports_cargo_sort() {
+    let source = "[dependencies]\nzeta = \"1\"\nalpha = \"1\"\n\n[workspace]\nmembers = [\"crate-b\", \"crate-a\"]\n";
+    let checked = run(&["check", "--stdin", "--stdin-filename", "Cargo.toml", "--json"], Some(source.as_bytes()));
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
+    let findings = body["findings"].as_array().expect("findings");
+    assert!(findings.iter().any(|finding| finding["code"] == "rs-cargo-sort" && finding["rule"] == "rs-cargo"), "{body}");
+    let expected = "[workspace]\nmembers = [\"crate-a\", \"crate-b\"]\n\n[dependencies]\nalpha = { version = \"1\" }\nzeta  = { version = \"1\" }\n";
+    let formatted = run(&["fmt", "--stdin", "--stdin-filename", "Cargo.toml"], Some(source.as_bytes()));
+    assert_eq!(formatted.status.code(), Some(0), "{formatted:?}");
+    assert_eq!(String::from_utf8(formatted.stdout).expect("formatted"), expected);
+    let second = run(&["fix", "--stdin", "--stdin-filename", "Cargo.toml"], Some(expected.as_bytes()));
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert_eq!(String::from_utf8(second.stdout).expect("second"), expected);
 }

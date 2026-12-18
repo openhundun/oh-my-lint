@@ -66,7 +66,7 @@ struct CheckArgs {
     /// Rust Cargo manifests: expand crates.io default features for explicit dependency versions (network).
     #[arg(long)]
     default_features: bool,
-    /// Rust Cargo manifests: shrink bare numeric versions to the shortest caret-equivalent form.
+    /// Manifest inputs: shrink Cargo numeric versions to the shortest caret form and Python PEP 440 release versions by trimming safe trailing zeros.
     #[arg(long)]
     normalize_versions: bool,
     /// Rust Cargo manifests: expand each Cargo.toml input to workspace members through cargo metadata.
@@ -112,7 +112,7 @@ struct FixArgs {
     /// Rust Cargo manifests: expand crates.io default features for explicit dependency versions (network).
     #[arg(long)]
     default_features: bool,
-    /// Rust Cargo manifests: shrink bare numeric versions to the shortest caret-equivalent form.
+    /// Manifest inputs: shrink Cargo numeric versions to the shortest caret form and Python PEP 440 release versions by trimming safe trailing zeros.
     #[arg(long)]
     normalize_versions: bool,
     /// Rust Cargo manifests: expand each Cargo.toml input to workspace members through cargo metadata.
@@ -155,7 +155,7 @@ struct FmtArgs {
     /// Rust Cargo manifests: expand crates.io default features for explicit dependency versions (network).
     #[arg(long)]
     default_features: bool,
-    /// Rust Cargo manifests: shrink bare numeric versions to the shortest caret-equivalent form.
+    /// Manifest inputs: shrink Cargo numeric versions to the shortest caret form and Python PEP 440 release versions by trimming safe trailing zeros.
     #[arg(long)]
     normalize_versions: bool,
 }
@@ -338,10 +338,11 @@ fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let options = rust_options(args.features, args.default_features, args.normalize_versions);
+    let python_options = python_options(args.normalize_versions);
     let formatted = match kind {
         SourceKind::Sql(dialect) => oh_my_lint_lib::sql::format_with(&text, dialect)?,
         SourceKind::Shell(dialect) => oh_my_lint_lib::sh::format(&path, &text, dialect)?,
-        SourceKind::Python => oh_my_lint_lib::py::format(&path, &text)?,
+        SourceKind::Python => oh_my_lint_lib::py::format(&path, &text, &python_options)?,
         SourceKind::Rust => oh_my_lint_lib::rs::format(&path, &text, &options)?,
         SourceKind::Dockerfile => {
             return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("{}: unsupported Dockerfile formatting", path.display())));
@@ -371,6 +372,7 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         load_paths(&args.paths, args.dialect, args.workspace)?
     };
     let options = rust_options(args.features, args.default_features, args.normalize_versions);
+    let python_options = python_options(args.normalize_versions);
     let mut findings = Vec::new();
     let mut blocks = 0usize;
     let mut engine = None;
@@ -386,7 +388,7 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
                 findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
             }
             SourceKind::Python => {
-                let analysis = oh_my_lint_lib::py::analyze(&document.path, &document.text)?;
+                let analysis = oh_my_lint_lib::py::analyze(&document.path, &document.text, &python_options)?;
                 findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
             }
             SourceKind::Dockerfile => {
@@ -468,9 +470,10 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let document = oh_my_lint_lib::core::source::Document::from_text(path, text, kind.language())?;
     let options = rust_options(args.features, args.default_features, args.normalize_versions);
+    let python_options = python_options(args.normalize_versions);
     let dialect = match kind {
         SourceKind::Shell(dialect) => return emit_whole_file_fix(&document, args, true, "shell", |document| shell_fix_out(document, dialect)),
-        SourceKind::Python => return emit_whole_file_fix(&document, args, true, "python", python_fix_out),
+        SourceKind::Python => return emit_whole_file_fix(&document, args, true, "python", |document| python_fix_out(document, &python_options)),
         SourceKind::Dockerfile => return emit_whole_file_fix(&document, args, true, "dockerfile", dockerfile_fix_out),
         SourceKind::Rust => return emit_whole_file_fix(&document, args, true, "rust", |document| rust_fix_out(document, &options)),
         SourceKind::Sql(dialect) => dialect,
@@ -506,9 +509,10 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
     let kind = require_source_kind(file)?.with_dialect(args.dialect)?;
     let document = oh_my_lint_lib::core::source::Document::load(file, kind.language())?;
     let options = rust_options(args.features, args.default_features, args.normalize_versions);
+    let python_options = python_options(args.normalize_versions);
     let dialect = match kind {
         SourceKind::Shell(dialect) => return emit_whole_file_fix(&document, args, false, "shell", |document| shell_fix_out(document, dialect)),
-        SourceKind::Python => return emit_whole_file_fix(&document, args, false, "python", python_fix_out),
+        SourceKind::Python => return emit_whole_file_fix(&document, args, false, "python", |document| python_fix_out(document, &python_options)),
         SourceKind::Dockerfile => return emit_whole_file_fix(&document, args, false, "dockerfile", dockerfile_fix_out),
         SourceKind::Rust => return emit_whole_file_fix(&document, args, false, "rust", |document| rust_fix_out(document, &options)),
         SourceKind::Sql(dialect) => dialect,
@@ -521,13 +525,14 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
 
 fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let options = rust_options(args.features, args.default_features, args.normalize_versions);
+    let python_options = python_options(args.normalize_versions);
     let documents = load_paths(&args.paths, args.dialect, args.workspace)?;
     let previews: oh_my_lint_lib::core::error::Result<Vec<_>> = documents
         .iter()
         .map(|InputDocument { document, kind }| match *kind {
             SourceKind::Sql(_) => Ok(None),
             SourceKind::Shell(dialect) => shell_fix_out(document, dialect),
-            SourceKind::Python => python_fix_out(document),
+            SourceKind::Python => python_fix_out(document, &python_options),
             SourceKind::Dockerfile => dockerfile_fix_out(document),
             SourceKind::Rust => rust_fix_out(document, &options),
         })
@@ -660,8 +665,8 @@ fn shell_fix_out(document: &oh_my_lint_lib::core::source::Document, dialect: Opt
     Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
 }
 
-fn python_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
-    let result = oh_my_lint_lib::py::fix(&document.path, &document.text)?;
+fn python_fix_out(document: &oh_my_lint_lib::core::source::Document, options: &oh_my_lint_lib::py::Options) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
+    let result = oh_my_lint_lib::py::fix(&document.path, &document.text, options)?;
     Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
 }
 
@@ -677,6 +682,10 @@ fn rust_fix_out(document: &oh_my_lint_lib::core::source::Document, options: &oh_
 
 fn rust_options(features: bool, default_features: bool, normalize_versions: bool) -> oh_my_lint_lib::rs::Options {
     oh_my_lint_lib::rs::Options { features, default_features, normalize_versions }
+}
+
+fn python_options(normalize_versions: bool) -> oh_my_lint_lib::py::Options {
+    oh_my_lint_lib::py::Options { normalize_versions }
 }
 
 fn whole_fix_out(
@@ -946,6 +955,9 @@ fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
     use oh_my_lint_lib::sh::Dialect;
 
     let name = path.file_name().and_then(|name| name.to_str());
+    if name == Some("pyproject.toml") {
+        return Some(SourceKind::Python);
+    }
     if matches!(
         name,
         Some("Cargo.toml" | "rustfmt.toml" | ".rustfmt.toml" | "clippy.toml" | ".clippy.toml" | "rust-toolchain.toml" | "rust-toolchain")

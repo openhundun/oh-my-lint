@@ -490,7 +490,7 @@ mod tests {
     const PACKAGE_INIT: &str = "__oh_my_lint_missing__/pkg/__init__.py";
 
     fn lint(path: &str, source: &str) -> Vec<(String, String, usize, usize)> {
-        let analysis = crate::py::analyze(std::path::Path::new(path), source).expect("python source should parse");
+        let analysis = crate::py::analyze(std::path::Path::new(path), source, &crate::py::Options::default()).expect("python source should parse");
         analysis
             .findings
             .into_iter()

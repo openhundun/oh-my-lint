@@ -281,7 +281,7 @@ mod tests {
     use oh_my_lint_lib_core::model::{Finding, Severity};
 
     fn findings(source: &str, code: &str) -> Vec<Finding> {
-        let analysis = crate::py::analyze(std::path::Path::new("sample.py"), source).expect("sample parses");
+        let analysis = crate::py::analyze(std::path::Path::new("sample.py"), source, &crate::py::Options::default()).expect("sample parses");
         analysis
             .findings
             .into_iter()

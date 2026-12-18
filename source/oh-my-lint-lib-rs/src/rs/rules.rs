@@ -162,6 +162,16 @@ static CARGO_CODES: &[RuleDoc] = &[
         before: "oh-my-lint check Cargo.toml",
         after: "oh-my-lint check --workspace Cargo.toml",
     },
+    RuleDoc {
+        code: "rs-cargo-sort",
+        description: "Sort Cargo.toml dependency entries, workspace lists, nested dependency tables, and table headers",
+        applies_to: "Cargo.toml dependency tables, workspace members/exclude arrays, and top-level table headers",
+        when: "A dependency table key, nested dependency table header, workspace members or exclude array, or top-level table order differs from the Cargo sort order.",
+        layout: "Sort dependency table keys lexically, sort workspace members and exclude string arrays lexically, sort nested dependency tables lexically, and order top-level tables as package, workspace, lib, bin, features, dependencies, build-dependencies, dev-dependencies before remaining tables.",
+        rationale: "Lexical dependency and stable table order keep Cargo manifests predictable without adding a second TOML formatter configuration.",
+        before: "[workspace]\nmembers = [\"crate-b\", \"crate-a\"]\n\n[dependencies]\nzeta = { version = \"1\" }\nalpha = { version = \"1\" }\n",
+        after: "[workspace]\nmembers = [\"crate-a\", \"crate-b\"]\n\n[dependencies]\nalpha = { version = \"1\" }\nzeta  = { version = \"1\" }\n",
+    },
 ];
 
 static TOOLCHAIN_CODES: &[RuleDoc] = &[RuleDoc {

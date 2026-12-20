@@ -12,7 +12,7 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check SQL, Shell, Python, Dockerfile, Rust, and Markdown sources or Cargo manifests in files or directories.
+    /// Check SQL, Shell, Python, Dockerfile, Rust, and Markdown sources or Cargo manifests in files or directories, plus hard-wrapped comment text in every supported file.
     Check(CheckArgs),
     /// Fix SQL blocks, safe Shell edits, pyproject.toml, Rust, and Markdown whole files; Python source and Dockerfile remain check-only. File inputs default to a dry run.
     Fix(FixArgs),
@@ -82,6 +82,12 @@ struct CheckArgs {
     /// Maximum number of warnings allowed before the check fails.
     #[arg(long, default_value_t = 0)]
     max_warnings: usize,
+    /// Check only hard-wrapped comment text; language parsers are skipped, so partial snippets are accepted.
+    #[arg(long)]
+    comments: bool,
+    /// Report only findings whose span intersects the L:C-L:C range; requires --stdin or exactly one file.
+    #[arg(long)]
+    range: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -182,6 +188,8 @@ enum SourceKind {
     Dockerfile,
     Rust,
     Markdown,
+    /// Files that only carry the comment check, such as Java, C/C++, JS/TS, YAML, TOML, and HTML.
+    Comments,
 }
 
 impl From<DialectArg> for SourceKind {
@@ -208,6 +216,7 @@ impl SourceKind {
             Self::Dockerfile => oh_my_lint_lib::core::model::Language::Dockerfile,
             Self::Rust => oh_my_lint_lib::core::model::Language::Rust,
             Self::Markdown => oh_my_lint_lib::core::model::Language::Markdown,
+            Self::Comments => oh_my_lint_lib::core::model::Language::Comments,
         }
     }
 
@@ -227,6 +236,9 @@ impl SourceKind {
         if matches!(self, Self::Markdown) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for markdown inputs".to_owned()));
         }
+        if matches!(self, Self::Comments) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for comment-only inputs".to_owned()));
+        }
         let dialect = Self::from(dialect);
         if self.language() != dialect.language() {
             Err(dialect.dialect_language_error())
@@ -243,6 +255,7 @@ impl SourceKind {
             Self::Dockerfile => "dockerfile",
             Self::Rust => "rust",
             Self::Markdown => "markdown",
+            Self::Comments => "sql or sh",
         };
         oh_my_lint_lib::core::error::Error::Rejected(format!("--dialect requires at least one {language} input"))
     }
@@ -355,6 +368,9 @@ fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         SourceKind::Dockerfile => {
             return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("{}: unsupported Dockerfile formatting", path.display())));
         }
+        SourceKind::Comments => {
+            return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("{}: comment-only inputs have no formatter", path.display())));
+        }
     };
     write_stdout(&formatted)?;
     Ok(0)
@@ -365,6 +381,10 @@ fn sql_engine(dialect: oh_my_lint_lib::sql::Dialect) -> oh_my_lint_lib::core::en
 }
 
 fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
+    let single_file = !args.stdin && args.paths.len() == 1 && args.paths[0].is_file();
+    if args.range.is_some() && !args.stdin && !single_file {
+        return Err(oh_my_lint_lib::core::error::Error::Rejected("--range requires --stdin or exactly one file".to_owned()));
+    }
     let documents = if args.stdin {
         if !args.paths.is_empty() {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--stdin cannot be combined with paths".to_owned()));
@@ -386,32 +406,29 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     let mut engine = None;
     for InputDocument { document, kind } in &documents {
         blocks += document.blocks.len();
-        match *kind {
-            SourceKind::Sql(dialect) => {
-                let engine = engine.get_or_insert_with(|| sql_engine(dialect));
-                findings.extend(engine.check(document).into_iter().map(|located| located_output(document, located)));
-            }
-            SourceKind::Shell(dialect) => {
-                let analysis = oh_my_lint_lib::sh::analyze(&document.path, &document.text, dialect)?;
-                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
-            }
-            SourceKind::Python => {
-                let analysis = oh_my_lint_lib::py::analyze(&document.path, &document.text, &python_options)?;
-                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
-            }
-            SourceKind::Dockerfile => {
-                let analysis = oh_my_lint_lib::dockerfile::analyze(&document.path, &document.text)?;
-                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
-            }
-            SourceKind::Markdown => {
-                let analysis = oh_my_lint_lib::md::analyze(&document.path, &document.text)?;
-                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
-            }
-            SourceKind::Rust => {
-                let analysis = oh_my_lint_lib::rs::analyze(&document.path, &document.text, &options)?;
-                findings.extend(analysis.findings.into_iter().map(|located| located_output(document, located)));
+        let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
+        let mut located = Vec::new();
+        if !args.comments {
+            match *kind {
+                SourceKind::Sql(dialect) => {
+                    let engine = engine.get_or_insert_with(|| sql_engine(dialect));
+                    located.extend(engine.check(document));
+                }
+                SourceKind::Shell(dialect) => located.extend(oh_my_lint_lib::sh::analyze(&document.path, &document.text, dialect)?.findings),
+                SourceKind::Python => located.extend(oh_my_lint_lib::py::analyze(&document.path, &document.text, &python_options)?.findings),
+                SourceKind::Dockerfile => located.extend(oh_my_lint_lib::dockerfile::analyze(&document.path, &document.text)?.findings),
+                SourceKind::Markdown => located.extend(oh_my_lint_lib::md::analyze(&document.path, &document.text)?.findings),
+                SourceKind::Rust => located.extend(oh_my_lint_lib::rs::analyze(&document.path, &document.text, &options)?.findings),
+                SourceKind::Comments => {}
             }
         }
+        located.extend(comment_findings(document));
+        findings.extend(
+            located
+                .into_iter()
+                .filter(|located| range.is_none_or(|range| located.finding.span.shift(located.block_span.start).intersects(range)))
+                .map(|located| located_output(document, located)),
+        );
     }
 
     if args.statistics {
@@ -444,6 +461,13 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     }
 
     if total > args.max_warnings { Ok(1) } else { Ok(0) }
+}
+
+fn comment_findings(document: &oh_my_lint_lib::core::source::Document) -> Vec<oh_my_lint_lib::core::engine::LocatedFinding> {
+    match comment_syntax(&document.path) {
+        Some(syntax) => oh_my_lint_lib::core::comment::analyze(&document.text, syntax, &comment_options(&document.path)),
+        None => Vec::new(),
+    }
 }
 
 fn located_output(document: &oh_my_lint_lib::core::source::Document, located: oh_my_lint_lib::core::engine::LocatedFinding) -> FindingOut {
@@ -490,6 +514,7 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         SourceKind::Markdown => return emit_whole_file_fix(&document, args, true, "markdown", true, markdown_fix_out),
         SourceKind::Rust => return emit_whole_file_fix(&document, args, true, "rust", false, |document, _| rust_fix_out(document, &options)),
         SourceKind::Sql(dialect) => dialect,
+        SourceKind::Comments => return Err(oh_my_lint_lib::core::error::Error::Unsupported("comment-only inputs have no fixes".to_owned())),
     };
     let range = args.range.as_deref().map(|spec| document.parse_range(spec)).transpose()?;
     let fixes = sql_engine(dialect).apply(&document, range, args.unsafe_fixes);
@@ -530,6 +555,7 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
         SourceKind::Markdown => return emit_whole_file_fix(&document, args, false, "markdown", true, markdown_fix_out),
         SourceKind::Rust => return emit_whole_file_fix(&document, args, false, "rust", false, |document, _| rust_fix_out(document, &options)),
         SourceKind::Sql(dialect) => dialect,
+        SourceKind::Comments => return Err(oh_my_lint_lib::core::error::Error::Unsupported("comment-only inputs have no fixes".to_owned())),
     };
     let snippet = range.is_some();
     let range = range.map(|spec| document.parse_range(spec)).transpose()?;
@@ -545,6 +571,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         .iter()
         .map(|InputDocument { document, kind }| match *kind {
             SourceKind::Sql(_) => Ok(None),
+            SourceKind::Comments => Ok(None),
             SourceKind::Shell(dialect) => shell_fix_out(document, dialect),
             SourceKind::Python => python_fix_out(document, &python_options),
             SourceKind::Dockerfile => dockerfile_fix_out(document),
@@ -557,7 +584,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     for (InputDocument { document, kind }, preview) in documents.iter().zip(previews?) {
         let dialect = match *kind {
             SourceKind::Sql(dialect) => dialect,
-            SourceKind::Shell(_) | SourceKind::Python | SourceKind::Dockerfile | SourceKind::Rust | SourceKind::Markdown => {
+            SourceKind::Shell(_) | SourceKind::Python | SourceKind::Dockerfile | SourceKind::Rust | SourceKind::Markdown | SourceKind::Comments => {
                 if let Some(mut outcome) = preview {
                     if args.write && !outcome.applied.is_empty() {
                         let language = match *kind {
@@ -566,7 +593,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
                             SourceKind::Dockerfile => "dockerfile",
                             SourceKind::Rust => "rust",
                             SourceKind::Markdown => "markdown",
-                            SourceKind::Sql(_) => unreachable!(),
+                            SourceKind::Comments | SourceKind::Sql(_) => unreachable!(),
                         };
                         write_source_atomic(&document.path, &outcome.fixed_text, language)?;
                         outcome.written = true;
@@ -913,6 +940,11 @@ fn rules(args: RulesArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             .iter()
             .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
     );
+    rules.extend(
+        oh_my_lint_lib::core::comment::rule_families()
+            .iter()
+            .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
+    );
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rules).map_err(json_error)?);
     } else {
@@ -982,6 +1014,15 @@ fn explain(args: ExplainArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         print_rule_doc(doc);
         return Ok(0);
     }
+    if let Some(family) = oh_my_lint_lib::core::comment::rule_families().iter().find(|family| family.id == args.rule) {
+        println!("{}", family.id);
+        println!("{}", family.description);
+        return Ok(0);
+    }
+    if let Some(doc) = oh_my_lint_lib::core::comment::rule_families().iter().flat_map(|family| family.codes).find(|doc| doc.code == args.rule) {
+        print_rule_doc(doc);
+        return Ok(0);
+    }
     Err(oh_my_lint_lib::core::error::Error::Rejected(format!("unknown rule: {}", args.rule)))
 }
 
@@ -992,6 +1033,78 @@ fn print_rule_doc(doc: &oh_my_lint_lib::core::model::RuleDoc) {
 }
 
 fn source_kind(path: &std::path::Path) -> Option<SourceKind> {
+    language_kind(path).or_else(|| comment_syntax(path).map(|_| SourceKind::Comments))
+}
+
+/// Files whose comments start with `//` or are delimited by `/* */`.
+const SLASH_EXTENSIONS: &[&str] = &[
+    "c", "cc", "cpp", "cs", "cts", "cxx", "dart", "go", "gradle", "h", "hh", "hpp", "hxx", "java", "js", "jsx", "kt", "kts", "m", "mjs", "mm", "mts", "rs", "scala", "swift", "ts", "tsx",
+];
+/// Files whose comments start with `#`.
+const HASH_EXTENSIONS: &[&str] = &[
+    "bats",
+    "cmake",
+    "dockerfile",
+    "ex",
+    "exs",
+    "jl",
+    "nix",
+    "properties",
+    "py",
+    "pyi",
+    "r",
+    "rb",
+    "sh",
+    "toml",
+    "yaml",
+    "yml",
+];
+/// Files whose comments start with `--`.
+const DASH_EXTENSIONS: &[&str] = &["adb", "ada", "elm", "hs", "lua", "sql", "vhdl"];
+/// Files whose comments are delimited by `<!-- -->`.
+const MARKUP_EXTENSIONS: &[&str] = &["htm", "html", "md", "mdx", "svg", "xhtml", "xml"];
+/// Extension-less files whose comments start with `#`.
+const HASH_NAMES: &[&str] = &[
+    ".bash_profile",
+    ".bashrc",
+    ".clang-format",
+    ".editorconfig",
+    ".gitconfig",
+    ".gitignore",
+    ".prettierignore",
+    ".zprofile",
+    ".zshrc",
+    "Dockerfile",
+    "Justfile",
+    "Makefile",
+    "rust-toolchain",
+];
+
+/// Resolve the comment syntax of a path from its extension or file name.
+fn comment_syntax(path: &std::path::Path) -> Option<oh_my_lint_lib::core::comment::Syntax> {
+    use oh_my_lint_lib::core::comment::Syntax;
+
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+    if SLASH_EXTENSIONS.contains(&extension) {
+        Some(Syntax::Slash)
+    } else if DASH_EXTENSIONS.contains(&extension) {
+        Some(Syntax::Dash)
+    } else if MARKUP_EXTENSIONS.contains(&extension) {
+        Some(Syntax::Markup)
+    } else if HASH_EXTENSIONS.contains(&extension) || HASH_NAMES.contains(&name) {
+        Some(Syntax::Hash)
+    } else {
+        None
+    }
+}
+
+fn comment_options(path: &std::path::Path) -> oh_my_lint_lib::core::comment::Options {
+    let python = path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| matches!(extension, "py" | "pyi"));
+    oh_my_lint_lib::core::comment::Options { docstrings: python }
+}
+
+fn language_kind(path: &std::path::Path) -> Option<SourceKind> {
     use oh_my_lint_lib::sh::Dialect;
 
     let name = path.file_name().and_then(|name| name.to_str());
@@ -1085,6 +1198,9 @@ fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>, workspa
         if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Markdown)) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for markdown inputs".to_owned()));
         }
+        if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Comments)) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for comment-only inputs".to_owned()));
+        }
         return Err(dialect.dialect_language_error());
     }
     documents.sort_by(|left, right| left.document.path.cmp(&right.document.path));
@@ -1136,6 +1252,7 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
         SourceKind::Dockerfile => std::path::PathBuf::from("stdin.dockerfile"),
         SourceKind::Rust => std::path::PathBuf::from("stdin.rs"),
         SourceKind::Markdown => std::path::PathBuf::from("stdin.md"),
+        SourceKind::Comments => std::path::PathBuf::from("stdin.txt"),
     });
     Ok((path, kind))
 }

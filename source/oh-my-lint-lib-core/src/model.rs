@@ -10,6 +10,8 @@ pub enum Language {
     Dockerfile,
     Rust,
     Markdown,
+    /// 只做注释检查的输入, 例如 Java, C/C++, JS/TS, YAML, TOML 与 HTML;
+    Comments,
 }
 
 /// 诊断级别；风格类规则默认 `Warning`。

@@ -94,6 +94,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
         crate::model::Language::Dockerfile => dockerfile_blocks(text),
         crate::model::Language::Rust => rust_blocks(text),
         crate::model::Language::Markdown => markdown_blocks(text),
+        crate::model::Language::Ts => ts_blocks(text),
         crate::model::Language::Comments => comments_blocks(text),
     }
 }
@@ -143,6 +144,14 @@ fn markdown_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Markdown,
+    }]
+}
+
+fn ts_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Ts,
     }]
 }
 

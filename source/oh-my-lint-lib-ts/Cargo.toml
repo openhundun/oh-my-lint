@@ -1,0 +1,9 @@
+[package]
+edition = { workspace = true }
+name    = "oh-my-lint-lib-ts"
+version = { workspace = true }
+
+[dependencies]
+oh-my-lint-lib-core    = { workspace = true }
+tree-sitter            = { workspace = true }
+tree-sitter-typescript = { workspace = true }

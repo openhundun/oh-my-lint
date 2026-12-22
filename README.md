@@ -2,9 +2,9 @@
 
 ## what
 
-按项目规则检查 SQL, Shell, Python, Dockerfile, Rust 与 Markdown, 并提供局部修复的命令行工具; `check` 报告问题, `fix` 只修复受影响的语法块, `fmt --stdin` 格式化整段文本但不写回文件;
+按项目规则检查 SQL, Shell, Python, Dockerfile, Rust, Markdown 与 TypeScript, 并提供局部修复的命令行工具; `check` 报告问题, `fix` 只修复受影响的语法块, `fmt --stdin` 格式化整段文本但不写回文件;
 
-`--dialect` 为 SQL 选择 `postgres`, `mysql`, `duckdb` 或 `hive`, 为 Shell 选择 `bash` 或 `zsh`; Python, Dockerfile, Rust 与 Markdown 不使用方言;
+`--dialect` 为 SQL 选择 `postgres`, `mysql`, `duckdb` 或 `hive`, 为 Shell 选择 `bash` 或 `zsh`; Python, Dockerfile, Rust, Markdown 与 TypeScript 不使用方言;
 
 Python 插件 (`oh-my-lint-lib-py`) 接管 `.py`, `.pyi` 与 `pyproject.toml`: `.py`/`.pyi` 使用与 Ruff 同源的 parser 执行 25 条源码规则 (全部 check-only), 格式化由 `ruff format` 负责并需要本机可用的 `ruff`; `pyproject.toml` 执行规范 TOML 布局, PEP 508 依赖书写形式归一化与 `requires-python` 归一化, 并支持 `--normalize-versions` 的 PEP 440 安全尾零收缩, 不依赖 Ruff; Ruff lint/fix 继续在外部工作流按项目配置单独运行;
 
@@ -14,7 +14,9 @@ Rust 插件 (`oh-my-lint-lib-rs`) 接管 `.rs`, `Cargo.toml` 与 Rust 工具链�
 
 Markdown 插件 (`oh-my-lint-lib-md`) 接管 `.md`: 上游 Prettier 仍是 Markdown 的 formatter, `oh-my-lint` 只补充 Prettier 无法提供的 `md-spacing` 规则族, 包含 `md-cjk-latin-spacing` (在直接相邻的 CJK 与拉丁字符之间插入半角空格) 与 `md-inline-code-spacing` (在行内代码与相邻 CJK/拉丁文本或另一段行内代码之间插入半角空格); 代码块, 行内代码内容, HTML, front matter, 图片与 URL 等边界保持原样; `check` 报告可插入位置, `fix` 与 `fmt --stdin --lang md` 应用同一安全空格插入并保持幂等, 不调用 Prettier 或其它外部工具; 文件发现只接收 `.md`, 支持 `--lang md`; `fix` 及 `fix --stdin` 支持 `--range` 局部修复 (只处理严格位于区间内部的插入点), 不触碰范围外 diff; Markdown 输入拒绝 `--dialect`;
 
-`comment-wrap` 规则族由 core 提供, `check` 对每个已知注释语法的文件检查注释, 文档注释与 docstring 正文是否被硬折行 (`comment-hard-wrap`, error, check-only): 上一行没有句末标点而下一行续写即报告, 判定不依赖语言 parser, 所以 `check --comments` 可以直接检查不成文件的注释片段; 除 SQL, Shell, Python, Dockerfile, Rust 与 Markdown 外, Java, C/C++, JS/TS, Go, Kotlin, Swift, C#, YAML, TOML, Nix 与 HTML/XML 等文件也按注释语法进入 `check`;
+TypeScript 插件 (`oh-my-lint-lib-ts`) 接管 `.ts`, `.tsx`, `.mts` 与 `.cts`, `.d.ts` 保持注释检查: 由 tree-sitter-typescript 解析; `ts-structure` 的 `ts-no-top-level-functions` 报告 `main` 之外的顶层函数 (warning, check-only); `ts-object-keys` 的 `ts-object-key-consistency` 在对象存在必须加引号的键时要求全部简单数据键写成 `["..."]`, 没有这种键时要求无引号, 只处理全部由 `key: value` 数据属性组成的对象 (跳过简写, 方法, 访问器, spread, 数字键, 动态计算键, 转义字符串与 `__proto__`), 支持安全修复; `fmt` 暂不支持 TypeScript;
+
+`comment-wrap` 规则族由 core 提供, `check` 对每个已知注释语法的文件检查注释, 文档注释与 docstring 正文是否被硬折行 (`comment-hard-wrap`, error, check-only): 上一行没有句末标点而下一行续写即报告, 判定不依赖语言 parser, 所以 `check --comments` 可以直接检查不成文件的注释片段; 除 SQL, Shell, Python, Dockerfile, Rust, Markdown 与 TypeScript 外, Java, C/C++, JS/JSX, Go, Kotlin, Swift, C#, YAML, TOML, Nix 与 HTML/XML 等文件也按注释语法进入 `check`;
 
 ## usage
 
@@ -25,6 +27,7 @@ oh-my-lint check query.sql script/run.sh module.py --dialect mysql
 oh-my-lint check Dockerfile app.dockerfile
 oh-my-lint check pyproject.toml
 oh-my-lint check README.md
+oh-my-lint check app.ts
 
 # 预览修复; 文件输入默认只预览, 只有 --write 写回文件
 oh-my-lint fix source --dry-run --diff
@@ -40,6 +43,8 @@ oh-my-lint explain dockerfile-image-tag
 oh-my-lint explain rs-match-arm-order
 oh-my-lint explain md-cjk-latin-spacing
 oh-my-lint explain md-inline-code-spacing
+oh-my-lint explain ts-object-key-consistency
+oh-my-lint explain ts-no-top-level-functions
 oh-my-lint explain comment-hard-wrap
 
 # 检查注释折行: 整文件只看某个区间, 或直接传入注释片段
@@ -47,7 +52,7 @@ oh-my-lint check --comments src/lib.rs --range 12:1-40:1
 oh-my-lint check --comments --stdin --stdin-filename src/lib.rs < snippet.rs
 ```
 
-标准输入用 `--lang sql|sh|py|dockerfile|rs|md` 指定语言
+标准输入用 `--lang sql|sh|py|dockerfile|rs|md|ts` 指定语言
 
 ```sh
 oh-my-lint check --stdin --lang sql < query.sql
@@ -61,6 +66,7 @@ oh-my-lint fmt --stdin --lang rs --stdin-filename Cargo.toml < Cargo.toml
 oh-my-lint check --stdin --lang md < README.md
 oh-my-lint fix --stdin --lang md < README.md > fixed.md
 oh-my-lint fmt --stdin --lang md < README.md
+oh-my-lint check --stdin --lang ts < app.ts
 ```
 
 - 省略 `--lang` 时, 从 `--stdin-filename` 推断语言
@@ -68,15 +74,16 @@ oh-my-lint fmt --stdin --lang md < README.md
 - SQL 默认用 `postgres`
 - Shell 按启动文件名或 shebang 推断方言, 无提示时用 Bash
 - 显式 Shell 方言优先于文件名提示, 与 shebang 冲突时报告 `dialect conflict` 并退出 `2`
-- `--dialect` 只作用于对应语言的输入, 有源码输入但没有匹配语言时退出 `2`; Python, Dockerfile, Rust 与 Markdown 输入不接受 `--dialect`
+- `--dialect` 只作用于对应语言的输入, 有源码输入但没有匹配语言时退出 `2`; Python, Dockerfile, Rust, Markdown 与 TypeScript 输入不接受 `--dialect`
 - Python 文件发现接收 `.py`, `.pyi` 与 basename 为 `pyproject.toml` 的文件; `.py`/`.pyi` 的 `fmt --stdin --lang py` 通过 `ruff format --stdin-filename <path> -` 输出格式化文本, 缺 `ruff` 或解析失败退出 `2`; `pyproject.toml` 使用自有 TOML 格式化, 不调用 Ruff
 - Dockerfile 规则对 `check` 为 check-only, `fix --write` 不写回文件; `fmt --stdin --lang dockerfile` 或由 `.dockerfile` 推断时退出 `2` 并报告不支持
+- TypeScript 文件发现接收 `.ts`, `.tsx`, `.mts` 与 `.cts` (`.d.ts` 只做注释检查); `check --stdin --lang ts` 报告 `ts-structure` / `ts-object-keys` 规则, `fix` 支持整文件与 `--stdin` 的对象键修复并输出剩余诊断, TypeScript 的 `fix` 拒绝 `--range`, `fmt --stdin --lang ts` 退出 `2` 并报告不支持; `rules` 与 `explain` 读取静态元数据
 - Rust 文件发现包含 `.rs`, `Cargo.toml`, `rustfmt.toml`/`.rustfmt.toml`, `clippy.toml`/`.clippy.toml`, `rust-toolchain.toml`/`rust-toolchain` 与 `.cargo/config.toml`; `fmt --stdin --lang rs` 对 `.rs` 调用 `rustfmt`, 对清单和工具链配置应用规范 TOML 布局
 - `--features` 为成员依赖补 `features = []`; `--default-features` 联网查询 crates.io 默认特性; `--normalize-versions` 对 Cargo 收缩裸数字版本, 对 `pyproject.toml` 收缩语义等价的 PEP 440 版本尾零; `--workspace` 通过 `cargo metadata` 展开 Cargo.toml 输入的 workspace 成员; `--features`, `--default-features` 与 `--workspace` 只作用于 Cargo.toml 输入
 - Rust 修复按整文件处理并拒绝 `--range`, Rust 输入拒绝 `--dialect`
 - Markdown 文件发现只接收 `.md`; `check --stdin --lang md` 报告 `md-cjk-latin-spacing` / `md-inline-code-spacing` 插入位置, `fix` 与 `fmt --stdin --lang md` 插入缺失空格且不改变其它 Markdown 版式; `fix` 支持整文件与 `--range` 局部修复, `--range` 只应用严格位于区间内部的插入点, 范围外字节和 diff 块保持原样; 也可把单个片段直接传入 stdin (片段需按独立 Markdown 解析, 截断行内语法时优先传入完整文档并使用 `--range`); Markdown 输入拒绝 `--dialect`; `rules` 与 `explain md-cjk-latin-spacing` / `explain md-inline-code-spacing` 读取静态元数据, 不启动外部工具
 
-`fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; Python 源码与 Dockerfile 自有规则为 check-only, 有发现时保留原文并退出 `1`; `pyproject.toml`, Shell, Rust 与 Markdown 的可修复规则按整文件输出候选修复; `fmt --stdin` 只输出格式化文本;
+`fix --stdin` 是过滤器: 默认把完整修复结果写到 stdout, 即使有改动也以 `0` 成功; 配合 `--dry-run`, `--diff` 或 `--json` 预览且有改动时退出 `1`; Python 源码与 Dockerfile 自有规则为 check-only, 有发现时保留原文并退出 `1`; `pyproject.toml`, Shell, Rust, Markdown 与 TypeScript 对象键的可修复规则按整文件输出候选修复; `fmt --stdin` 只输出格式化文本;
 
 - `check` 始终附带 `comment-hard-wrap`; `--comments` 只检查注释折行并跳过语言 parser, 因此片段无需能被解析; `--range L:C-L:C` 只保留与区间相交的发现, 需要 `--stdin` 或单个文件; 生成文件与文件头部的许可声明不检查; Markdown 正文段落的折行不在该规则内
 

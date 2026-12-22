@@ -424,22 +424,24 @@ fn fix_quotes_plain_assignment_data_without_losing_trailing_comments() {
     assert_eq!(after["findings"], serde_json::json!([]), "{after}");
 }
 #[test]
-fn dynamic_assignment_rhs_stays_check_only() {
+fn quotes_dynamic_assignment_rhs() {
     let source = b"#!/usr/bin/env bash\nREQUIRED_RUBY_VERSION=${RUBY_VERSION:-3.4}\n";
+    let expected = b"#!/usr/bin/env bash\nREQUIRED_RUBY_VERSION=\"${RUBY_VERSION:-3.4}\"\n";
     let checked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(source));
     assert_eq!(checked.status.code(), Some(1), "{checked:?}");
     assert!(checked.stderr.is_empty(), "{checked:?}");
     let body: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check JSON");
     assert_eq!(body["findings"].as_array().expect("findings array").len(), 1, "{body}");
     assert_eq!(body["findings"][0]["code"], "sh-quote-data", "{body}");
-    assert_eq!(body["findings"][0]["fixable"], false, "{body}");
+    assert_eq!(body["findings"][0]["fixable"], true, "{body}");
     let fixed = run(&["fix", "--stdin", "--lang", "sh"], Some(source));
-    assert_eq!(fixed.status.code(), Some(1), "{fixed:?}");
-    assert_eq!(fixed.stdout, source);
-    assert!(String::from_utf8_lossy(&fixed.stderr).contains("sh-quote-data"), "{fixed:?}");
+    assert_eq!(fixed.status.code(), Some(0), "{fixed:?}");
+    assert_eq!(fixed.stdout, expected);
+    let rechecked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(expected));
+    assert_eq!(rechecked.status.code(), Some(0), "{rechecked:?}");
 }
 #[test]
-fn fix_stdin_braces_quoted_reference_and_keeps_bare_argument_check_only() {
+fn fix_stdin_braces_every_reference_and_keeps_bare_argument_quotes() {
     let source = b"readonly ARG_P1=\"$1\"\nreadonly ARG_P2=\"${2}\"\nprintf '%s\\n' \"$x\" $x\nprintf '%s\\n' \"$0\" $0\n";
     let checked = run(&["check", "--stdin", "--lang", "sh", "--json"], Some(source));
     assert_eq!(checked.status.code(), Some(1), "{checked:?}");
@@ -448,7 +450,7 @@ fn fix_stdin_braces_quoted_reference_and_keeps_bare_argument_check_only() {
     assert_eq!(body["summary"], serde_json::json!({"files": 1, "blocks": 1, "findings": 5}), "{body}");
     let findings = body["findings"].as_array().expect("findings array");
     assert_eq!(findings.len(), 5, "{body}");
-    let expected = [(1, 18, true), (3, 16, true), (3, 20, false), (4, 16, true), (4, 20, false)];
+    let expected = [(1, 18, true), (3, 16, true), (3, 20, true), (4, 16, true), (4, 20, true)];
     for (finding, (line, column, fixable)) in findings.iter().zip(expected) {
         assert_eq!(finding["rule"], "sh-structure", "{body}");
         assert_eq!(finding["code"], "sh-var-ref", "{body}");
@@ -460,7 +462,7 @@ fn fix_stdin_braces_quoted_reference_and_keeps_bare_argument_check_only() {
     assert_eq!(fixed.status.code(), Some(1), "{fixed:?}");
     assert_eq!(
         fixed.stdout,
-        b"readonly ARG_P1=\"${1}\"\nreadonly ARG_P2=\"${2}\"\nprintf '%s\\n' \"${x}\" $x\nprintf '%s\\n' \"${0}\" $0\n"
+        b"readonly ARG_P1=\"${1}\"\nreadonly ARG_P2=\"${2}\"\nprintf '%s\\n' \"${x}\" ${x}\nprintf '%s\\n' \"${0}\" ${0}\n"
     );
     let stderr = String::from_utf8_lossy(&fixed.stderr);
     assert!(stderr.contains("applied_codes=[\"sh-var-ref\"]"), "{stderr}");

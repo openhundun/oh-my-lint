@@ -503,7 +503,7 @@ mod tests {
         assert!(remaining.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
     }
     #[test]
-    fn reports_dynamic_and_nested_assignments_as_check_only() {
+    fn quotes_dynamic_assignments_and_keeps_nested_heredoc_and_zsh_values() {
         let dynamic = concat!(
             "PARAM=$value printf ok\n",
             "PARAM_PREFIX=prefix-$value\n",
@@ -512,19 +512,32 @@ mod tests {
             "ARITH=$((1 + 2))\n",
             "ARITH_PREFIX=prefix-$((1 + 2))\n",
         );
+        let expected = concat!(
+            "PARAM=\"${value}\" printf ok\n",
+            "PARAM_PREFIX=\"prefix-${value}\"\n",
+            "CMD=\"$(printf ok)\"\n",
+            "CMD_PREFIX=\"prefix-$(printf ok)\"\n",
+            "ARITH=\"$((1 + 2))\"\n",
+            "ARITH_PREFIX=\"prefix-$((1 + 2))\"\n",
+        );
         let analysis = analyze(Path::new("script.sh"), dynamic, None).expect("analyze dynamic assignments");
         let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
         assert_eq!(quote.len(), 6);
-        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure" && !located.fixable));
+        assert!(quote.iter().all(|located| located.finding.rule == "sh-structure"));
+        assert_eq!(quote.iter().filter(|located| located.fixable).count(), 5);
         let spans: Vec<_> = quote.iter().map(|located| &dynamic[located.finding.span.start..located.finding.span.end]).collect();
         assert_eq!(spans, ["$value", "prefix-$value", "$(printf ok)", "prefix-$(printf ok)", "$((1 + 2))", "prefix-$((1 + 2))"]);
-        let result = fix(Path::new("script.sh"), dynamic, None).expect("check dynamic assignments");
-        assert_eq!(result.text, dynamic);
-        assert!(result.applied.is_empty());
-        assert!(result.applied_codes.is_empty());
-        let remaining: Vec<_> = result.remaining.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
-        assert_eq!(remaining.len(), 6);
-        assert!(remaining.iter().all(|located| !located.fixable));
+        let result = fix(Path::new("script.sh"), dynamic, None).expect("fix dynamic assignments");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied_codes, ["sh-quote-data", "sh-var-ref"]);
+        assert!(
+            result.remaining.iter().all(|located| located.finding.code.as_deref() != Some("sh-quote-data")),
+            "{:?}",
+            result.remaining
+        );
+        let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
+        assert_eq!(again.text, expected);
+        assert!(again.applied_codes.is_empty());
         let zsh = "ZQ=${(q)word}\nZQ_MIXED=prefix-${(q)word}-suffix\n";
         let analysis = analyze(Path::new("script.sh"), zsh, Some(Dialect::Zsh)).expect("analyze zsh dynamic assignments");
         let quote: Vec<_> = analysis.findings.iter().filter(|located| located.finding.code.as_deref() == Some("sh-quote-data")).collect();
@@ -578,59 +591,112 @@ mod tests {
     #[test]
     fn resets_quote_context_in_command_and_process_substitution() {
         let source = "printf '%s\\n' '$(echo \"$literal\")' \"$(echo \"$nested\")\" \"$(echo $inner)\" <(printf '%s' \"$proc\")\n";
-        let expected = "printf '%s\\n' '$(echo \"$literal\")' \"$(echo \"${nested}\")\" \"$(echo $inner)\" <(printf '%s' \"${proc}\")\n";
-        assert_eq!(var_refs(source, None), vec![(true, "$nested"), (false, "$inner"), (true, "$proc")]);
+        let expected = "printf '%s\\n' '$(echo \"$literal\")' \"$(echo \"${nested}\")\" \"$(echo ${inner})\" <(printf '%s' \"${proc}\")\n";
+        assert_eq!(var_refs(source, None), vec![(true, "$nested"), (true, "$inner"), (true, "$proc")]);
         let result = fix(Path::new("script.sh"), source, None).expect("fix nested refs");
         assert_eq!(result.text, expected);
         assert_eq!(result.applied, ["sh-structure"]);
         assert_eq!(result.applied_codes, ["sh-var-ref"]);
         assert_eq!(result.remaining.len(), 1, "{:?}", result.remaining);
-        assert_eq!(var_ref_findings(&result.text, &result.remaining), vec![(false, "$inner")]);
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), vec![(false, "${inner}")]);
         let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
         assert_eq!(again.text, result.text);
         assert!(again.applied.is_empty());
         assert!(again.applied_codes.is_empty());
-        assert_eq!(var_ref_findings(&again.text, &again.remaining), vec![(false, "$inner")]);
+        assert_eq!(var_ref_findings(&again.text, &again.remaining), vec![(false, "${inner}")]);
     }
     #[test]
-    fn keeps_non_scalar_and_zsh_assignments_check_only() {
+    fn braces_non_scalar_assignments_and_quotes_bash_scalars() {
         let bash = "copy=prefix-$bare\ncopy_list=($bare ${naked})\nENV=$bare printf %s ${naked}\n";
-        let bash_expected = [(false, "$bare"), (false, "$bare"), (false, "${naked}"), (false, "$bare"), (false, "${naked}")];
-        assert_eq!(var_refs(bash, Some(Dialect::Bash)), bash_expected);
-        let result = fix(Path::new("script.sh"), bash, Some(Dialect::Bash)).expect("check bash assignments");
-        assert_eq!(result.text, bash);
-        assert!(result.applied.is_empty());
-        assert!(result.applied_codes.is_empty());
-        assert_eq!(var_ref_findings(&result.text, &result.remaining), bash_expected);
-        assert!(result.remaining.iter().all(|located| !located.fixable));
+        assert_eq!(var_refs(bash, Some(Dialect::Bash)), [(true, "$bare"), (false, "${naked}"), (true, "$bare"), (false, "${naked}")]);
+        let result = fix(Path::new("script.sh"), bash, Some(Dialect::Bash)).expect("fix bash assignments");
+        let fixed = "copy=\"prefix-${bare}\"\ncopy_list=(${bare} ${naked})\nENV=\"${bare}\" printf %s ${naked}\n";
+        assert_eq!(result.text, fixed);
+        assert_eq!(result.applied_codes, ["sh-quote-data", "sh-var-ref"]);
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), [(false, "${bare}"), (false, "${naked}"), (false, "${naked}")]);
+        assert!(result.remaining.iter().all(|located| !located.fixable), "{:?}", result.remaining);
+        let again = fix(Path::new("script.sh"), fixed, Some(Dialect::Bash)).expect("second fix");
+        assert_eq!(again.text, fixed);
+        assert!(again.applied_codes.is_empty());
         let zsh = "zcopy=$bare\nzbraced=${naked}\nzmix=prefix-${naked}\nzlist=($bare ${naked})\n";
-        let zsh_expected = [(false, "$bare"), (false, "${naked}"), (false, "${naked}"), (false, "$bare"), (false, "${naked}")];
-        assert_eq!(var_refs(zsh, Some(Dialect::Zsh)), zsh_expected);
-        let result = fix(Path::new(".zshrc"), zsh, Some(Dialect::Zsh)).expect("check zsh assignments");
-        assert_eq!(result.text, zsh);
-        assert!(result.applied.is_empty());
-        assert!(result.applied_codes.is_empty());
-        assert_eq!(var_ref_findings(&result.text, &result.remaining), zsh_expected);
-        assert!(result.remaining.iter().all(|located| !located.fixable));
+        assert_eq!(var_refs(zsh, Some(Dialect::Zsh)), [(true, "$bare"), (true, "$bare"), (false, "${naked}")]);
+        let result = fix(Path::new(".zshrc"), zsh, Some(Dialect::Zsh)).expect("fix zsh assignments");
+        let fixed = "zcopy=${bare}\nzbraced=${naked}\nzmix=prefix-${naked}\nzlist=(${bare} ${naked})\n";
+        assert_eq!(result.text, fixed);
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), [(false, "${bare}"), (false, "${naked}")]);
+        assert!(result.remaining.iter().all(|located| !located.fixable), "{:?}", result.remaining);
     }
     #[test]
-    fn autowraps_bash_standalone_scalar_assignments_only() {
+    fn quotes_test_operands_and_case_selectors_but_only_braces_elsewhere() {
+        let source = concat!(
+            "[[ -n $group ]]\n",
+            "[[ $left == $right ]]\n",
+            "[[ $text =~ $regex ]]\n",
+            "case $mode in ready) printf '%s\\n' \"${ok}\" ;; esac\n",
+            "return $status\n",
+            "! $enabled && printf '%s\\n' \"${next}\"\n",
+            "code=$?\n",
+            "count=$((count - 1))\n",
+            "item=$(printf '%s\\n' \"$value\")\n",
+        );
+        let expected = concat!(
+            "[[ -n \"${group}\" ]]\n",
+            "[[ \"${left}\" == ${right} ]]\n",
+            "[[ \"${text}\" =~ ${regex} ]]\n",
+            "case \"${mode}\" in ready) printf '%s\\n' \"${ok}\" ;; esac\n",
+            "return ${status}\n",
+            "! ${enabled} && printf '%s\\n' \"${next}\"\n",
+            "code=$?\n",
+            "count=\"$((count - 1))\"\n",
+            "item=\"$(printf '%s\\n' \"${value}\")\"\n",
+        );
+        assert_eq!(var_refs(source, None).len(), 8, "{:?}", var_refs(source, None));
+        let result = fix(Path::new("script.sh"), source, None).expect("fix test operands");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied_codes, ["sh-quote-data", "sh-var-ref"]);
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), [(false, "${status}"), (false, "${enabled}")]);
+        assert!(result.remaining.iter().all(|located| located.finding.code.as_deref() == Some("sh-var-ref")), "{:?}", result.remaining);
+        let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
+        assert_eq!(again.text, expected);
+        assert!(again.applied_codes.is_empty());
+        let zsh = "[[ -n $group ]]\n";
+        assert_eq!(var_refs(zsh, Some(Dialect::Zsh)), [(true, "$group")]);
+        let result = fix(Path::new(".zshrc"), zsh, Some(Dialect::Zsh)).expect("fix zsh test operand");
+        assert_eq!(result.text, "[[ -n ${group} ]]\n");
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), [(false, "${group}")]);
+    }
+    #[test]
+    fn merges_nested_edits_into_one_quoted_value() {
+        let source = concat!("out=$(inner=$(printf '%s\\n' \"$raw\"))\n", "pair[1]=$1$2\n");
+        let expected = concat!("out=\"$(inner=\"$(printf '%s\\n' \"${raw}\")\")\"\n", "pair[1]=\"${1}${2}\"\n");
+        let result = fix(Path::new("script.sh"), source, None).expect("fix nested value");
+        assert_eq!(result.text, expected);
+        assert_eq!(result.remaining.len(), 2, "{:?}", result.remaining);
+        assert!(
+            result.remaining.iter().all(|located| located.finding.code.as_deref() == Some("sh-script-args")),
+            "{:?}",
+            result.remaining
+        );
+        let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
+        assert_eq!(again.text, expected);
+        assert!(again.applied_codes.is_empty());
+    }
+    #[test]
+    fn quotes_bash_scalar_assignment_values_in_every_assignment_form() {
         let source = "copy=$x\r\ncopy_braced=${x}\ncopy_quoted=\"$x\"\ncopy_arr[1]=$x\ncopy_append+=$x\ncopy_mixed=prefix-$x\n";
-        let source_expected = [(true, "$x"), (true, "${x}"), (true, "$x"), (false, "$x"), (false, "$x"), (false, "$x")];
-        assert_eq!(var_refs(source, Some(Dialect::Bash)), source_expected);
+        assert_eq!(var_refs(source, Some(Dialect::Bash)), [(true, "$x"), (true, "${x}"), (true, "$x"), (true, "$x"), (true, "$x")]);
         let result = fix(Path::new("script.sh"), source, Some(Dialect::Bash)).expect("fix bash scalar assignments");
-        let expected = "copy=\"${x}\"\r\ncopy_braced=\"${x}\"\ncopy_quoted=\"${x}\"\ncopy_arr[1]=$x\ncopy_append+=$x\ncopy_mixed=prefix-$x\n";
+        let expected = "copy=\"${x}\"\r\ncopy_braced=\"${x}\"\ncopy_quoted=\"${x}\"\ncopy_arr[1]=\"${x}\"\ncopy_append+=\"${x}\"\ncopy_mixed=\"prefix-${x}\"\n";
         assert_eq!(result.text, expected);
         assert_eq!(result.applied, ["sh-structure"]);
-        assert_eq!(result.applied_codes, ["sh-var-ref"]);
-        let remaining = [(false, "$x"), (false, "$x"), (false, "$x")];
-        assert_eq!(var_ref_findings(&result.text, &result.remaining), remaining);
-        assert!(result.remaining.iter().all(|located| !located.fixable));
+        assert_eq!(result.applied_codes, ["sh-quote-data", "sh-var-ref"]);
+        assert!(var_ref_findings(&result.text, &result.remaining).is_empty(), "{:?}", result.remaining);
         let again = fix(Path::new("script.sh"), &result.text, Some(Dialect::Bash)).expect("second fix");
-        assert_eq!(again.text, result.text);
+        assert_eq!(again.text, expected);
         assert!(again.applied.is_empty());
         assert!(again.applied_codes.is_empty());
-        assert_eq!(var_ref_findings(&again.text, &again.remaining), remaining);
+        assert!(var_ref_findings(&again.text, &again.remaining).is_empty());
     }
     #[test]
     fn fixes_quoted_numeric_positionals_and_retains_function_argument_diagnostics() {
@@ -704,7 +770,7 @@ mod tests {
         assert_rule_check_only(zsh, Some(Dialect::Zsh), "sh-structure", "sh-var-ref", 2);
     }
     #[test]
-    fn diagnoses_brace_only_patterns_regexes_and_modifiers_without_fix() {
+    fn braces_pattern_regex_and_modifier_references_without_quotes() {
         let source = concat!(
             "case \"${subject}\" in\n",
             "    $pattern) printf '%s\\n' \"${ok}\" ;;\n",
@@ -718,23 +784,38 @@ mod tests {
             "printf '%s\\n' \"${value#${prefix}}\" \"${value%${suffix}}\"\n",
             "printf '%s\\n' \"${value/${old}/${new}}\"\n",
         );
-        let expected = [
-            (false, "$pattern"),
-            (false, "$pattern"),
-            (false, "$regex"),
-            (false, "$prefix"),
-            (false, "$suffix"),
-            (false, "$old"),
-            (false, "$new"),
-        ];
-        assert_eq!(var_refs(source, None), expected);
-        let result = fix(Path::new("script.sh"), source, None).expect("check patterns and modifiers");
-        assert_eq!(result.text, source);
-        assert!(result.applied.is_empty());
-        assert!(result.applied_codes.is_empty());
-        assert_eq!(var_ref_findings(&result.text, &result.remaining), expected);
-        assert_eq!(result.remaining.len(), expected.len());
-        assert!(result.remaining.iter().all(|located| !located.fixable));
+        assert_eq!(
+            var_refs(source, None),
+            [
+                (true, "$pattern"),
+                (true, "$pattern"),
+                (true, "$regex"),
+                (true, "$prefix"),
+                (true, "$suffix"),
+                (true, "$old"),
+                (true, "$new")
+            ]
+        );
+        let result = fix(Path::new("script.sh"), source, None).expect("brace patterns and modifiers");
+        let expected = concat!(
+            "case \"${subject}\" in\n",
+            "    ${pattern}) printf '%s\\n' \"${ok}\" ;;\n",
+            "    ${braced}) printf '%s\\n' \"${done}\" ;;\n",
+            "esac\n",
+            "[[ \"${subject}\" == ${pattern} ]]\n",
+            "[[ \"${subject}\" != ${braced} ]]\n",
+            "[[ \"${subject}\" =~ ${regex} ]]\n",
+            "printf '%s\\n' \"${value#${prefix}}\" \"${value%${suffix}}\"\n",
+            "printf '%s\\n' \"${value/${old}/${new}}\"\n",
+            "printf '%s\\n' \"${value#${prefix}}\" \"${value%${suffix}}\"\n",
+            "printf '%s\\n' \"${value/${old}/${new}}\"\n",
+        );
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        assert!(var_ref_findings(&result.text, &result.remaining).is_empty(), "{:?}", result.remaining);
+        let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
+        assert_eq!(again.text, expected);
+        assert!(again.applied_codes.is_empty());
     }
     #[test]
     fn skips_arithmetic_numeric_comparisons_and_non_identifiers() {
@@ -753,7 +834,7 @@ mod tests {
         }
     }
     #[test]
-    fn keeps_heredoc_backticks_and_translation_strings_check_only() {
+    fn braces_heredoc_references_and_keeps_backticks_and_translation_strings() {
         let source = concat!(
             "cat <<EOF\n",
             "$plain ${braced}\n",
@@ -765,15 +846,27 @@ mod tests {
             "printf '%s\\n' `echo \"$legacy\"`\n",
             "printf '%s\\n' $\"$translated\"\n",
         );
-        let expected = [(false, "$plain"), (false, "$nested"), (false, "$legacy"), (false, "$translated")];
-        assert_eq!(var_refs(source, None), expected);
-        let result = fix(Path::new("script.sh"), source, None).expect("check heredoc and backticks");
-        assert_eq!(result.text, source);
-        assert!(result.applied.is_empty());
-        assert!(result.applied_codes.is_empty());
-        assert_eq!(var_ref_findings(&result.text, &result.remaining), expected);
-        assert_eq!(result.remaining.len(), expected.len());
+        assert_eq!(var_refs(source, None), [(true, "$plain"), (true, "$nested"), (false, "$legacy"), (false, "$translated")]);
+        let result = fix(Path::new("script.sh"), source, None).expect("fix heredoc references");
+        let expected = concat!(
+            "cat <<EOF\n",
+            "${plain} ${braced}\n",
+            "$(printf '%s\\n' \"${nested}\")\n",
+            "EOF\n",
+            "cat <<'EOF'\n",
+            "$x $literal\n",
+            "EOF\n",
+            "printf '%s\\n' `echo \"$legacy\"`\n",
+            "printf '%s\\n' $\"$translated\"\n",
+        );
+        assert_eq!(result.text, expected);
+        assert_eq!(result.applied_codes, ["sh-var-ref"]);
+        assert_eq!(var_ref_findings(&result.text, &result.remaining), [(false, "$legacy"), (false, "$translated")]);
+        assert_eq!(result.remaining.len(), 2);
         assert!(result.remaining.iter().all(|located| !located.fixable));
+        let again = fix(Path::new("script.sh"), &result.text, None).expect("second fix");
+        assert_eq!(again.text, expected);
+        assert!(again.applied_codes.is_empty());
     }
     #[test]
     fn keeps_zsh_unbraced_modifiers_and_subscripts_check_only() {
@@ -908,8 +1001,8 @@ mod tests {
         );
         for hint in [Some(Dialect::Bash), Some(Dialect::Zsh)] {
             assert_rule_check_only(clean, hint, "sh-structure", "sh-array-ref", 0);
+            assert_eq!(var_refs(clean, hint), [(false, "${arr[0]}"), (false, "${arr[i]}")]);
         }
-        assert!(codes(clean).is_empty());
     }
     #[test]
     fn reports_declaration_followed_by_standalone_same_name_assignment() {

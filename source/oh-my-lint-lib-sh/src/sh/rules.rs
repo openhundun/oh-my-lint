@@ -1,6 +1,7 @@
 //! Shell 自有规则只分析实际语法节点, 不把字面数据当作程序;
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 
@@ -131,8 +132,8 @@ static STRUCTURE_CODES: &[RuleDoc] = &[
         code: QUOTE_DATA,
         description: "Use double quotes for plain assignment data",
         applies_to: "Bash and Zsh assignments, declarations, command environment prefixes, and array literals",
-        when: "A value contains unquoted plain data or parameter, command, or arithmetic expansion.",
-        layout: "Use double quotes for data. Fix can quote plain literals or empty assignments, with Zsh array elements and expansions left for review.",
+        when: "A value contains unquoted plain data or parameter, command, or arithmetic expansion; a value that is only a special parameter such as $? stays bare.",
+        layout: "Use double quotes for data. Fix quotes plain literals, empty assignments, and Bash scalar values made of plain data and expansions; Zsh array elements and other values are left for review.",
         rationale: "Consistent quoting marks data while preserving shell-specific expansion and literal code.",
         before: "REQUIRED_RUBY_VERSION=3.4",
         after: "REQUIRED_RUBY_VERSION=\"3.4\"",
@@ -141,8 +142,8 @@ static STRUCTURE_CODES: &[RuleDoc] = &[
         code: VAR_REF,
         description: "Use braces and double quotes for ordinary variable or positional parameter references",
         applies_to: "Named variable references and numeric positional parameters in Bash and Zsh words outside arithmetic",
-        when: "An ordinary named or numeric positional reference uses a short form or lacks double quotes in a value context.",
-        layout: "Use \"${name}\" or \"${1}\" for data. Fix can brace a simple double-quoted reference or quote a simple Bash scalar assignment. Review references that can change splitting or pattern matching.",
+        when: "An ordinary named or numeric positional reference uses a short form, or sits outside double quotes outside arithmetic, pattern positions, and heredoc text.",
+        layout: "Use \"${name}\" or \"${1}\". Fix braces every writable reference and adds double quotes in Bash where the shell does not split words: scalar assignment values, [[ ]] operands that are not patterns, and the case selector. Review references in ordinary command arguments and pattern positions.",
         rationale: "Braces delimit the variable name. Double quotes preserve value boundaries where the shell would split or expand words.",
         before: "printf \"%s\\n\" \"$name\"",
         after: "printf \"%s\\n\" \"${name}\"",
@@ -208,7 +209,15 @@ pub(super) fn check(root: &Value, text: &str, dialect: syntax::Dialect, explicit
     if dialect == syntax::Dialect::Bash {
         collect_heredoc_ranges(root, &mut heredocs);
     }
-    let mut checker = Checker { text, dialect, explicit_bash, heredocs, findings: Vec::new() };
+    let mut checker = Checker {
+        text,
+        dialect,
+        explicit_bash,
+        heredocs,
+        candidates: Vec::new(),
+        operand_owned: Vec::new(),
+        findings: Vec::new(),
+    };
     if let Some(line) = text.split('\n').next().filter(|line| line.starts_with("#!")) {
         let canonical = match dialect {
             syntax::Dialect::Bash => "#!/usr/bin/env bash",
@@ -229,6 +238,7 @@ pub(super) fn check(root: &Value, text: &str, dialect: syntax::Dialect, explicit
         }
     }
     checker.visit(&root["Last"], &frame, false, ReferenceContext::default())?;
+    checker.finalize();
     checker.findings.sort_by(|left, right| (left.span, left.code.as_deref()).cmp(&(right.span, right.code.as_deref())));
     checker.findings.dedup_by(|right, left| right.span == left.span && right.code == left.code && right.rule == left.rule);
     Ok(checker.findings)
@@ -239,7 +249,16 @@ struct Checker<'a> {
     dialect: syntax::Dialect,
     explicit_bash: bool,
     heredocs: Vec<(u64, u64)>,
+    candidates: Vec<QuoteCandidate>,
+    operand_owned: Vec<usize>,
     findings: Vec<Finding>,
+}
+
+/// 一个可以整体加双引号的词; 遍历结束后合并其中的引用级编辑;
+struct QuoteCandidate {
+    code: &'static str,
+    message: &'static str,
+    span: Span,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -249,17 +268,22 @@ enum ReferenceMode {
     Quoted,
     BracesOnly,
     Arithmetic,
+    Test,
+    Assign,
 }
 
 #[derive(Clone, Copy)]
 struct ReferenceContext {
     mode: ReferenceMode,
     writable: bool,
+    nested: bool,
+    heredoc: bool,
+    word: Option<Span>,
 }
 
 impl Default for ReferenceContext {
     fn default() -> Self {
-        Self { mode: ReferenceMode::Word, writable: true }
+        Self { mode: ReferenceMode::Word, writable: true, nested: false, heredoc: false, word: None }
     }
 }
 
@@ -284,21 +308,23 @@ impl ReferenceContext {
     }
 
     fn for_child(self, node_type: Option<&str>, node: &Value, key: &str) -> Self {
-        use ReferenceMode::{Arithmetic, BracesOnly};
+        use ReferenceMode::{Arithmetic, Assign, BracesOnly, Test};
 
         let mode = match (node_type, key) {
-            (_, "Hdoc") => return Self { mode: BracesOnly, writable: false },
+            (_, "Hdoc") => return Self { mode: BracesOnly, heredoc: true, ..self },
             (_, "Index" | "Slice") => Arithmetic,
             (Some("BinaryTest"), "X" | "Y") => match node["Op"].as_str() {
                 Some("-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") => Arithmetic,
                 Some("=" | "==" | "!=" | "=~") if key == "Y" => BracesOnly,
-                _ => self.mode,
+                _ => Test,
             },
+            (Some("UnaryTest") | Some("ParenTest"), "X") | (Some("CaseClause"), "Word") => Test,
+            (_, "Value") if is_scalar_assignment(node) => Assign,
             (_, "Patterns") | (Some("ParamExp"), "Repl") => BracesOnly,
             (Some("ParamExp"), "Exp") if matches!(node["Exp"]["Op"].as_str(), Some("#" | "##" | "%" | "%%" | "^" | "^^" | "," | ",,")) => BracesOnly,
             _ => self.mode,
         };
-        Self { mode, ..self }
+        Self { mode, nested: self.nested || node_type == Some("ParamExp"), ..self }
     }
 }
 
@@ -339,9 +365,9 @@ impl Checker<'_> {
                     Some("DeclClause") => {
                         let declarations = syntax::items(node, "Args");
                         self.declarations(declarations)?;
-                        self.assignment_quotes(declarations, context.writable)?;
+                        self.assignment_quotes(declarations, context.writable && !context.heredoc, true)?;
                     }
-                    Some("CallExpr") => self.call(node, context.writable)?,
+                    Some("CallExpr") => self.call(node, context.writable && !context.heredoc)?,
                     Some("BinaryCmd") => {
                         if matches!(node["Op"].as_str(), Some("&&" | "||")) {
                             self.short_circuit(node)?;
@@ -353,39 +379,14 @@ impl Checker<'_> {
                     _ => {}
                 }
                 for (key, child) in object {
-                    if node_type == Some("CallExpr") && key == "Assigns" && context.writable && self.dialect == syntax::Dialect::Bash && syntax::items(node, "Args").is_empty() {
-                        for assignment in syntax::items(node, "Assigns") {
-                            self.visit_standalone_assignment(assignment, frame, context)?;
-                        }
-                    } else {
-                        self.visit(child, frame, false, context.for_child(node_type, node, key))?;
+                    let mut child_context = context.for_child(node_type, node, key);
+                    if key == "Parts" && self.quotable(node) {
+                        child_context.word = assignment_data_span(node, self.text).ok();
                     }
+                    self.visit(child, frame, false, child_context)?;
                 }
             }
             _ => {}
-        }
-        Ok(())
-    }
-
-    fn visit_standalone_assignment(&mut self, assignment: &Value, frame: &Frame, context: ReferenceContext) -> Result<()> {
-        let value = &assignment["Value"];
-        if assignment["Index"].is_null()
-            && assignment["Append"].as_bool() != Some(true)
-            && let [part] = syntax::items(value, "Parts")
-            && syntax::type_of(part) == Some("ParamExp")
-            && let Some(reference) = VariableReference::from_node(part, self.text)?
-            && reference.plain(self.text)
-        {
-            self.argument_reference(part, frame)?;
-            self.push(
-                "sh-structure",
-                VAR_REF,
-                "use double quotes and braces for assignment variable or positional parameter references",
-                reference.span,
-                Some(reference.fix(true)),
-            );
-        } else {
-            self.visit(assignment, frame, false, context)?;
         }
         Ok(())
     }
@@ -472,22 +473,49 @@ impl Checker<'_> {
         }
         let Some(reference) = VariableReference::from_node(node, self.text)? else { return Ok(()) };
         let plain = reference.plain(self.text);
+        let bash = self.dialect == syntax::Dialect::Bash && context.writable && !context.heredoc;
+        // [[ ]] 的非模式操作数不做分词, 整个操作数一起加引号;
+        if context.mode == ReferenceMode::Test
+            && !context.nested
+            && bash
+            && let Some(span) = context.word
+        {
+            let message = if reference.short {
+                "use braces and double quotes for ordinary variable or positional parameter references"
+            } else {
+                "use double quotes for ordinary variable or positional parameter references"
+            };
+            self.candidate(VAR_REF, message, span);
+        }
+        // 赋值右值整段是单个引用时一次补成 "${x}";
+        else if context.mode == ReferenceMode::Assign && !context.nested && bash && plain && context.word == Some(reference.span) {
+            let message = if reference.short {
+                "use double quotes and braces for assignment variable or positional parameter references"
+            } else {
+                "use double quotes for assignment variable or positional parameter references"
+            };
+            self.push("sh-structure", VAR_REF, message, reference.span, Some(reference.fix(true)));
+            return Ok(());
+        }
         let message = match (reference.short, context.mode) {
-            (true, ReferenceMode::Word) => "use braces and double quotes for ordinary variable or positional parameter references",
+            (true, ReferenceMode::Word | ReferenceMode::Test) => "use braces and double quotes for ordinary variable or positional parameter references",
             (true, _) => "use braces for ordinary variable or positional parameter references",
-            (false, ReferenceMode::Word) if plain => "use double quotes for ordinary variable or positional parameter references",
+            (false, ReferenceMode::Word | ReferenceMode::Test) => "use double quotes for ordinary variable or positional parameter references",
             _ => return Ok(()),
         };
         let zsh_suffix = self.dialect == syntax::Dialect::Zsh && zsh_reference_suffix(&self.text[reference.span.end..], reference.short && decimal_index(reference.name).is_some());
-        let fix = (context.writable && context.mode == ReferenceMode::Quoted && plain && !zsh_suffix).then(|| reference.fix(false));
+        let fix = (reference.short && plain && context.writable && !zsh_suffix).then(|| reference.fix(false));
         self.push("sh-structure", VAR_REF, message, reference.span, fix);
+        if matches!(context.mode, ReferenceMode::Test | ReferenceMode::Assign) && self.covers_candidate(reference.span) {
+            self.operand_owned.push(self.findings.len() - 1);
+        }
         Ok(())
     }
 
     fn call(&mut self, node: &Value, quote_writable: bool) -> Result<()> {
         let arguments = syntax::items(node, "Args");
         let assignments = syntax::items(node, "Assigns");
-        self.assignment_quotes(assignments, quote_writable)?;
+        self.assignment_quotes(assignments, quote_writable, true)?;
         if arguments.is_empty() {
             return self.declarations(assignments);
         }
@@ -519,7 +547,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn assignment_quotes(&mut self, assignments: &[Value], writable: bool) -> Result<()> {
+    fn assignment_quotes(&mut self, assignments: &[Value], writable: bool, scalar: bool) -> Result<()> {
         for assignment in assignments
             .iter()
             .filter(|assignment| assignment["Name"]["Value"].is_string() && assignment["Naked"].as_bool() != Some(true))
@@ -532,10 +560,10 @@ impl Checker<'_> {
                 let writable = writable && self.dialect == syntax::Dialect::Bash;
                 for element in syntax::items(array, "Elems") {
                     let writable = writable && syntax::line(element, "Pos").is_some_and(|line| !self.heredoc_covers_line(line));
-                    self.word_quotes(&element["Value"], writable)?;
+                    self.word_quotes(&element["Value"], writable, false)?;
                 }
             } else if value.is_object() {
-                self.word_quotes(value, writable)?;
+                self.word_quotes(value, writable, scalar)?;
             } else {
                 let assignment_span = assignment_data_span(assignment, self.text)?;
                 if self.text[assignment_span.start..assignment_span.end].ends_with('=') {
@@ -634,7 +662,7 @@ impl Checker<'_> {
         self.heredocs.iter().any(|&(start, end)| start <= line && line <= end)
     }
 
-    fn word_quotes(&mut self, word: &Value, writable: bool) -> Result<()> {
+    fn word_quotes(&mut self, word: &Value, writable: bool, scalar: bool) -> Result<()> {
         let parts = syntax::items(word, "Parts");
         let mut bare = false;
         for part in parts {
@@ -653,14 +681,96 @@ impl Checker<'_> {
         if !bare {
             return Ok(());
         }
+        // 特殊参数保持裸写;
+        if let [part] = parts
+            && syntax::type_of(part) == Some("ParamExp")
+            && VariableReference::from_node(part, self.text)?.is_none()
+        {
+            return Ok(());
+        }
         let span = assignment_data_span(word, self.text)?;
         let source = &self.text[span.start..span.end];
-        let fix = match parts {
-            [part] if writable && syntax::type_of(part) == Some("Lit") && part["Value"].as_str() == Some(source) => Some(local_edit(QUOTE_DATA, span, format!("\"{source}\""))),
-            _ => None,
-        };
-        self.push("sh-structure", QUOTE_DATA, "use double quotes for assignment data", span, fix);
+        let single = |kind: &str| matches!(parts, [part] if syntax::type_of(part) == Some(kind));
+        if writable && single("Lit") && parts[0]["Value"].as_str() == Some(source) {
+            let fix = Some(local_edit(QUOTE_DATA, span, format!("\"{source}\"")));
+            self.push("sh-structure", QUOTE_DATA, "use double quotes for assignment data", span, fix);
+            return Ok(());
+        }
+        // 单个普通引用由 sh-var-ref 一次补成 "${x}"; 其余标量右值在 Bash 下整体加引号;
+        let reference_owned = single("ParamExp") && VariableReference::from_node(&parts[0], self.text)?.is_some_and(|reference| reference.plain(self.text));
+        if writable && scalar && !reference_owned && self.dialect == syntax::Dialect::Bash && self.quotable(word) {
+            self.candidate(QUOTE_DATA, "use double quotes for assignment data", span);
+            return Ok(());
+        }
+        self.push("sh-structure", QUOTE_DATA, "use double quotes for assignment data", span, None);
         Ok(())
+    }
+
+    /// 词只含纯字面量, 普通参数展开, 长度展开, 命令替换或算术展开时, 整体加双引号不改语义; 带 @ 或 * 下标的展开会随 IFS 改变连接符, 不在此列;
+    fn quotable(&self, word: &Value) -> bool {
+        syntax::items(word, "Parts").iter().all(|part| match syntax::type_of(part) {
+            Some("Lit") => assignment_data_span(part, self.text).is_ok_and(|span| is_plain_data(&self.text[span.start..span.end])),
+            Some("ParamExp") => (part["Length"].as_bool() == Some(true) || !array_expansion(part)) && VariableReference::from_node(part, self.text).is_ok_and(|reference| reference.is_some()),
+            Some("CmdSubst") => part["Backquotes"].as_bool() != Some(true),
+            Some("ArithmExp") => true,
+            _ => false,
+        })
+    }
+
+    fn candidate(&mut self, code: &'static str, message: &'static str, span: Span) {
+        if !self.candidates.iter().any(|known| known.span == span && known.code == code) {
+            self.candidates.push(QuoteCandidate { code, message, span });
+        }
+    }
+
+    fn covers_candidate(&self, span: Span) -> bool {
+        self.candidates.iter().any(|candidate| candidate.span.start <= span.start && span.end <= candidate.span.end)
+    }
+
+    /// 把词级引号候选变成一条修复, 合并范围内引用级的花括号编辑, 保证所有编辑互不重叠;
+    fn finalize(&mut self) {
+        let mut candidates = std::mem::take(&mut self.candidates);
+        candidates.sort_by_key(|candidate| (candidate.span.len(), candidate.span.start));
+        let inside = |outer: Span, inner: Span| outer.start <= inner.start && inner.end <= outer.end;
+        let mut dropped = BTreeSet::new();
+        for candidate in candidates {
+            let mut edits = Vec::new();
+            for index in 0..self.findings.len() {
+                let Some(fix) = &self.findings[index].fix else { continue };
+                if !fix.edits.iter().all(|edit| inside(candidate.span, edit.span)) {
+                    continue;
+                }
+                edits.extend(fix.edits.iter().cloned());
+                let keeps_quote_report = self.findings[index].code.as_deref() == Some(VAR_REF) && self.findings[index].message.starts_with("use braces and double quotes");
+                self.findings[index].fix = None;
+                if !keeps_quote_report {
+                    dropped.insert(index);
+                }
+            }
+            dropped.extend(self.operand_owned.iter().copied().filter(|index| inside(candidate.span, self.findings[*index].span)));
+            edits.sort_by_key(|edit| edit.span);
+            let mut replacement = String::from("\"");
+            let mut cursor = candidate.span.start;
+            for edit in &edits {
+                replacement.push_str(&self.text[cursor..edit.span.start]);
+                replacement.push_str(&edit.replacement);
+                cursor = edit.span.end;
+            }
+            replacement.push_str(&self.text[cursor..candidate.span.end]);
+            replacement.push('"');
+            let fix = local_edit(candidate.code, candidate.span, replacement);
+            self.findings.push(Finding {
+                rule: "sh-structure".to_owned(),
+                code: Some(candidate.code.to_owned()),
+                severity: Severity::Warning,
+                message: candidate.message.to_owned(),
+                span: candidate.span,
+                fix: Some(fix),
+            });
+        }
+        for index in dropped.iter().rev() {
+            self.findings.remove(*index);
+        }
     }
 
     fn function(&mut self, node: &Value, top_level: bool) -> Result<()> {
@@ -754,6 +864,11 @@ fn capture(statement: &Value, keyword: &str, prefix: &str) -> Option<(usize, usi
         return None;
     }
     Some((index, syntax::offset(param, "Pos")?))
+}
+
+fn is_scalar_assignment(node: &Value) -> bool {
+    // shfmt 的赋值节点没有 Type, 以 Name 区分声明选项, 以 Array 区分数组字面量;
+    node.get("Type").is_none_or(|kind| kind.as_str() == Some("Assign")) && node["Name"]["Value"].is_string() && node["Array"].is_null()
 }
 
 fn param_value(node: &Value) -> Option<&str> {

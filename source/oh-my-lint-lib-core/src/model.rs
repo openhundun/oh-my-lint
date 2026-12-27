@@ -11,6 +11,7 @@ pub enum Language {
     Rust,
     Markdown,
     Ts,
+    Kubectl,
     /// 只做注释检查的输入, 例如 Java, C/C++, JS/TS, YAML, TOML 与 HTML;
     Comments,
 }

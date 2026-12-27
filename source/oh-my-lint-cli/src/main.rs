@@ -1,4 +1,4 @@
-//! SQL, Shell, Python, Dockerfile, Rust, Markdown 与 TypeScript 的检查, 局部修复和规则查询入口;
+//! SQL, Shell, Python, Dockerfile, Rust, Markdown, TypeScript 与 kubectl YAML 的检查, 局部修复和规则查询入口;
 
 const SKIP_DIRECTORIES: &[&str] = &[".git", ".venv", "__pycache__", ".ruff_cache", "build", "dist", "node_modules", "target"];
 
@@ -12,15 +12,15 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check SQL, Shell, Python, Dockerfile, Rust, Markdown, and TypeScript sources or Cargo manifests in files or directories, plus hard-wrapped comment text in every supported file.
+    /// Check SQL, Shell, Python, Dockerfile, Rust, Markdown, TypeScript, and Kubernetes YAML sources or Cargo manifests in files or directories, plus hard-wrapped comment text in every supported file.
     Check(CheckArgs),
-    /// Fix SQL blocks, safe Shell edits, pyproject.toml, Rust, Markdown, and TypeScript object keys; Python source and Dockerfile remain check-only. File inputs default to a dry run.
+    /// Fix SQL blocks, safe Shell edits, pyproject.toml, Rust, Markdown, TypeScript object keys, and Kubernetes flow mappings; Python source and Dockerfile remain check-only. File inputs default to a dry run.
     Fix(FixArgs),
     /// List built-in rule families and their rule IDs.
     Rules(RulesArgs),
     /// Show documentation for a rule family or rule ID.
     Explain(ExplainArgs),
-    /// Format SQL, Shell, Python, Rust, or Markdown source and manifest text read from standard input.
+    /// Format SQL, Shell, Python, Rust, Markdown, or Kubernetes YAML source read from standard input.
     Fmt(FmtArgs),
 }
 
@@ -33,6 +33,7 @@ enum LanguageArg {
     Rs,
     Md,
     Ts,
+    Kubectl,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -56,7 +57,7 @@ struct CheckArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, py, dockerfile, rs, md, ts).
+    /// Stdin language (sql, sh, py, dockerfile, rs, md, ts, kubectl).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Dialect for inputs of the matching language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
@@ -111,7 +112,7 @@ struct FixArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long)]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, py, dockerfile, rs, md, ts).
+    /// Stdin language (sql, sh, py, dockerfile, rs, md, ts, kubectl).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Rust Cargo manifests: fill missing features = [] on member dependency entries.
@@ -151,7 +152,7 @@ struct FmtArgs {
     /// Stdin filename for diagnostics and for language selection when --lang is absent.
     #[arg(long, requires = "stdin")]
     stdin_filename: Option<std::path::PathBuf>,
-    /// Stdin language (sql, sh, py, dockerfile, rs, md, ts).
+    /// Stdin language (sql, sh, py, dockerfile, rs, md, ts, kubectl).
     #[arg(long, value_enum, requires = "stdin")]
     lang: Option<LanguageArg>,
     /// Dialect for the selected language. Defaults to Postgres for SQL and uses the filename or shebang for Shell, with Bash as the fallback.
@@ -190,7 +191,8 @@ enum SourceKind {
     Rust,
     Markdown,
     Ts,
-    /// Files that only carry the comment check, such as Java, C/C++, YAML, TOML, and HTML.
+    Kubectl,
+    /// Files that only carry the comment check, such as Java, C/C++, TOML, and HTML.
     Comments,
 }
 
@@ -219,6 +221,7 @@ impl SourceKind {
             Self::Rust => oh_my_lint_lib::core::model::Language::Rust,
             Self::Markdown => oh_my_lint_lib::core::model::Language::Markdown,
             Self::Ts => oh_my_lint_lib::core::model::Language::Ts,
+            Self::Kubectl => oh_my_lint_lib::core::model::Language::Kubectl,
             Self::Comments => oh_my_lint_lib::core::model::Language::Comments,
         }
     }
@@ -242,6 +245,9 @@ impl SourceKind {
         if matches!(self, Self::Ts) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for typescript inputs".to_owned()));
         }
+        if matches!(self, Self::Kubectl) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for kubectl inputs".to_owned()));
+        }
         if matches!(self, Self::Comments) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for comment-only inputs".to_owned()));
         }
@@ -262,6 +268,7 @@ impl SourceKind {
             Self::Rust => "rust",
             Self::Markdown => "markdown",
             Self::Ts => "typescript",
+            Self::Kubectl => "kubectl",
             Self::Comments => "sql or sh",
         };
         oh_my_lint_lib::core::error::Error::Rejected(format!("--dialect requires at least one {language} input"))
@@ -375,6 +382,7 @@ fn format_stdin(args: FmtArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         SourceKind::Ts => {
             return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("{}: unsupported TypeScript formatting", path.display())));
         }
+        SourceKind::Kubectl => oh_my_lint_lib::kubectl::format(&path, &text)?,
         SourceKind::Dockerfile => {
             return Err(oh_my_lint_lib::core::error::Error::Unsupported(format!("{}: unsupported Dockerfile formatting", path.display())));
         }
@@ -430,6 +438,7 @@ fn check(args: CheckArgs) -> oh_my_lint_lib::core::error::Result<u8> {
                 SourceKind::Markdown => located.extend(oh_my_lint_lib::md::analyze(&document.path, &document.text)?.findings),
                 SourceKind::Rust => located.extend(oh_my_lint_lib::rs::analyze(&document.path, &document.text, &options)?.findings),
                 SourceKind::Ts => located.extend(oh_my_lint_lib::ts::analyze(&document.path, &document.text)?.findings),
+                SourceKind::Kubectl => located.extend(oh_my_lint_lib::kubectl::analyze(&document.path, &document.text)?.findings),
                 SourceKind::Comments => {}
             }
         }
@@ -525,6 +534,7 @@ fn fix_stdin(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         SourceKind::Markdown => return emit_whole_file_fix(&document, args, true, "markdown", true, markdown_fix_out),
         SourceKind::Rust => return emit_whole_file_fix(&document, args, true, "rust", false, |document, _| rust_fix_out(document, &options)),
         SourceKind::Ts => return emit_whole_file_fix(&document, args, true, "typescript", false, |document, _| ts_fix_out(document)),
+        SourceKind::Kubectl => return emit_whole_file_fix(&document, args, true, "kubectl", false, |document, _| kubectl_fix_out(document)),
         SourceKind::Sql(dialect) => dialect,
         SourceKind::Comments => return Err(oh_my_lint_lib::core::error::Error::Unsupported("comment-only inputs have no fixes".to_owned())),
     };
@@ -567,6 +577,7 @@ fn fix_file(file: &std::path::Path, range: Option<&str>, args: &FixArgs) -> oh_m
         SourceKind::Markdown => return emit_whole_file_fix(&document, args, false, "markdown", true, markdown_fix_out),
         SourceKind::Rust => return emit_whole_file_fix(&document, args, false, "rust", false, |document, _| rust_fix_out(document, &options)),
         SourceKind::Ts => return emit_whole_file_fix(&document, args, false, "typescript", false, |document, _| ts_fix_out(document)),
+        SourceKind::Kubectl => return emit_whole_file_fix(&document, args, false, "kubectl", false, |document, _| kubectl_fix_out(document)),
         SourceKind::Sql(dialect) => dialect,
         SourceKind::Comments => return Err(oh_my_lint_lib::core::error::Error::Unsupported("comment-only inputs have no fixes".to_owned())),
     };
@@ -591,6 +602,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             SourceKind::Markdown => markdown_fix_out(document, None),
             SourceKind::Rust => rust_fix_out(document, &options),
             SourceKind::Ts => ts_fix_out(document),
+            SourceKind::Kubectl => kubectl_fix_out(document),
         })
         .collect();
     let mut outcomes = Vec::new();
@@ -598,7 +610,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
     for (InputDocument { document, kind }, preview) in documents.iter().zip(previews?) {
         let dialect = match *kind {
             SourceKind::Sql(dialect) => dialect,
-            SourceKind::Shell(_) | SourceKind::Python | SourceKind::Dockerfile | SourceKind::Rust | SourceKind::Markdown | SourceKind::Ts | SourceKind::Comments => {
+            SourceKind::Shell(_) | SourceKind::Python | SourceKind::Dockerfile | SourceKind::Rust | SourceKind::Markdown | SourceKind::Ts | SourceKind::Kubectl | SourceKind::Comments => {
                 if let Some(mut outcome) = preview {
                     if args.write && !outcome.applied.is_empty() {
                         let language = match *kind {
@@ -608,6 +620,7 @@ fn fix_paths(args: &FixArgs) -> oh_my_lint_lib::core::error::Result<u8> {
                             SourceKind::Rust => "rust",
                             SourceKind::Markdown => "markdown",
                             SourceKind::Ts => "typescript",
+                            SourceKind::Kubectl => "kubectl",
                             SourceKind::Comments | SourceKind::Sql(_) => unreachable!(),
                         };
                         write_source_atomic(&document.path, &outcome.fixed_text, language)?;
@@ -740,6 +753,11 @@ fn dockerfile_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_m
 
 fn ts_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
     let result = oh_my_lint_lib::ts::fix(&document.path, &document.text)?;
+    Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
+}
+
+fn kubectl_fix_out(document: &oh_my_lint_lib::core::source::Document) -> oh_my_lint_lib::core::error::Result<Option<FixOut>> {
+    let result = oh_my_lint_lib::kubectl::fix(&document.path, &document.text)?;
     Ok(whole_fix_out(document, result.text, result.applied, result.applied_codes, result.remaining))
 }
 
@@ -966,6 +984,11 @@ fn rules(args: RulesArgs) -> oh_my_lint_lib::core::error::Result<u8> {
             .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
     );
     rules.extend(
+        oh_my_lint_lib::kubectl::rule_families()
+            .iter()
+            .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
+    );
+    rules.extend(
         oh_my_lint_lib::core::comment::rule_families()
             .iter()
             .map(|family| RuleOut { id: family.id, description: family.description, codes: Some(family.codes) }),
@@ -1045,6 +1068,15 @@ fn explain(args: ExplainArgs) -> oh_my_lint_lib::core::error::Result<u8> {
         return Ok(0);
     }
     if let Some(doc) = oh_my_lint_lib::ts::rule_families().iter().flat_map(|family| family.codes).find(|doc| doc.code == args.rule) {
+        print_rule_doc(doc);
+        return Ok(0);
+    }
+    if let Some(family) = oh_my_lint_lib::kubectl::rule_families().iter().find(|family| family.id == args.rule) {
+        println!("{}", family.id);
+        println!("{}", family.description);
+        return Ok(0);
+    }
+    if let Some(doc) = oh_my_lint_lib::kubectl::rule_families().iter().flat_map(|family| family.codes).find(|doc| doc.code == args.rule) {
         print_rule_doc(doc);
         return Ok(0);
     }
@@ -1167,6 +1199,7 @@ fn language_kind(path: &std::path::Path) -> Option<SourceKind> {
             Some("rs") => Some(SourceKind::Rust),
             Some("md") => Some(SourceKind::Markdown),
             Some("ts" | "tsx" | "mts" | "cts") => Some(SourceKind::Ts),
+            Some("yaml" | "yml") => Some(SourceKind::Kubectl),
             _ => None,
         },
     }
@@ -1239,6 +1272,9 @@ fn load_paths(paths: &[std::path::PathBuf], dialect: Option<DialectArg>, workspa
         if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Ts)) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for typescript inputs".to_owned()));
         }
+        if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Kubectl)) {
+            return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for kubectl inputs".to_owned()));
+        }
         if !documents.is_empty() && documents.iter().all(|input| matches!(input.kind, SourceKind::Comments)) {
             return Err(oh_my_lint_lib::core::error::Error::Rejected("--dialect is not supported for comment-only inputs".to_owned()));
         }
@@ -1281,8 +1317,9 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
         Some(LanguageArg::Rs) => SourceKind::Rust,
         Some(LanguageArg::Md) => SourceKind::Markdown,
         Some(LanguageArg::Ts) => SourceKind::Ts,
+        Some(LanguageArg::Kubectl) => SourceKind::Kubectl,
         None => {
-            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|py|dockerfile|rs|md|ts".to_owned()))?;
+            let path = filename.ok_or_else(|| oh_my_lint_lib::core::error::Error::Rejected("--stdin needs --stdin-filename or --lang sql|sh|py|dockerfile|rs|md|ts|kubectl".to_owned()))?;
             require_source_kind(path)?
         }
     };
@@ -1295,6 +1332,7 @@ fn stdin_input(filename: Option<&std::path::Path>, lang: Option<LanguageArg>, di
         SourceKind::Rust => std::path::PathBuf::from("stdin.rs"),
         SourceKind::Markdown => std::path::PathBuf::from("stdin.md"),
         SourceKind::Ts => std::path::PathBuf::from("stdin.ts"),
+        SourceKind::Kubectl => std::path::PathBuf::from("stdin.yaml"),
         SourceKind::Comments => std::path::PathBuf::from("stdin.txt"),
     });
     Ok((path, kind))

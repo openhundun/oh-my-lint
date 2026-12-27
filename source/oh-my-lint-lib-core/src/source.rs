@@ -1,4 +1,4 @@
-//! SQL 与 Shell 整文件作为一块, Python, Dockerfile, Rust, Markdown 与注释检查输入也按整文件分析; 语言由调用方显式给出, 路径不参与判定;
+//! SQL 与 Shell 整文件作为一块, Python, Dockerfile, Rust, Markdown, kubectl 与注释检查输入也按整文件分析; 语言由调用方显式给出, 路径不参与判定;
 
 /// 源文件与其中的源码块; 块区间使用文件字节坐标;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +95,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
         crate::model::Language::Rust => rust_blocks(text),
         crate::model::Language::Markdown => markdown_blocks(text),
         crate::model::Language::Ts => ts_blocks(text),
+        crate::model::Language::Kubectl => kubectl_blocks(text),
         crate::model::Language::Comments => comments_blocks(text),
     }
 }
@@ -144,6 +145,14 @@ fn markdown_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Markdown,
+    }]
+}
+
+fn kubectl_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Kubectl,
     }]
 }
 

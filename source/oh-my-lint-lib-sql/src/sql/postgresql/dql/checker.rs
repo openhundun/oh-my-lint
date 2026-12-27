@@ -44,6 +44,7 @@ pub(crate) enum QueryEdit {
     Set(super::set_op::SetEdit),
     BreakBefore,
     JoinBefore,
+    Indent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,8 +75,8 @@ pub(crate) enum QueryRule {
     #[rule(
         code = "break-query-clause",
         description = "Start a query clause on its own line",
-        trigger = "A clause follows other content on the same line in a query that does not qualify as simple.",
-        layout = "Move the clause keyword to a new line at the query's indentation.",
+        trigger = "A clause follows other content on the same line or starts at a different indentation from the query, unless the query qualifies as simple.",
+        layout = "Start the clause keyword on its own line at the query's indentation.",
         rationale = "Separate clause lines expose the query structure without expanding the contents of each clause.",
         before = "select a\nfrom t where x = 1 and y = 2;",
         after = "select a\nfrom t\nwhere x = 1 and y = 2;"
@@ -243,6 +244,28 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
             });
         }
     }
+    if !simple {
+        for clause in clauses.iter().skip(1) {
+            let relative = base + clause.keyword_start;
+            let line_start = statement_text[..relative].rfind('\n').map_or(0, |index| index + 1);
+            let prefix = &statement_text[line_start..relative];
+            if !prefix.chars().all(|character| character == ' ' || character == '\t') || prefix.chars().count() == block_indent {
+                continue;
+            }
+            let keyword = clause.kind.split_ascii_whitespace().next().expect("clause keyword");
+            found.push(Violation {
+                expected: Mode::Break,
+                span: Span::new(statement_start + line_start, statement_start + relative),
+                indent: block_indent,
+                next_indent: None,
+                layout: ClausePlan::Local {
+                    doc: QueryRule::ClauseLine.doc(),
+                    anchor: Span::new(statement_start + relative, statement_start + relative + keyword.len()),
+                    edit: QueryEdit::Indent,
+                },
+            });
+        }
+    }
     for clause in &clauses {
         if !BREAK_KINDS.contains(&clause.kind) {
             continue;
@@ -250,14 +273,15 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
         let body = &text[clause.body_start..clause.body_end];
         let keyword_start = base + clause.keyword_start;
         let keyword_span = Span::new(statement_start + keyword_start, statement_start + base + clause.body_start);
-        let indent = line_indent(statement_text, keyword_start);
+        let source_indent = line_indent(statement_text, keyword_start);
+        let indent = block_indent;
         let has_join = clause.kind == "from" && crate::sql::decision::has_join(body);
         if matches!(clause.kind, "where" | "having") {
             let condition = r#where::parse(body);
             if condition.elements.is_empty() {
                 continue;
             }
-            found.extend(r#where::ConditionLayout::plan(body, condition, keyword_span, indent, None));
+            found.extend(r#where::ConditionLayout::plan(body, condition, keyword_span, indent, source_indent, None));
         } else if !has_join {
             let elements = crate::sql::splitter::split_elements(clause.kind, body);
             if elements.is_empty() {

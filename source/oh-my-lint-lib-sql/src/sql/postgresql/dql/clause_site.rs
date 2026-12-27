@@ -3,7 +3,7 @@
 use crate::sql::core::{lexer, splitter};
 use crate::sql::postgresql::dql::join::JoinStrategy;
 use crate::sql::postgresql::dql::on::OnClause;
-use crate::sql::postgresql::dql::util::line_indent;
+use crate::sql::postgresql::dql::util::{block_indent, line_indent};
 use crate::sql::postgresql::dql::r#where;
 use oh_my_lint_lib_core::span::Span;
 
@@ -24,19 +24,18 @@ impl ClauseSite {
         let mut sites = Vec::new();
         for query in splitter::all_statements(text) {
             let query_text = &text[query.start..query.end];
+            let query_indent = block_indent(text, query.start);
             for clause in splitter::clause_spans(query_text) {
                 let start = query.start + clause.keyword_start;
                 let body = Span::new(query.start + clause.body_start, query.start + clause.body_end);
                 match clause.kind {
                     "select" if selects => sites.push(Self { keyword: Span::new(start, body.start), body, indent: 0 }),
                     "where" | "having" if conditions => {
-                        let indent = line_indent(text, start);
-                        sites.push(Self { keyword: Span::new(start, body.start), body, indent });
+                        sites.push(Self { keyword: Span::new(start, body.start), body, indent: query_indent });
                     }
                     "from" if sources || conditions => {
-                        let indent = line_indent(text, start);
                         if sources {
-                            sites.push(Self { keyword: Span::new(start, body.start), body, indent });
+                            sites.push(Self { keyword: Span::new(start, body.start), body, indent: query_indent });
                         }
                         if conditions {
                             for on in OnClause::clauses(&text[body.start..body.end]) {
@@ -44,7 +43,7 @@ impl ClauseSite {
                                 sites.push(Self {
                                     keyword: Span::new(body.start + on.keyword_start, start),
                                     body: Span::new(start, body.start + on.body_end),
-                                    indent,
+                                    indent: query_indent,
                                 });
                             }
                         }
@@ -112,7 +111,10 @@ impl ClauseSite {
     fn matches(&self, text: &str, rule: ClauseRule) -> bool {
         let body = &text[self.body.start..self.body.end];
         match rule {
-            ClauseRule::Condition(strategy) => r#where::parse(body).layout_ok(body, strategy.mode(), self.indent),
+            ClauseRule::Condition(strategy) => {
+                let source_indent = line_indent(text, self.keyword.start);
+                r#where::parse(body).layout_ok(body, strategy.mode(), self.indent, source_indent)
+            }
             ClauseRule::Select(strategy) => strategy.mode().list_layout_ok(body),
             ClauseRule::From(strategy) => strategy.mode().list_layout_ok(body),
             ClauseRule::Join(_) => unreachable!("JOIN layouts require boundary-aware validation"),

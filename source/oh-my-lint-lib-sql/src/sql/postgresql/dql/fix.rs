@@ -104,6 +104,7 @@ fn render(text: &str, violation: &Violation, dialect: crate::sql::parse::Dialect
             QueryEdit::Set(edit) => SetEdit::render(text, violation, *edit),
             QueryEdit::BreakBefore => Some(format!("\n{}", " ".repeat(violation.indent))),
             QueryEdit::JoinBefore => Some(" ".to_owned()),
+            QueryEdit::Indent => Some(" ".repeat(violation.indent)),
         },
     }
 }
@@ -383,5 +384,27 @@ mod tests {
         let fixed = crate::sql::fix::format(sql).expect("format");
         assert!(fixed.contains("cross join t3"), "{fixed}");
         assert!(check_complete(&fixed), "{fixed}");
+    }
+
+    #[test]
+    fn reindents_multiline_in_list_inside_condition_block() {
+        let sql = "select 'perm_cnt|' || count(distinct p.resource_path)\nfrom sys_permission as p\nwhere 1 = 1 and p.deleted = 0 and p.status = 1 and p.http_method = 'POST' and p.resource_path in (\n    '/sys/api/security/resource/change/page',\n    '/sys/api/security/resource/change/stats',\n    '/dss/api/security/resource/change/page',\n    '/dss/api/security/resource/change/stats'\n);";
+        let expected = "select 'perm_cnt|' || count(distinct p.resource_path)\nfrom sys_permission as p\nwhere (\n    1 = 1\n    and p.deleted = 0\n    and p.status = 1\n    and p.http_method = 'POST'\n    and p.resource_path in (\n        '/sys/api/security/resource/change/page',\n        '/sys/api/security/resource/change/stats',\n        '/dss/api/security/resource/change/page',\n        '/dss/api/security/resource/change/stats'\n    )\n);";
+        let fixed = crate::sql::format(sql).expect("format");
+        assert_eq!(fixed, expected);
+        assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+        assert_eq!(crate::sql::format(&fixed).expect("second"), fixed);
+    }
+
+    #[test]
+    fn normalizes_leading_clause_and_nested_in_indentation() {
+        let sql = "select 'perm_cnt|' || count(distinct p.resource_path)\nfrom sys_permission as p\n where (\n     1 = 1\n     and p.deleted = 0\n     and p.status = 1\n     and p.http_method = 'POST'\n     and p.resource_path in (\n       '/sys/api/security/resource/change/page',\n       '/sys/api/security/resource/change/stats',\n       '/dss/api/security/resource/change/page',\n       '/dss/api/security/resource/change/stats'\n   )\n );\nselect 'bind_cnt|' || count(distinct p.resource_path)\nfrom sys_menu_permission as mp\njoin sys_menu as m on m.id = mp.menu_id and m.perms = 'system-data-security' and m.deleted = 0\njoin sys_permission as p on (\n    1 = 1\n    and p.id = mp.permission_id\n    and p.deleted = 0\n    and p.status = 1\n    and p.http_method = 'POST'\n)\nwhere p.resource_path in (\n     '/sys/api/security/resource/change/page',\n     '/sys/api/security/resource/change/stats',\n     '/dss/api/security/resource/change/page',\n     '/dss/api/security/resource/change/stats'\n );";
+        let expected = "select 'perm_cnt|' || count(distinct p.resource_path)\nfrom sys_permission as p\nwhere (\n    1 = 1\n    and p.deleted = 0\n    and p.status = 1\n    and p.http_method = 'POST'\n    and p.resource_path in (\n        '/sys/api/security/resource/change/page',\n        '/sys/api/security/resource/change/stats',\n        '/dss/api/security/resource/change/page',\n        '/dss/api/security/resource/change/stats'\n    )\n);\nselect 'bind_cnt|' || count(distinct p.resource_path)\nfrom sys_menu_permission as mp\njoin sys_menu as m on m.id = mp.menu_id and m.perms = 'system-data-security' and m.deleted = 0\njoin sys_permission as p on (\n    1 = 1\n    and p.id = mp.permission_id\n    and p.deleted = 0\n    and p.status = 1\n    and p.http_method = 'POST'\n)\nwhere p.resource_path in (\n    '/sys/api/security/resource/change/page',\n    '/sys/api/security/resource/change/stats',\n    '/dss/api/security/resource/change/page',\n    '/dss/api/security/resource/change/stats'\n);";
+        let findings = crate::sql::check(sql);
+        assert!(findings.iter().any(|finding| finding.code.as_deref() == Some("break-query-clause")), "{findings:?}");
+        let fixed = crate::sql::format(sql).expect("format");
+        assert_eq!(fixed, expected);
+        assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
+        assert_eq!(crate::sql::format(&fixed).expect("second"), fixed);
     }
 }

@@ -65,7 +65,7 @@ impl OnClause {
                 continue;
             }
             let keyword_span = Span::new(absolute_base + clause.keyword_start, absolute_base + clause.body_start);
-            found.extend(r#where::ConditionLayout::plan(raw, condition, keyword_span, from_indent, Some(from_indent)));
+            found.extend(r#where::ConditionLayout::plan(raw, condition, keyword_span, from_indent, from_indent, Some(from_indent)));
         }
     }
 }

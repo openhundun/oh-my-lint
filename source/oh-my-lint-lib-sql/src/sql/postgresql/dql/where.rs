@@ -71,6 +71,7 @@ pub(crate) struct ConditionLayout {
     /// 当前检查输入中的关键字区间，不包含待替换的正文。
     pub(crate) keyword_span: Span,
     pub(crate) elements: Vec<Element>,
+    source_bases: Vec<usize>,
 }
 
 /// 条件正文：去掉一整层结构化外层括号后，再按布尔连接词切分。
@@ -118,15 +119,21 @@ impl ConditionBody<'_> {
     }
 
     /// 用指定版式检查已解析的条件，不重新选择策略。
-    pub(crate) fn layout_ok(&self, body: &str, expected: Mode, indent: usize) -> bool {
+    pub(crate) fn layout_ok(&self, body: &str, expected: Mode, indent: usize, source_indent: usize) -> bool {
         match expected {
-            Mode::Inline => self.outer.is_none() && !splitter::has_top_level_newline(body.trim_end()),
-            Mode::Break => self.outer.is_some_and(|(open, close)| self.block_layout_ok(body, open, close, indent)),
+            Mode::Inline => {
+                if self.outer.is_some() || splitter::has_top_level_newline(body.trim_end()) {
+                    return false;
+                }
+                let sources = condition_source_bases(body, source_indent, &self.elements);
+                continuation_layout_matches(body.trim_end(), &normalized_inline(&self.elements, &sources, indent))
+            }
+            Mode::Break => self.outer.is_some_and(|(open, close)| self.block_layout_ok(body, open, close, indent, source_indent)),
         }
     }
 
     /// 左括号与关键字同行，锚点缩进四格，右括号回到关键字所在行的缩进。
-    fn block_layout_ok(&self, body: &str, open: usize, close: usize, indent: usize) -> bool {
+    fn block_layout_ok(&self, body: &str, open: usize, close: usize, indent: usize, source_indent: usize) -> bool {
         if body[..open].contains('\n') {
             return false;
         }
@@ -158,15 +165,16 @@ impl ConditionLayout {
     pub(super) fn plan(body: &str, condition: ConditionBody<'_>, keyword_span: Span, indent: usize, next_indent: Option<usize>) -> Option<Violation> {
         let strategy = condition.strategy();
         let expected = strategy.mode();
-        if condition.layout_ok(body, expected, indent) {
+        if condition.layout_ok(body, expected, indent, source_indent) {
             return None;
         }
+        let source_bases = condition_source_bases(body, source_indent, &condition.elements);
         Some(Violation {
             expected,
             span: Span::new(keyword_span.end, keyword_span.end + body.len()),
             indent,
             next_indent: next_indent.or_else(|| trailing_indent(body)),
-            layout: ClausePlan::Condition(Self { strategy, keyword_span, elements: condition.elements }),
+            layout: ClausePlan::Condition(Self { strategy, keyword_span, elements: condition.elements, source_bases }),
         })
     }
 
@@ -185,7 +193,7 @@ impl ConditionLayout {
                 } else {
                     " ".to_owned()
                 };
-                format!(" {}{suffix}", inline_text(&self.elements))
+                format!(" {}{suffix}", normalized_inline(&self.elements, &self.source_bases, violation.indent))
             }
             Mode::Break => self.render_block(violation.indent, !tail.is_empty() && next != Some(',') && !next_starts_newline, next_indent),
         }
@@ -193,16 +201,7 @@ impl ConditionLayout {
 
     /// ` (` 与关键字同行，内容 +4，闭括号回关键字缩进。
     fn render_block(&self, indent: usize, has_next: bool, next_indent: usize) -> String {
-        let padding = " ".repeat(indent + 4);
-        let mut output = String::from(" (");
-        for line in block_lines(&self.elements) {
-            output.push('\n');
-            output.push_str(&padding);
-            output.push_str(&line);
-        }
-        output.push('\n');
-        output.extend(std::iter::repeat_n(' ', indent));
-        output.push(')');
+        let mut output = render_block_body(&self.elements, &self.source_bases, indent);
         if has_next {
             output.push('\n');
             output.extend(std::iter::repeat_n(' ', next_indent));

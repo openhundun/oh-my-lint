@@ -4,8 +4,9 @@ name    = "oh-my-lint-lib"
 version = { workspace = true }
 
 [features]
-default    = ["sql", "sh", "py", "dockerfile", "rs", "md", "ts", "kubectl"]
+default    = ["sql", "sh", "py", "dockerfile", "rs", "md", "ts", "kubectl", "java"]
 dockerfile = ["dep:oh-my-lint-lib-dockerfile"]
+java       = ["dep:oh-my-lint-lib-java"]
 kubectl    = ["dep:oh-my-lint-lib-kubectl"]
 md         = ["dep:oh-my-lint-lib-md"]
 py         = ["dep:oh-my-lint-lib-py"]
@@ -17,6 +18,7 @@ ts         = ["dep:oh-my-lint-lib-ts"]
 [dependencies]
 oh-my-lint-lib-core       = { workspace = true }
 oh-my-lint-lib-dockerfile = { workspace = true, optional = true }
+oh-my-lint-lib-java       = { workspace = true, optional = true }
 oh-my-lint-lib-kubectl    = { workspace = true, optional = true }
 oh-my-lint-lib-md         = { workspace = true, optional = true }
 oh-my-lint-lib-py         = { workspace = true, optional = true }

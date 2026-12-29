@@ -1,4 +1,4 @@
-//! 独立 `case` 表达式：分支复杂时展开，函数实参与窗口内的 `case` 不展开。
+//! 独立 `case` 表达式：分支复杂时展开；函数实参内的简单 `case` 与窗口内的 `case` 保持单行，复杂 `case` 不展开。
 
 use crate::sql::core::spans::{case_spans, function_paren_spans, outermost, over_paren_spans};
 use crate::sql::postgresql::dql::checker::{ClausePlan, QueryEdit, Violation};
@@ -46,10 +46,10 @@ pub(crate) enum CaseStrategy {
         code = "inline-simple-case",
         otherwise,
         output = Mode::Inline,
-        description = "Keep a standalone CASE with simple branches inline",
-        trigger = "A CASE outside window specifications and function arguments has no complex branches.",
-        layout = "Keep CASE, its branch keywords and expressions, and END on the same line.",
-        rationale = "Simple branches are short enough to read as a single expression.",
+        description = "Keep a CASE with simple branches inline",
+        trigger = "A CASE outside window specifications has no complex branches, whether standalone or inside a function argument.",
+        layout = "Keep CASE, its branch keywords and expressions, and END on the same line; when a function argument ends with the CASE, put the closing parenthesis directly after END.",
+        rationale = "Simple branches are short enough to read as a single expression, including as a function argument.",
         before = "select (case\n    when active\n    then 1\n    else 0\nend) as status\nfrom t;",
         after = "select (case when active then 1 else 0 end) as status from t;",
     )]
@@ -57,7 +57,7 @@ pub(crate) enum CaseStrategy {
 }
 
 impl CaseStrategy {
-    /// 独立 `case`：分支复杂则展开；函数实参或窗口内的 `case` 不展开。
+    /// 独立 `case`：分支复杂则展开；函数实参内的复杂 `case` 与窗口内的 `case` 不展开。
     pub(super) fn check(statement_start: usize, statement_text: &str, body_base: usize, body: &str, found: &mut Vec<Violation>) {
         let nested: Vec<oh_my_lint_lib_core::span::Span> = crate::sql::splitter::all_statements(body).into_iter().skip(1).collect();
         let functions = function_paren_spans(body);
@@ -69,7 +69,8 @@ impl CaseStrategy {
             }
             let text = &body[case.start..case.end];
             let in_window = windows.iter().any(|span| span.start <= case.start && case.end <= span.end);
-            if !in_window && functions.iter().any(|span| span.start <= case.start && case.end <= span.end) {
+            let in_function = functions.iter().any(|span| span.start <= case.start && case.end <= span.end);
+            if !in_window && in_function && crate::sql::decision::branches_complex(text) {
                 continue;
             }
             let strategy = CaseStrategy::select(CaseContext { text, in_window });
@@ -78,10 +79,19 @@ impl CaseStrategy {
             if (expected == Mode::Break) == actual {
                 continue;
             }
+            let mut end = case.end;
+            if strategy == CaseStrategy::Simple && in_function {
+                let tail = &body[case.end..];
+                let rest = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+                let gap = &tail[..tail.len() - rest.len()];
+                if rest.starts_with(')') && gap.contains('\n') {
+                    end += gap.len();
+                }
+            }
             let start = statement_start + body_base + case.start;
             found.push(Violation {
                 expected,
-                span: Span::new(start, statement_start + body_base + case.end),
+                span: Span::new(start, statement_start + body_base + end),
                 indent: line_indent(statement_text, body_base + case.start),
                 next_indent: None,
                 layout: ClausePlan::Local { doc: strategy.doc(), anchor: Span::new(start, start + "case".len()), edit: QueryEdit::Case },
@@ -156,5 +166,28 @@ impl CaseStrategy {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn format(sql: &str) -> String {
+        crate::sql::format(sql).expect("format")
+    }
+
+    #[test]
+    fn folds_multiline_simple_case_inside_function_argument() {
+        let sql = "select sum(case\n        when direction = 'forward' then unit\n        else 0\n        end\n    ) * (max(array[id, vertical]))[2]\nfrom direction_with_vertical_change;";
+        let expected = "select sum(case when direction = 'forward' then unit else 0 end) * (max(array[id, vertical]))[2] from direction_with_vertical_change;";
+        assert_eq!(format(sql), expected);
+        assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
+        assert_eq!(format(expected), expected);
+    }
+
+    #[test]
+    fn leaves_complex_case_inside_function_argument_unchanged() {
+        let sql = "select sum(case when x > 0 then jsonb_path_exists(y, '$') else null end) as v from t;";
+        assert_eq!(format(sql), sql);
+        assert!(crate::sql::check(sql).is_empty(), "{:?}", crate::sql::check(sql));
     }
 }

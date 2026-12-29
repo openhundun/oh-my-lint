@@ -55,7 +55,7 @@ pub(crate) enum ValuesStrategy {
         trigger = "A parenthesized VALUES query appears inside an INSERT VALUES tuple.",
         layout = "Keep the nested VALUES and its tuples inline, flush with the enclosing parentheses.",
         rationale = "The surrounding INSERT tuple stays on one line.",
-        before = "insert into accounts (id) values ((select id from ( values (1) ) seed (id)));",
+        before = "insert into accounts (id) values ((select id from (\nvalues (1)\n) seed (id)));",
         after = "insert into accounts (id) values ((select id from (values (1)) as seed (id)));"
     )]
     NestedInsertTuple,
@@ -1199,7 +1199,7 @@ mod tests {
         use super::ValuesStrategy;
 
         let sql = "with api (a, b, c) as (values\n    ('short', 'c1', '/a'),\n    ('a much longer name', 'c2', '/a/longer/path'))\nselect * from api;";
-        let expected = "with\napi (a, b, c) as (\n    values\n    ('short',              'c1', '/a'            ),\n    ('a much longer name', 'c2', '/a/longer/path')\n)\nselect *\nfrom api;";
+        let expected = "with\napi (a, b, c) as (\n    values\n    ('short',              'c1', '/a'            ),\n    ('a much longer name', 'c2', '/a/longer/path')\n)\nselect * from api;";
         let findings = crate::sql::check(sql);
         assert!(
             findings.iter().any(|finding| finding.code.as_deref() == Some(ValuesStrategy::MultipleDerivedRows.code())),
@@ -1213,7 +1213,7 @@ mod tests {
     #[test]
     fn aligns_compact_multi_row_cte_values() {
         let sql = "with v (a, b) as (values (1, 'x'), (22, 'y')) select * from v;";
-        let expected = "with\nv (a, b) as (\n    values\n    (1,  'x'),\n    (22, 'y')\n)\nselect *\nfrom v;";
+        let expected = "with\nv (a, b) as (\n    values\n    (1,  'x'),\n    (22, 'y')\n)\nselect * from v;";
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn keeps_single_row_cte_values_inline() {
         let sql = "with c (x) as (values (1)) select * from c;";
-        let expected = "with\nc (x) as (values (1))\nselect *\nfrom c;";
+        let expected = "with\nc (x) as (values (1))\nselect * from c;";
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -1298,7 +1298,7 @@ mod tests {
     #[test]
     fn aligns_multi_row_cte_values_inside_a_derived_subquery() {
         let sql = "select * from (with c (a, b) as (values (1, 'x'), (22, 'y')) select * from c) as seed;";
-        let expected = "select *\nfrom (\n    with\n    c (a, b) as (\n        values\n        (1,  'x'),\n        (22, 'y')\n    )\n    select *\n    from c\n) as seed;";
+        let expected = "select *\nfrom (\n    with\n    c (a, b) as (\n        values\n        (1,  'x'),\n        (22, 'y')\n    )\n    select * from c\n) as seed;";
         assert_eq!(format(sql), expected);
         assert_eq!(format(expected), expected);
         assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));

@@ -168,6 +168,39 @@ fn check_block(statement_start: usize, statement_text: &str, block: oh_my_lint_l
     check_clauses(statement_start, statement_text, block.start, block.end, found);
 }
 
+fn is_with_root(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.get(..4).filter(|prefix| prefix.eq_ignore_ascii_case("with")).map(|_| &trimmed[4..]) else {
+        return false;
+    };
+    rest.chars().next().is_none_or(|character| !(character.is_alphanumeric() || character == '_' || character == '$'))
+}
+
+/// 当前块是否只是 WITH 主查询集合运算的第一个分支；此时主查询整体仍是非简单查询。
+fn followed_by_set_operator(statement_text: &str, end: usize) -> bool {
+    let Some(rest) = statement_text.get(end..) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    for token in crate::sql::lexer::tokens(rest) {
+        match token.kind {
+            crate::sql::lexer::Kind::Punct if token.text == "(" => depth += 1,
+            crate::sql::lexer::Kind::Punct if token.text == ")" => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            crate::sql::lexer::Kind::Word if depth == 0 => {
+                return token.text.eq_ignore_ascii_case("union") || token.text.eq_ignore_ascii_case("intersect") || token.text.eq_ignore_ascii_case("except");
+            }
+            crate::sql::lexer::Kind::Whitespace | crate::sql::lexer::Kind::Comment => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// 子句级检查：断行期望、元素内的布尔组与 `case`、`from` 的 join 版式。
 pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: usize, end: usize, found: &mut Vec<Violation>) {
     let text = &statement_text[base..end];
@@ -182,8 +215,13 @@ pub(super) fn check_clauses(statement_start: usize, statement_text: &str, base: 
                 .iter()
                 .any(|element| crate::sql::decision::is_derived(&element.text))
     });
+    let main_query = if is_with_root(text) && !followed_by_set_operator(statement_text, end) {
+        &text[clauses[0].keyword_start..]
+    } else {
+        text
+    };
     let simple = !derived_source
-        && crate::sql::decision::is_simple(text)
+        && crate::sql::decision::is_simple(main_query)
         && clauses.iter().all(|clause| {
             let body = text[clause.body_start..clause.body_end].trim_end();
             !body.contains('\n') && !body.contains('\r')

@@ -232,8 +232,7 @@ fn condition_block_before_set_op_has_no_blank_line() {
                     \u{20}   union all\n\
                     \u{20}   select 2\n\
                     )\n\
-                    select *\n\
-                    from t;";
+                    select * from t;";
     assert_eq!(crate::sql::format(sql).expect("format"), expected);
     assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
     let blank = expected.replace(")\n    union all", ")\n\n    union all");
@@ -536,7 +535,7 @@ fn mixed_file_keeps_unparseable_statement() {
 #[test]
 fn separates_cte_definitions() {
     let sql = "with\na as (select 1), b as (select 2)\nselect *\nfrom a;";
-    let expected = "with\na as (select 1),\nb as (select 2)\nselect *\nfrom a;";
+    let expected = "with\na as (select 1),\nb as (select 2)\nselect * from a;";
     assert!(!crate::sql::check(sql).is_empty());
     assert_eq!(crate::sql::format(sql).expect("format"), expected);
     assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -545,7 +544,7 @@ fn separates_cte_definitions() {
 #[test]
 fn inlines_single_simple_cte() {
     let sql = "with\nx as (select a from t)\nselect * from x";
-    let expected = "with x as (select a from t)\nselect *\nfrom x;";
+    let expected = "with x as (select a from t)\nselect * from x;";
     assert!(!crate::sql::check(sql).is_empty());
     assert_eq!(crate::sql::format(sql).expect("format"), expected);
     assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
@@ -554,12 +553,33 @@ fn inlines_single_simple_cte() {
 #[test]
 fn keeps_multiple_or_complex_cte_broken() {
     let sql = "with\na as (select 1), b as (select 2)\nselect * from a";
-    let expected = "with\na as (select 1),\nb as (select 2)\nselect *\nfrom a;";
+    let expected = "with\na as (select 1),\nb as (select 2)\nselect * from a;";
     assert_eq!(crate::sql::format(sql).expect("format"), expected);
 
     let sql = "with x as (select a from t where a = 1 and b = 2) select * from x";
-    let expected = "with\nx as (\n    select a\n    from t\n    where a = 1 and b = 2\n)\nselect *\nfrom x;";
+    let expected = "with\nx as (\n    select a\n    from t\n    where a = 1 and b = 2\n)\nselect * from x;";
     assert_eq!(crate::sql::format(sql).expect("format"), expected);
+}
+
+#[test]
+fn inlines_simple_dml_cte_bodies() {
+    for body in ["delete from a returning *", "update a set b = 5 returning *", "insert into a values (5) returning *"] {
+        let sql = format!("with\ntbl as (\n    {body}\n)\nselect *\nfrom tbl;");
+        let expected = format!("with tbl as ({body})\nselect * from tbl;");
+        assert!(!crate::sql::check(&sql).is_empty());
+        assert_eq!(crate::sql::format(&sql).expect("format"), expected);
+        assert!(crate::sql::check(&expected).is_empty(), "{:?}", crate::sql::check(&expected));
+        assert_eq!(crate::sql::format(&expected).expect("reformat"), expected);
+    }
+}
+
+#[test]
+fn keeps_complex_main_query_broken_after_cte() {
+    let sql = "with x as (select 1) select a, b, c, d from x";
+    let expected = "with x as (select 1)\nselect\n    a,\n    b,\n    c,\n    d\nfrom x;";
+    assert_eq!(crate::sql::format(sql).expect("format"), expected);
+    assert!(crate::sql::check(expected).is_empty(), "{:?}", crate::sql::check(expected));
+    assert_eq!(crate::sql::format(expected).expect("reformat"), expected);
 }
 
 #[test]
@@ -608,6 +628,64 @@ fn unsupported_layout_still_normalizes_tokens() {
     assert_eq!(fixed, "alter foreign table t add column c int;");
     assert!(crate::sql::check(&fixed).is_empty());
     assert_eq!(crate::sql::format(&fixed).expect("format"), fixed);
+}
+
+#[test]
+fn conservative_skips_unsupported_layout() {
+    let sql = "ALTER FOREIGN TABLE t ADD COLUMN c INT;";
+    let formatted = crate::sql::format_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).expect("format conservative");
+    assert_eq!(formatted, sql);
+    assert!(
+        crate::sql::check_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).is_empty(),
+        "conservative check should skip unsupported layout"
+    );
+    let best_effort = crate::sql::format_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::BestEffort).expect("format best effort");
+    assert_eq!(best_effort, "alter foreign table t add column c int;");
+    assert!(!crate::sql::check_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::BestEffort).is_empty());
+}
+
+#[test]
+fn conservative_skips_other_statements() {
+    let sql = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DO NOTHING;";
+    let formatted = crate::sql::format_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).expect("format conservative");
+    assert_eq!(formatted, sql);
+    assert!(crate::sql::check_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).is_empty());
+}
+
+#[test]
+fn conservative_formats_query_layout() {
+    let sql = "SELECT A FROM T WHERE X=1;";
+    let expected = "select a from t where x = 1;";
+    let formatted = crate::sql::format_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).expect("format query");
+    assert_eq!(formatted, expected);
+    assert!(
+        crate::sql::check_with_mode(&formatted, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).is_empty(),
+        "{formatted}"
+    );
+    assert_eq!(
+        crate::sql::format_with_mode(&formatted, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).expect("reformat query"),
+        formatted
+    );
+}
+
+#[test]
+fn conservative_formats_insert_values() {
+    let sql = "INSERT INTO t (a) VALUES (1);";
+    let formatted = crate::sql::format_with_mode(sql, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).expect("format insert");
+    assert_eq!(formatted, "insert into t (a) values (1);");
+    assert!(
+        crate::sql::check_with_mode(&formatted, crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative).is_empty(),
+        "{formatted}"
+    );
+}
+
+#[test]
+fn conservative_rule_skips_unsupported_fix() {
+    use oh_my_lint_lib_core::model::Rule;
+
+    let sql = "ALTER FOREIGN TABLE t ADD COLUMN c INT;";
+    let rule = crate::sql::SqlRule::with_mode(crate::sql::Dialect::Postgres, crate::sql::FormatMode::Conservative);
+    assert!(rule.fix(&block(sql)).is_none());
 }
 
 #[test]
@@ -872,11 +950,14 @@ fn token_rule_does_not_label_invalid_sql() {
 fn correctly_broken_conflict_clause_is_not_attributed_to_a_transient_edit() {
     use oh_my_lint_lib_core::model::Rule;
 
-    let sql = "insert into t (id, value)\nvalues\n(1, 2),\n(3, 4)\non conflict (id) do update set value = excluded.value;";
+    let sql = "insert into t (id, value)\nvalues\n(1, 2),\n(3, 4)\non conflict (id) do update set value = excluded.value, id = excluded.id;";
     let rule = crate::sql::SqlRule::default();
     let fix = rule.fix(&block(sql)).expect("split conflict assignments");
     assert_eq!(fix.codes, ["layout-on-conflict-update-set"]);
-    assert_eq!(fix.edits[0].replacement, sql.replace("set value", "set\n    value"));
+    assert_eq!(
+        fix.edits[0].replacement,
+        sql.replace("set value = excluded.value, id = excluded.id", "set\n    value = excluded.value,\n    id = excluded.id",)
+    );
     let findings = crate::sql::check(sql);
     let set = sql.find("set value").expect("conflict SET");
     assert_eq!(findings.len(), 1, "{findings:?}");

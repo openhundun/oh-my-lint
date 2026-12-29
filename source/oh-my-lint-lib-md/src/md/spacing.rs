@@ -375,7 +375,7 @@ fn raw_tag_change(raw: &str) -> RawTagChange {
     RawTagChange::Open
 }
 
-pub(crate) fn insertions(text: &str) -> Result<Vec<Insertion>> {
+pub(crate) fn parser_options() -> Options {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -383,7 +383,11 @@ pub(crate) fn insertions(text: &str) -> Result<Vec<Insertion>> {
     options.insert(Options::ENABLE_FOOTNOTES);
     options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     options.insert(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
-    let parser = Parser::new_ext(text, options).into_offset_iter();
+    options
+}
+
+pub(crate) fn insertions(text: &str) -> Result<Vec<Insertion>> {
+    let parser = Parser::new_ext(text, parser_options()).into_offset_iter();
     let mut walker = Walker::new(text);
     for (event, range) in parser {
         walker.event(event, range)?;
@@ -391,26 +395,4 @@ pub(crate) fn insertions(text: &str) -> Result<Vec<Insertion>> {
     walker.insertions.sort_by_key(|insertion| (insertion.offset, insertion.code));
     walker.insertions.dedup_by_key(|insertion| insertion.offset);
     Ok(walker.insertions)
-}
-
-pub(crate) fn apply(text: &str, insertions: &[Insertion]) -> Result<String> {
-    let mut output = String::with_capacity(text.len() + insertions.len());
-    let mut cursor = 0;
-    for insertion in insertions {
-        let offset = insertion.offset;
-        if offset > text.len() {
-            return Err(Error::Unsupported(format!("insertion offset out of range: {offset}")));
-        }
-        if !text.is_char_boundary(offset) {
-            return Err(Error::Unsupported(format!("insertion offset is not a character boundary: {offset}")));
-        }
-        if offset < cursor {
-            return Err(Error::Unsupported(format!("insertion offsets are not sorted: {offset}")));
-        }
-        output.push_str(&text[cursor..offset]);
-        output.push(' ');
-        cursor = offset;
-    }
-    output.push_str(&text[cursor..]);
-    Ok(output)
 }

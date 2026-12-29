@@ -232,6 +232,16 @@ pub(crate) enum TokenRule {
         after = "select a from t where (x between 1 and 2);"
     )]
     ConditionParentheses,
+    #[rule(
+        code = "trim-parenthesis-padding",
+        description = "Remove horizontal padding inside parentheses",
+        trigger = "An opening parenthesis is followed, or a closing parenthesis is preceded, by horizontal whitespace on the same line.",
+        layout = "Remove whitespace after ( and before ), keeping line breaks and quoted content unchanged.",
+        rationale = "Spaces inside parentheses add noise without separating tokens; line breaks keep multi-line layouts intact.",
+        before = "select count( * ) from t;",
+        after = "select count(*) from t;"
+    )]
+    ParenthesisPadding,
 }
 
 /// A token normalization issue in the original text.
@@ -432,6 +442,7 @@ fn edits(sql: &str, tokens: &[Token]) -> Vec<Edit> {
     lowercase_edits(tokens, sql, &mut edits);
     symbol_edits(tokens, sql, &mut edits);
     spacing_edits(tokens, sql, &mut edits);
+    parenthesis_padding_edits(tokens, sql, &mut edits);
     keyword_edits(tokens, sql, &mut edits);
     default_form_edits(tokens, sql, &mut edits);
     if crate::sql::lexer::current_dialect() == crate::sql::parse::Dialect::Postgres {
@@ -635,6 +646,52 @@ fn spacing_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
                     continue;
                 }
                 binary_gap(tokens, index, sql, edits);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 括号内侧只移除同一行上的水平空白，换行与注释边界保持原样。
+fn parenthesis_padding_edits(tokens: &[Token], sql: &str, edits: &mut Vec<Edit>) {
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != Kind::Punct {
+            continue;
+        }
+        match token.text {
+            "(" => {
+                let Some(next) = next_non_ws(tokens, index) else {
+                    continue;
+                };
+                if tokens[next].kind == Kind::Comment {
+                    continue;
+                }
+                push_gap(
+                    edits,
+                    sql,
+                    token_end(token),
+                    tokens[next].start,
+                    "",
+                    TokenRule::ParenthesisPadding,
+                    "remove horizontal spaces inside parentheses",
+                );
+            }
+            ")" => {
+                let Some(previous) = previous_non_ws(tokens, index) else {
+                    continue;
+                };
+                if tokens[previous].kind == Kind::Comment || punct(&tokens[previous], "(") {
+                    continue;
+                }
+                push_gap(
+                    edits,
+                    sql,
+                    token_end(&tokens[previous]),
+                    token.start,
+                    "",
+                    TokenRule::ParenthesisPadding,
+                    "remove horizontal spaces inside parentheses",
+                );
             }
             _ => {}
         }
@@ -2794,6 +2851,23 @@ mod tests {
     }
 
     #[test]
+    fn trims_parenthesis_padding() {
+        assert_fixed("select count( * ) from t;", "select count(*) from t;");
+        assert_fixed("select ( 1 + 2 ) from t;", "select (1 + 2) from t;");
+        assert_fixed("select f( ) from t;", "select f() from t;");
+        assert_fixed("select a from t where a in( 1, 2 );", "select a from t where a in (1, 2);");
+        let multiline = "select (\n    1 + 2\n) from t;";
+        assert_eq!(normalized(multiline), multiline);
+        assert_eq!(normalized("select '( x )' from t"), "select '( x )' from t");
+        assert_eq!(normalized("select \"( x )\" from t"), "select \"( x )\" from t");
+        assert!(
+            traced("select count( * ) from t;", "select count(*) from t;")
+                .iter()
+                .any(|&(code, _)| code == TokenRule::ParenthesisPadding.code())
+        );
+    }
+
+    #[test]
     fn removes_outer_and_asc() {
         assert_fixed(
             "select a from t left outer join u on t.id = u.id order by a asc",
@@ -2996,6 +3070,8 @@ mod tests {
 
     #[test]
     fn spaces_keyword_parentheses_and_hugs_calls() {
+        assert_fixed("select count ( * ) from t;", "select count(*) from t;");
+        assert_fixed("select a from t where a in( 1, 2, 3 );", "select a from t where a in (1, 2, 3);");
         assert_fixed("select a from t where a in(1, 2, 3)", "select a from t where a in (1, 2, 3)");
         assert_fixed(
             "create table t (a int check(a > 0), unique(a), b varchar (10))",

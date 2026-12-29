@@ -1,5 +1,6 @@
 //! Layout for INSERT conflict clauses and their update actions.
 
+use crate::sql::decision;
 use crate::sql::lexer::{self, Kind, Token};
 use crate::sql::parse::Dialect;
 use crate::sql::rules::Changes;
@@ -23,10 +24,10 @@ pub(crate) enum OnConflictRule {
         code = "layout-on-conflict-update-set",
         description = "Lay out ON CONFLICT update assignments",
         trigger = "An ON CONFLICT clause has a DO UPDATE SET action.",
-        layout = "Keep SET beside DO UPDATE, indent each assignment by four spaces, and return WHERE or RETURNING to the statement indentation.",
-        rationale = "Give each update assignment a line without obscuring the start of the action.",
-        before = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set balance = excluded.balance;",
-        after = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set\n    balance = excluded.balance;"
+        layout = "Keep SET beside DO UPDATE. Keep a single simple assignment beside SET; otherwise indent each assignment by four spaces. Return WHERE or RETURNING to the statement indentation.",
+        rationale = "A single simple assignment stays inline like a simple UPDATE, while multiple or complex assignments need separate lines without obscuring the start of the action.",
+        before = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set\n    balance = excluded.balance;",
+        after = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set balance = excluded.balance;"
     )]
     UpdateSet,
 }
@@ -158,16 +159,20 @@ impl OnConflictRule {
         if text[update_end..set_start] != *" " {
             edits.push((update_end, set_start, " ".to_owned()));
         }
-        let indent = format!("{base_indent}    ");
-        let body = assignments
-            .iter()
-            .map(|assignment| format!("{indent}{}", super::collapse(&assignment.text)))
-            .collect::<Vec<_>>()
-            .join(",\n");
         let suffix = text.get(body_end..).map(str::trim_start).unwrap_or_default().to_ascii_lowercase();
         let first = suffix.split_whitespace().next().unwrap_or_default();
         let separator = if matches!(first, "where" | "returning") { format!("\n{base_indent}") } else { String::new() };
-        let replacement = format!("\n{body}{separator}");
+        let replacement = if assignments.len() == 1 && !decision::is_complex(&assignments[0].text, "select") {
+            format!(" {}{separator}", super::collapse(&assignments[0].text))
+        } else {
+            let indent = format!("{base_indent}    ");
+            let body = assignments
+                .iter()
+                .map(|assignment| format!("{indent}{}", super::collapse(&assignment.text)))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!("\n{body}{separator}")
+        };
         if text[set_end..body_end] != replacement {
             edits.push((set_end, body_end, replacement));
         }
@@ -243,7 +248,7 @@ mod tests {
         use super::{Changes, Dialect, OnConflictRule};
 
         let source = "insert into accounts (id, balance) values (1, 10) on conflict (id) do update\nset balance = excluded.balance;";
-        let expected = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set\n    balance = excluded.balance;";
+        let expected = "insert into accounts (id, balance) values (1, 10)\non conflict (id) do update set balance = excluded.balance;";
         let mut changes = Changes::new(true);
         assert_eq!(OnConflictRule::format_traced(source, Dialect::Postgres, &mut changes), expected);
         let records = changes.into_entries().map(|change| (&source[change.span.start..change.span.end], change.doc.code)).collect::<Vec<_>>();
@@ -267,14 +272,27 @@ mod tests {
     #[test]
     fn joins_do_update_set_when_split() {
         let sql = "insert into t (a, b) values (1, 2)\non conflict (a) do update\nset\n  b = excluded.b;";
-        let expected = "insert into t (a, b) values (1, 2)\non conflict (a) do update set\n    b = excluded.b;";
+        let expected = "insert into t (a, b) values (1, 2)\non conflict (a) do update set b = excluded.b;";
         assert_eq!(format(sql), expected);
     }
 
     #[test]
     fn keeps_where_after_do_update_assignments() {
         let sql = "insert into t (a, b) values (1, 2) on conflict (a) do update set b = excluded.b where t.a = 1;";
-        let expected = "insert into t (a, b) values (1, 2)\non conflict (a) do update set\n    b = excluded.b\nwhere t.a = 1;";
+        let expected = "insert into t (a, b) values (1, 2)\non conflict (a) do update set b = excluded.b\nwhere t.a = 1;";
         assert_eq!(format(sql), expected);
+    }
+
+    #[test]
+    fn inlines_single_simple_expression_do_update_assignment() {
+        let sql = "insert into t (a, b) values (1, 2)\non conflict (a) do update set b = excluded.b || 'x' where t.a = 1;";
+        let expected = "insert into t (a, b) values (1, 2)\non conflict (a) do update set b = excluded.b || 'x'\nwhere t.a = 1;";
+        assert_eq!(format(sql), expected);
+    }
+
+    #[test]
+    fn keeps_single_complex_do_update_assignment_on_its_own_line() {
+        let sql = "insert into t (a, b) values (1, 2)\non conflict (a) do update set\n    (b) = (select b from other where other.a = 1);";
+        assert_eq!(format(sql), sql);
     }
 }

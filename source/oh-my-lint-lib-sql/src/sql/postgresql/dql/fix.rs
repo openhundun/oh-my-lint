@@ -15,6 +15,7 @@ use super::group::ConditionGroupStrategy;
 use super::rollup::RollupStrategy;
 use super::set_op::SetEdit;
 use super::subquery::SubqueryStrategy;
+use super::util::collapse_whitespace;
 use super::with::WithEdit;
 
 /// 把一段 SQL 修成房规版式；测试用 Postgres 快捷入口。
@@ -153,7 +154,8 @@ fn render_list(text: &str, violation: &Violation, elements: &[Element], expected
     match expected {
         Mode::Inline => {
             let suffix = if has_next { " " } else { "" };
-            format!(" {}{suffix}", elements.iter().map(|element| element.text.as_str()).collect::<Vec<_>>().join(", "))
+            let joined = elements.iter().map(|element| collapse_whitespace(&element.text)).collect::<Vec<_>>().join(", ");
+            format!(" {joined}{suffix}")
         }
         Mode::Break => {
             let padding = violation.indent + 4;
@@ -332,7 +334,7 @@ mod tests {
     fn lays_out_with_frame() {
         let sql = "with x as (select a from t) select a from x";
         let fixed = crate::sql::fix::format(sql).expect("format");
-        assert!(fixed.contains("with x as (select a from t)\nselect a\nfrom x"), "{fixed}");
+        assert!(fixed.contains("with x as (select a from t)\nselect a from x"), "{fixed}");
         assert!(check_complete(&fixed), "{fixed}");
         assert_eq!(crate::sql::fix::format(&fixed).expect("second"), fixed);
     }
@@ -343,18 +345,19 @@ mod tests {
         use oh_my_lint_lib_core::span::Span;
 
         let sql = "select '前置';\n\nwith\nrecursive x (n) as\n   (\n       select 1\n       union all\n       select n + 1 from x where n < 2\n   )\nselect *\nfrom x;";
-        let expected = "select '前置';\n\nwith\nrecursive x (n) as (\n    select 1\n    union all\n    select n + 1 from x where n < 2\n)\nselect *\nfrom x;";
+        let expected = "select '前置';\n\nwith\nrecursive x (n) as (\n    select 1\n    union all\n    select n + 1 from x where n < 2\n)\nselect * from x;";
         let block = Block { span: Span::new(0, sql.len()), text: sql.to_owned(), language: Language::Sql };
         let open = sql.find("(\n       select").expect("displaced CTE opener");
 
         let rule = crate::sql::SqlRule::default();
         let findings = rule.check(&block);
-        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings.len(), 2, "{findings:?}");
         assert_eq!(findings[0].code.as_deref(), Some("align-subquery-body"));
         assert_eq!(findings[0].span, Span::new(open, open + 1));
+        assert_eq!(findings[1].code.as_deref(), Some("inline-simple-query"));
 
         let fix = rule.fix(&block).expect("fix the CTE frame");
-        assert_eq!(fix.codes, ["align-subquery-body"]);
+        assert_eq!(fix.codes, ["align-subquery-body", "inline-simple-query"]);
         assert_eq!(fix.edits[0].replacement, expected);
         assert!(crate::sql::check(expected).is_empty());
         assert_eq!(crate::sql::format(expected).expect("second fix"), expected);
@@ -363,7 +366,7 @@ mod tests {
     #[test]
     fn aligns_cte_around_derived_values_and_preserves_literal_newlines() {
         let sql = "with\nrecursive x (n) as\n   (\n       select n from (\n           values\n           (1 ),\n           (20)\n       ) v (n)\n       union all\n       select n + 1 from x where n < 2 and 'a\nb' = 'a\nb'\n   )\nselect *\nfrom x;";
-        let expected = "with\nrecursive x (n) as (\n    select n\n    from (\n        values\n        (1 ),\n        (20)\n    ) as v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect *\nfrom x;";
+        let expected = "with\nrecursive x (n) as (\n    select n\n    from (\n        values\n        (1 ),\n        (20)\n    ) as v (n)\n    union all\n    select n + 1\n    from x\n    where n < 2 and 'a\nb' = 'a\nb'\n)\nselect * from x;";
         let fixed = crate::sql::format(sql).expect("align CTE and format its branches");
         assert_eq!(fixed, expected);
         assert!(crate::sql::check(&fixed).is_empty());
@@ -394,6 +397,41 @@ mod tests {
         assert_eq!(fixed, expected);
         assert!(crate::sql::check(&fixed).is_empty(), "{fixed}");
         assert_eq!(crate::sql::format(&fixed).expect("second"), fixed);
+    }
+
+    #[test]
+    fn keeps_array_literals_on_one_line_and_collapses_old_breaks() {
+        let sql = "select array[['meeting', 'lunch'], ['training', 'presentation']];";
+        let findings = crate::sql::check(sql);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(crate::sql::format(sql).expect("format array"), sql);
+
+        let broken = "select\n    array[['meeting',\n    'lunch'],\n    ['training',\n    'presentation']];";
+        assert_eq!(crate::sql::format(broken).expect("reformat broken array"), sql);
+        assert_eq!(crate::sql::format(sql).expect("second"), sql);
+
+        let literal = "select array['a\nb', 'c'];";
+        let broken_literal = "select\n    array['a\nb',\n    'c'];";
+        assert_eq!(crate::sql::format(broken_literal).expect("preserve string newline"), literal);
+    }
+
+    #[test]
+    fn keeps_array_concatenation_on_one_line() {
+        let sql = "select array[1, 2] || array[3, 4];";
+        let findings = crate::sql::check(sql);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(crate::sql::format(sql).expect("format array concat"), sql);
+    }
+
+    #[test]
+    fn keeps_array_literals_in_insert_values() {
+        let sql = "insert into sal_emp values ('Bill', array[10000, 10000, 10000, 10000], array[['meeting', 'lunch'], ['training', 'presentation']]);";
+        let findings = crate::sql::check(sql);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(crate::sql::format(sql).expect("format insert array"), sql);
+
+        let broken = "insert into sal_emp values ('Bill', array[10000, 10000, 10000, 10000], array[['meeting', 'lunch'],\n    ['training', 'presentation']]);";
+        assert_eq!(crate::sql::format(broken).expect("reformat insert array"), sql);
     }
 
     #[test]

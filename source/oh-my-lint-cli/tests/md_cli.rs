@@ -40,6 +40,8 @@ impl Drop for TempDir {
 const MIXED: &str = "使用`oh-my-lint`格式化SQL文件;\n";
 const FIXED: &str = "使用 `oh-my-lint` 格式化 SQL 文件;\n";
 const CLEAN: &str = "使用 `oh-my-lint` 格式化 SQL 文件;\n";
+const FENCE_MIXED: &str = "```javascript title=\"a\"\nconst value = 1;\n```\n\n~~~python {.numberLines}\nprint(1)\n~~~\n";
+const FENCE_FIXED: &str = "```js title=\"a\"\nconst value = 1;\n```\n\n~~~py {.numberLines}\nprint(1)\n~~~\n";
 #[test]
 fn check_stdin_reports_markdown_spacing_findings() {
     let output = run(&["check", "--stdin", "--lang", "md", "--json"], Some(MIXED.as_bytes()));
@@ -119,6 +121,90 @@ fn fmt_stdin_formats_markdown_text() {
     assert_eq!(by_name.stdout, FIXED.as_bytes(), "{by_name:?}");
     assert!(by_name.stderr.is_empty(), "{by_name:?}");
 }
+#[test]
+fn check_stdin_reports_markdown_fence_language_findings() {
+    let output = run(&["check", "--stdin", "--lang", "md", "--json"], Some(FENCE_MIXED.as_bytes()));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).expect("check JSON");
+    assert_eq!(body["summary"], serde_json::json!({"files": 1, "blocks": 1, "findings": 2}), "{body}");
+    let findings = body["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 2, "{body}");
+    let details: Vec<(u64, u64, &str, &str)> = findings
+        .iter()
+        .map(|finding| {
+            (
+                finding["line"].as_u64().expect("line"),
+                finding["column"].as_u64().expect("column"),
+                finding["code"].as_str().expect("code"),
+                finding["message"].as_str().expect("message"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        details,
+        vec![
+            (1, 4, "md-code-fence-lang", "use short alias for fenced code block language"),
+            (5, 4, "md-code-fence-lang", "use short alias for fenced code block language"),
+        ],
+        "{body}"
+    );
+    for finding in findings {
+        assert_eq!(finding["file"], "stdin.md", "{body}");
+        assert_eq!(finding["rule"], "md-code-fence", "{body}");
+        assert_eq!(finding["severity"], "warning", "{body}");
+        assert_eq!(finding["fixable"], true, "{body}");
+    }
+}
+
+#[test]
+fn fix_stdin_rewrites_markdown_fence_languages_and_is_idempotent() {
+    let output = run(&["fix", "--stdin", "--lang", "md"], Some(FENCE_MIXED.as_bytes()));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, FENCE_FIXED.as_bytes(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("applied_codes=[\"md-code-fence-lang\"]"), "{stderr}");
+    let clean = run(&["fix", "--stdin", "--lang", "md"], Some(FENCE_FIXED.as_bytes()));
+    assert_eq!(clean.status.code(), Some(0), "{clean:?}");
+    assert_eq!(clean.stdout, FENCE_FIXED.as_bytes(), "{clean:?}");
+    assert!(clean.stderr.is_empty(), "{clean:?}");
+    let json = run(&["fix", "--stdin", "--lang", "md", "--json"], Some(FENCE_MIXED.as_bytes()));
+    assert_eq!(json.status.code(), Some(1), "{json:?}");
+    assert!(json.stderr.is_empty(), "{json:?}");
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).expect("fix JSON");
+    let outcomes = body.as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 1, "{body}");
+    assert_eq!(outcomes[0]["fixed_text"], FENCE_FIXED, "{body}");
+    assert_eq!(outcomes[0]["applied"], serde_json::json!(["md-code-fence"]), "{body}");
+    assert_eq!(outcomes[0]["applied_codes"], serde_json::json!(["md-code-fence-lang"]), "{body}");
+    assert_eq!(outcomes[0]["remaining"], serde_json::json!([]), "{body}");
+}
+
+#[test]
+fn fmt_stdin_rewrites_markdown_fence_languages() {
+    let output = run(&["fmt", "--stdin", "--lang", "md"], Some(FENCE_MIXED.as_bytes()));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, FENCE_FIXED.as_bytes(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let by_name = run(&["fmt", "--stdin", "--stdin-filename", "guide.md"], Some(FENCE_MIXED.as_bytes()));
+    assert_eq!(by_name.status.code(), Some(0), "{by_name:?}");
+    assert_eq!(by_name.stdout, FENCE_FIXED.as_bytes(), "{by_name:?}");
+    assert!(by_name.stderr.is_empty(), "{by_name:?}");
+}
+
+#[test]
+fn fix_applies_markdown_fence_ranges_without_touching_outside() {
+    let source = "```javascript\nx\n```\n\n```python\ny\n```\n";
+    let first = run(&["fix", "--stdin", "--lang", "md", "--range", "1:1-4:1"], Some(source.as_bytes()));
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(first.stdout, "```js\nx\n```\n\n```python\ny\n```\n".as_bytes(), "{first:?}");
+    assert!(String::from_utf8_lossy(&first.stderr).contains("applied_codes=[\"md-code-fence-lang\"]"), "{first:?}");
+    let second = run(&["fix", "--stdin", "--lang", "md", "--range", "5:1-6:1"], Some(source.as_bytes()));
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert_eq!(second.stdout, "```javascript\nx\n```\n\n```py\ny\n```\n".as_bytes(), "{second:?}");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("applied_codes=[\"md-code-fence-lang\"]"), "{second:?}");
+}
+
 #[test]
 fn stdin_filename_infers_markdown_and_rejects_unknown_extensions() {
     let checked = run(&["check", "--stdin", "--stdin-filename", "guide.md", "--json"], Some(MIXED.as_bytes()));
@@ -265,4 +351,24 @@ fn rules_and_explain_show_markdown_metadata() {
         assert!(stdout.contains("Applies to:") && stdout.contains("Rationale:"), "{stdout}");
         assert!(stdout.contains("Before:") && stdout.contains("After:"), "{stdout}");
     }
+    let code_fence: Vec<_> = families.iter().filter(|family| family["id"] == "md-code-fence").collect();
+    assert_eq!(code_fence.len(), 1, "{body}");
+    assert_eq!(code_fence[0]["description"], "Markdown fenced code block language rules", "{body}");
+    let fence_docs = code_fence[0]["codes"].as_array().expect("codes");
+    assert_eq!(fence_docs.len(), 1, "{body}");
+    assert_eq!(fence_docs[0]["code"], "md-code-fence-lang", "{body}");
+    assert!(fence_docs.iter().all(|doc| doc["description"].as_str().is_some_and(|description| !description.is_empty())), "{body}");
+    let fence_family = run(&["explain", "md-code-fence"], None);
+    assert_eq!(fence_family.status.code(), Some(0), "{fence_family:?}");
+    assert!(fence_family.stderr.is_empty(), "{fence_family:?}");
+    let stdout = String::from_utf8_lossy(&fence_family.stdout);
+    assert!(stdout.contains("md-code-fence"), "{stdout}");
+    assert!(stdout.contains("Markdown fenced code block language rules"), "{stdout}");
+    let fence_doc = run(&["explain", "md-code-fence-lang"], None);
+    assert_eq!(fence_doc.status.code(), Some(0), "{fence_doc:?}");
+    assert!(fence_doc.stderr.is_empty(), "{fence_doc:?}");
+    let stdout = String::from_utf8_lossy(&fence_doc.stdout);
+    assert!(stdout.contains("md-code-fence-lang"), "{stdout}");
+    assert!(stdout.contains("Applies to:") && stdout.contains("Rationale:"), "{stdout}");
+    assert!(stdout.contains("Before:") && stdout.contains("After:"), "{stdout}");
 }

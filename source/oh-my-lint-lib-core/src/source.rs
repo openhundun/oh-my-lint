@@ -96,6 +96,7 @@ fn blocks(text: &str, language: crate::model::Language) -> Vec<crate::model::Blo
         crate::model::Language::Markdown => markdown_blocks(text),
         crate::model::Language::Ts => ts_blocks(text),
         crate::model::Language::Kubectl => kubectl_blocks(text),
+        crate::model::Language::Java => java_blocks(text),
         crate::model::Language::Comments => comments_blocks(text),
     }
 }
@@ -161,6 +162,14 @@ fn ts_blocks(text: &str) -> Vec<crate::model::Block> {
         span: crate::span::Span::new(0, text.len()),
         text: text.to_owned(),
         language: crate::model::Language::Ts,
+    }]
+}
+
+fn java_blocks(text: &str) -> Vec<crate::model::Block> {
+    vec![crate::model::Block {
+        span: crate::span::Span::new(0, text.len()),
+        text: text.to_owned(),
+        language: crate::model::Language::Java,
     }]
 }
 
@@ -254,6 +263,16 @@ mod tests {
         assert_eq!(document.blocks[0].text, text);
         assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
         assert_eq!(document.blocks[0].language, Language::Markdown);
+    }
+
+    #[test]
+    fn loads_java_files_as_one_exact_block() {
+        let text = "class Demo {\r\n    int value = 1;\r\n}\r\n";
+        let document = crate::source::Document::from_text(std::path::PathBuf::from("Demo.java"), text.to_owned(), Language::Java).expect("load");
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(document.blocks[0].text, text);
+        assert_eq!(document.blocks[0].span, crate::span::Span::new(0, text.len()));
+        assert_eq!(document.blocks[0].language, Language::Java);
     }
 
     #[test]

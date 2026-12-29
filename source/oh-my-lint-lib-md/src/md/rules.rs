@@ -7,6 +7,9 @@ pub(crate) const CODE_CJK_LATIN: &str = "md-cjk-latin-spacing";
 pub(crate) const CODE_INLINE_CODE: &str = "md-inline-code-spacing";
 pub(crate) const MESSAGE_CJK_LATIN: &str = "insert a space between CJK and Latin text";
 pub(crate) const MESSAGE_INLINE_CODE: &str = "insert a space around inline code";
+pub(crate) const FENCE_FAMILY_ID: &str = "md-code-fence";
+pub(crate) const CODE_FENCE_LANG: &str = "md-code-fence-lang";
+pub(crate) const MESSAGE_FENCE_LANG: &str = "use short alias for fenced code block language";
 
 /// `rules` 与 `explain` 共享的规则说明;
 pub struct RuleFamily {
@@ -38,8 +41,22 @@ static SPACING_CODES: &[RuleDoc] = &[
     },
 ];
 
-pub(crate) static FAMILIES: &[RuleFamily] = &[RuleFamily {
-    id: FAMILY_ID,
-    description: "Markdown spacing rules for CJK/Latin text and inline code",
-    codes: SPACING_CODES,
+static FENCE_CODES: &[RuleDoc] = &[RuleDoc {
+    code: CODE_FENCE_LANG,
+    description: "Use canonical short aliases for fenced code block languages",
+    applies_to: "Markdown fenced code block info strings",
+    when: "The first language token of a fenced code block info string is markdown, bash, shell, javascript, python, rust, or typescript, matched case-insensitively.",
+    layout: "Replace only the first language token with md, sh, js, py, rs, or ts; keep fence markers, indentation, attributes, and trailing info text byte-identical. Skip empty or attribute-only info strings, indented code blocks, canonical short tokens, and unknown languages.",
+    rationale: "Short aliases are conventional in Markdown fences and keep language annotations concise without disturbing attributes; unknown languages may be parser-specific and are left untouched.",
+    before: "```typescript title=\"demo\"\nconst value = 1;\n```",
+    after: "```ts title=\"demo\"\nconst value = 1;\n```",
 }];
+
+pub(crate) static FAMILIES: &[RuleFamily] = &[
+    RuleFamily {
+        id: FAMILY_ID,
+        description: "Markdown spacing rules for CJK/Latin text and inline code",
+        codes: SPACING_CODES,
+    },
+    RuleFamily { id: FENCE_FAMILY_ID, description: "Markdown fenced code block language rules", codes: FENCE_CODES },
+];

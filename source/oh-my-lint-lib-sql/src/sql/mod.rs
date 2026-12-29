@@ -24,6 +24,16 @@ use rules::{Changes, TokenMap};
 
 use crate::sql::parse::StatementKind;
 
+/// 格式化策略。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FormatMode {
+    /// 只处理有显式策略的语句，其余语句原样保留。
+    Conservative,
+    /// 没有显式策略时仍执行 token 规范化等兜底处理。
+    #[default]
+    BestEffort,
+}
+
 #[oh_my_lint_macro::clause_rules(applies_to = "SQL blocks")]
 enum BlockRule {
     #[rule(
@@ -45,10 +55,16 @@ pub fn check(sql: &str) -> Vec<oh_my_lint_lib_core::model::Finding> {
 
 /// 按指定方言检查；无法解析的语句跳过，不报 finding。
 pub fn check_with(sql: &str, dialect: Dialect) -> Vec<oh_my_lint_lib_core::model::Finding> {
-    crate::sql::lexer::with_dialect(dialect, || check_with_inner(sql, dialect))
+    check_with_mode(sql, dialect, FormatMode::BestEffort)
 }
 
-fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<oh_my_lint_lib_core::model::Finding> {
+/// 按指定方言与格式化策略检查；保守模式跳过没有显式策略的语句。
+pub fn check_with_mode(sql: &str, dialect: Dialect, mode: FormatMode) -> Vec<oh_my_lint_lib_core::model::Finding> {
+    crate::sql::lexer::with_dialect(dialect, || check_with_inner(sql, dialect, mode))
+}
+
+fn check_with_inner(sql: &str, dialect: Dialect, mode: FormatMode) -> Vec<oh_my_lint_lib_core::model::Finding> {
+    let has_meta = crate::psql::has_meta(sql);
     let mut findings = Vec::new();
     let spans = crate::sql::splitter::statements(sql);
     let mut last_kind = None;
@@ -59,7 +75,9 @@ fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<oh_my_lint_lib_core::mod
             continue;
         };
         if crate::sql::lexer::has_comment(statement) {
-            if let Some(rendered) = token_only(statement, dialect) {
+            if mode == FormatMode::BestEffort
+                && let Some(rendered) = token_only(statement, dialect)
+            {
                 findings.extend(
                     token::issues_applied(statement, &rendered)
                         .into_iter()
@@ -68,7 +86,10 @@ fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<oh_my_lint_lib_core::mod
             }
             continue;
         }
-        let Some((rendered, clauses, trace)) = check_statement(statement, kind, dialect) else {
+        let Some((rendered, clauses, trace)) = check_statement(statement, kind, dialect, mode) else {
+            if mode == FormatMode::Conservative {
+                last_kind = None;
+            }
             continue;
         };
         let differs = if kind == StatementKind::CreateIndex {
@@ -81,11 +102,14 @@ fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<oh_my_lint_lib_core::mod
             findings.extend(diff_findings(statement, kind, *span, &rendered, clauses, trace));
         }
     }
-    let mut comments = Changes::new(true);
-    realign::check_comment_blocks(sql, &mut comments);
-    findings.extend(traced_findings(comments, 0));
+    if !has_meta {
+        let mut comments = Changes::new(true);
+        realign::check_comment_blocks(sql, &mut comments);
+        findings.extend(traced_findings(comments, 0));
+    }
     let last_has_comment = spans.last().is_some_and(|span| crate::sql::lexer::has_comment(&sql[span.start..span.end]));
-    if let Some(last) = spans.last()
+    if !has_meta
+        && let Some(last) = spans.last()
         && last_kind.is_some()
         && !last_has_comment
         && !has_terminating_semicolon(sql, last.end)
@@ -96,8 +120,8 @@ fn check_with_inner(sql: &str, dialect: Dialect) -> Vec<oh_my_lint_lib_core::mod
 }
 
 /// 检查与修复共用同一条语句渲染管线；`check` 只比较渲染结果。
-fn check_statement(statement: &str, kind: StatementKind, dialect: Dialect) -> Option<(String, ClauseChanges, Changes)> {
-    let (output, mut clauses, mut trace) = format_statement(statement, kind, dialect, true)?;
+fn check_statement(statement: &str, kind: StatementKind, dialect: Dialect, mode: FormatMode) -> Option<(String, ClauseChanges, Changes)> {
+    let (output, mut clauses, mut trace) = format_statement(statement, kind, dialect, true, mode)?;
     let output = format_values_and_conflict(&output, dialect, kind == StatementKind::Insert, statement, &mut trace);
     confirm_restored_sources(statement, &output, &mut trace);
     let mut whitespace = Changes::new(true);
@@ -195,13 +219,23 @@ pub fn format(sql: &str) -> oh_my_lint_lib_core::error::Result<String> {
 
 /// 按指定方言格式化；无法解析的语句逐字节保留。
 pub fn format_with(sql: &str, dialect: Dialect) -> oh_my_lint_lib_core::error::Result<String> {
-    Ok(crate::sql::lexer::with_dialect(dialect, || format_with_inner(sql, dialect, None)))
+    format_with_mode(sql, dialect, FormatMode::BestEffort)
 }
 
-fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<String>>) -> String {
+/// 按指定方言与格式化策略格式化；保守模式跳过没有显式策略的语句。
+pub fn format_with_mode(sql: &str, dialect: Dialect, mode: FormatMode) -> oh_my_lint_lib_core::error::Result<String> {
+    Ok(crate::sql::lexer::with_dialect(dialect, || format_with_inner(sql, dialect, None, mode)))
+}
+
+fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<String>>, mode: FormatMode) -> String {
     let track = codes.is_some();
+    let has_meta = crate::psql::has_meta(sql);
     let mut trace = Changes::new(track);
-    let source = comments::strip_comments_traced(sql, dialect, &mut trace);
+    let source = if has_meta {
+        strip_comments_preserving_psql(sql, dialect, &mut trace)
+    } else {
+        comments::strip_comments_traced(sql, dialect, &mut trace)
+    };
     let spans = crate::sql::splitter::statements(&source);
     let mut output = source.clone();
     let mut last_processed = false;
@@ -210,7 +244,7 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
         let Ok(kind) = crate::sql::parse::classify_one(statement, dialect) else {
             continue;
         };
-        let Some((replacement, mut clauses, mut statement_trace)) = format_statement(statement, kind, dialect, track) else {
+        let Some((replacement, mut clauses, mut statement_trace)) = format_statement(statement, kind, dialect, track, mode) else {
             continue;
         };
         if track && replacement != statement {
@@ -226,7 +260,8 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
             last_processed = true;
         }
     }
-    if last_processed
+    if !has_meta
+        && last_processed
         && let Some(last) = spans.last()
         && !crate::sql::lexer::has_comment(&source[last.start..last.end])
     {
@@ -236,14 +271,19 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
     }
     let output = format_values_and_conflict(&output, dialect, true, &source, &mut trace);
     confirm_restored_sources(&source, &output, &mut trace);
-    let output = if dialect == Dialect::Mysql {
-        mysql::group_ddl_traced(&output)
+    let output = if has_meta {
+        // Keep psql meta bytes, COPY data, and their line structure untouched.
+        output
     } else {
-        groups::group_ddl_traced(&output, dialect, &mut trace, &source)
+        let output = if dialect == Dialect::Mysql {
+            mysql::group_ddl_traced(&output)
+        } else {
+            groups::group_ddl_traced(&output, dialect, &mut trace, &source)
+        };
+        let output = realign::format_comment_blocks_traced(&output, dialect, &mut trace);
+        let output = comments::trim_trailing_spaces_traced(&output, dialect, &mut trace);
+        comments::collapse_blank_lines_traced(&output, &mut trace)
     };
-    let output = realign::format_comment_blocks_traced(&output, dialect, &mut trace);
-    let output = comments::trim_trailing_spaces_traced(&output, dialect, &mut trace);
-    let output = comments::collapse_blank_lines_traced(&output, &mut trace);
     if let Some(codes) = codes.take()
         && output != sql
     {
@@ -252,6 +292,38 @@ fn format_with_inner(sql: &str, dialect: Dialect, mut codes: Option<&mut Vec<Str
                 codes.push(change.doc.code.to_owned());
             }
         }
+    }
+    output
+}
+
+/// Strip SQL comments only inside `Sql` items so psql meta commands and COPY data keep
+/// their exact bytes.
+fn strip_comments_preserving_psql(sql: &str, dialect: Dialect, trace: &mut Changes) -> String {
+    let document = crate::psql::parse(sql);
+    let mut output = String::with_capacity(sql.len());
+    let mut cursor = 0;
+    for item in &document.items {
+        let span = match item {
+            crate::psql::Item::Sql(span) => *span,
+            crate::psql::Item::Meta(meta) => meta.span,
+            crate::psql::Item::CopyData(span) => *span,
+        };
+        if span.start > cursor {
+            output.push_str(&sql[cursor..span.start]);
+        }
+        match item {
+            crate::psql::Item::Sql(span) => {
+                let mut local = Changes::new(trace.enabled());
+                let stripped = comments::strip_comments_traced(&sql[span.start..span.end], dialect, &mut local);
+                trace.extend(local, span.start);
+                output.push_str(&stripped);
+            }
+            crate::psql::Item::Meta(_) | crate::psql::Item::CopyData(_) => output.push_str(&sql[span.start..span.end]),
+        }
+        cursor = span.end;
+    }
+    if cursor < sql.len() {
+        output.push_str(&sql[cursor..]);
     }
     output
 }
@@ -284,15 +356,38 @@ fn confirm_restored_sources(original: &str, rendered: &str, trace: &mut Changes)
 }
 
 /// 渲染一条语句；`None` 表示跳过该语句、逐字节保留原文。
-fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, track_rules: bool) -> Option<(String, ClauseChanges, Changes)> {
+fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, track_rules: bool, mode: FormatMode) -> Option<(String, ClauseChanges, Changes)> {
     let mut clauses = ClauseChanges::new(track_rules);
     let mut trace = Changes::new(track_rules);
     if lexer::has_comment(statement) {
+        if mode == FormatMode::Conservative {
+            return None;
+        }
         return Some((token_only(statement, dialect).unwrap_or_else(|| statement.to_owned()), clauses, trace));
     }
     let output = match kind {
         StatementKind::Query => {
-            if dialect == Dialect::Mysql {
+            if mode == FormatMode::Conservative {
+                // 保守模式只保留 DQL 引擎的收敛结果；引擎报错时跳过整条语句，不回落 token 规范化。
+                let normalize = |text: &str| {
+                    if dialect == Dialect::Mysql { mysql::normalize(text) } else { crate::sql::token::normalize(text) }
+                };
+                let mut current = normalize(statement);
+                for _ in 0..4 {
+                    let Ok((formatted, pass)) = fix::format_with_changes(&current, dialect, track_rules) else {
+                        return None;
+                    };
+                    let next = normalize(&formatted);
+                    if next != current {
+                        clauses.extend(pass, &current, statement);
+                    }
+                    if next == current {
+                        break;
+                    }
+                    current = next;
+                }
+                current
+            } else if dialect == Dialect::Mysql {
                 mysql::format_query(statement, &mut clauses, track_rules)
             } else {
                 let mut current = crate::sql::token::normalize(statement);
@@ -314,13 +409,28 @@ fn format_statement(statement: &str, kind: StatementKind, dialect: Dialect, trac
             }
         }
         StatementKind::Delete | StatementKind::Explain | StatementKind::Update | StatementKind::CreateTable | StatementKind::CreateIndex | StatementKind::AlterTable | StatementKind::Insert => {
-            layout(kind, statement, dialect, &mut trace)
-                .or_else(|| token_only(statement, dialect))
-                .unwrap_or_else(|| statement.to_owned())
+            let laid_out = layout(kind, statement, dialect, &mut trace);
+            if mode == FormatMode::Conservative {
+                match laid_out {
+                    Some(output) => output,
+                    None if kind == StatementKind::Insert => token_only(statement, dialect).unwrap_or_else(|| statement.to_owned()),
+                    None => return None,
+                }
+            } else {
+                laid_out.or_else(|| token_only(statement, dialect)).unwrap_or_else(|| statement.to_owned())
+            }
         }
-        StatementKind::Other => token_only(statement, dialect).unwrap_or_else(|| statement.to_owned()),
+        StatementKind::Other => {
+            if mode == FormatMode::Conservative {
+                return None;
+            }
+            token_only(statement, dialect).unwrap_or_else(|| statement.to_owned())
+        }
     };
     if crate::sql::parse::classify_one(&output, dialect).is_err() {
+        if mode == FormatMode::Conservative {
+            return None;
+        }
         return token_only(statement, dialect).map(|text| (text, ClauseChanges::new(track_rules), Changes::new(track_rules)));
     }
     Some((output, clauses, trace))
@@ -351,12 +461,18 @@ fn ensure_final_semicolon(text: &mut String, end: usize, trace: &mut Changes) {
 /// 规则入口：`sql-break`。
 pub struct SqlRule {
     dialect: Dialect,
+    mode: FormatMode,
 }
 
 impl SqlRule {
     /// 用指定解析方言构造规则。
     pub fn new(dialect: Dialect) -> Self {
-        Self { dialect }
+        Self { dialect, mode: FormatMode::BestEffort }
+    }
+
+    /// 用指定解析方言与格式化策略构造规则。
+    pub fn with_mode(dialect: Dialect, mode: FormatMode) -> Self {
+        Self { dialect, mode }
     }
 }
 
@@ -483,12 +599,12 @@ impl oh_my_lint_lib_core::model::Rule for SqlRule {
     }
 
     fn check(&self, block: &oh_my_lint_lib_core::model::Block) -> Vec<oh_my_lint_lib_core::model::Finding> {
-        crate::sql::check_with(&block.text, self.dialect)
+        crate::sql::check_with_mode(&block.text, self.dialect, self.mode)
     }
 
     fn fix(&self, block: &oh_my_lint_lib_core::model::Block) -> Option<oh_my_lint_lib_core::model::Fix> {
         let mut codes = Vec::new();
-        let formatted = lexer::with_dialect(self.dialect, || format_with_inner(&block.text, self.dialect, Some(&mut codes)));
+        let formatted = lexer::with_dialect(self.dialect, || format_with_inner(&block.text, self.dialect, Some(&mut codes), self.mode));
         if formatted == block.text {
             return None;
         }

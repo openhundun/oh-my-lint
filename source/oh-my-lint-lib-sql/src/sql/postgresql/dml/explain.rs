@@ -196,8 +196,7 @@ mod tests {
             render("explain (analyze true) with x as (select a from t) select a from x"),
             "explain (analyze true)\n\
              with x as (select a from t)\n\
-             select a\n\
-             from x"
+             select a from x"
         );
     }
 }

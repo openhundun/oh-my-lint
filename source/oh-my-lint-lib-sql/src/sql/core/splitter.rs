@@ -100,8 +100,8 @@ pub fn has_top_level_newline(body: &str) -> bool {
     let mut depth: i32 = 0;
     for token in crate::sql::lexer::tokens(body) {
         match token.kind {
-            crate::sql::lexer::Kind::Punct if token.text == "(" => depth += 1,
-            crate::sql::lexer::Kind::Punct if token.text == ")" => depth -= 1,
+            crate::sql::lexer::Kind::Punct if token.text == "(" || token.text == "[" => depth += 1,
+            crate::sql::lexer::Kind::Punct if token.text == ")" || token.text == "]" => depth -= 1,
             crate::sql::lexer::Kind::Whitespace if depth == 0 && token.text.contains('\n') => {
                 return true;
             }
@@ -224,17 +224,37 @@ pub fn all_statements(text: &str) -> Vec<oh_my_lint_lib_core::span::Span> {
     blocks
 }
 
-/// 按深度 0 的分号或「空行 + select/with」切出多条语句。
+/// 按深度 0 的分号、psql 元命令边界或「空行 + select/with」切出多条语句。
 pub fn statements(text: &str) -> Vec<oh_my_lint_lib_core::span::Span> {
-    let boundary = neutralize_pg_dump(text);
-    let masked = crate::sql::lexer::mask(&boundary);
+    let document = crate::psql::parse(text);
+    let metas: Vec<oh_my_lint_lib_core::span::Span> = document
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            crate::psql::Item::Meta(meta) => Some(meta.span),
+            _ => None,
+        })
+        .collect();
+    let boundary = crate::psql::mask(text);
+    let masked = crate::sql::lexer::mask(boundary.as_ref());
     let bytes = masked.as_bytes();
     let mut bounds: Vec<(usize, usize)> = Vec::new();
     let mut depth: i32 = 0;
     let mut start = 0;
     let mut index = 0;
+    let mut next_meta = 0;
 
     while index < bytes.len() {
+        if let Some(meta) = metas.get(next_meta)
+            && index == meta.start
+        {
+            bounds.push((start, meta.start));
+            start = meta.end;
+            index = meta.end;
+            depth = 0;
+            next_meta += 1;
+            continue;
+        }
         match bytes[index] {
             b'(' => depth += 1,
             b')' => depth -= 1,
@@ -255,7 +275,7 @@ pub fn statements(text: &str) -> Vec<oh_my_lint_lib_core::span::Span> {
     bounds
         .into_iter()
         .filter_map(|(begin, end)| {
-            let chunk = &boundary[begin..end];
+            let chunk = &boundary.as_ref()[begin..end];
             let trimmed = chunk.trim();
             if trimmed.is_empty() {
                 return None;
@@ -284,13 +304,6 @@ fn trim_outer_comments(text: &str, mut start: usize, mut end: usize) -> (usize, 
             }
             continue;
         }
-        if text[start..end].starts_with('\\') {
-            match text[start..end].find('\n') {
-                Some(index) => start += index + 1,
-                None => start = end,
-            }
-            continue;
-        }
         if text[start..end].starts_with("/*") {
             match text[start + 2..end].find("*/") {
                 Some(index) => start += 2 + index + 2,
@@ -308,60 +321,10 @@ fn trim_outer_comments(text: &str, mut start: usize, mut end: usize) -> (usize, 
 
 /// 切分前先抹掉 psql 元命令与 `COPY ... FROM stdin` 数据块，避免词法器整段回退。
 ///
-/// `pg_dump` 输出里的反斜杠行不是 SQL；`COPY` 数据还可能包含分号。这里只做等长
-/// 空白替换，原文切片与 span 不受影响。
+/// 元命令与 `COPY` 数据可能包含分号或引号。这里只做等长空白替换，原文切片与
+/// span 不受影响。
 fn split_mask(text: &str) -> String {
-    crate::sql::lexer::mask(&neutralize_pg_dump(text))
-}
-
-fn neutralize_pg_dump(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut offset = 0;
-    let mut in_copy = false;
-    while offset < text.len() {
-        let end = text[offset..].find('\n').map_or(text.len(), |index| offset + index + 1);
-        let line = &text[offset..end];
-        let trimmed = line.trim();
-        if in_copy {
-            ranges.push((offset, end));
-            if trimmed == "\\." {
-                in_copy = false;
-            }
-        } else if starts_copy_from_stdin(trimmed) {
-            // COPY 的头部和数据属于同一个不透明区间，均不参与 SQL 布局。
-            ranges.push((offset, end));
-            in_copy = true;
-        } else if trimmed.starts_with('\\') {
-            ranges.push((offset, end));
-        } else {
-            // `...; \gexec`：只抹掉反斜杠起的行尾，保留前面的 SQL 与分号。
-            let masked = crate::sql::lexer::mask(line);
-            if let Some(index) = masked.find('\\') {
-                ranges.push((offset + index, end));
-            }
-        }
-        offset = end;
-    }
-    if ranges.is_empty() {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut output = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for (start, end) in ranges {
-        if start < cursor {
-            continue;
-        }
-        output.push_str(&text[cursor..start]);
-        output.extend(text[start..end].bytes().map(|byte| if byte == b'\n' { '\n' } else { ' ' }));
-        cursor = end;
-    }
-    output.push_str(&text[cursor..]);
-    std::borrow::Cow::Owned(output)
-}
-
-fn starts_copy_from_stdin(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    bytes.len() >= 5 && bytes[..4].eq_ignore_ascii_case(b"copy") && bytes[4].is_ascii_whitespace() && bytes.windows(b" from stdin".len()).any(|window| window.eq_ignore_ascii_case(b" from stdin"))
+    crate::sql::lexer::mask(crate::psql::mask(text).as_ref())
 }
 
 fn split_depth(body: &str) -> Vec<Element> {
@@ -371,8 +334,8 @@ fn split_depth(body: &str) -> Vec<Element> {
     let mut start = 0;
     for (index, byte) in masked.bytes().enumerate() {
         match byte {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
             b',' if depth == 0 => {
                 push_element(&mut elements, &body[start..index], Connector::Comma);
                 start = index + 1;
@@ -405,8 +368,8 @@ fn split_conditions(body: &str) -> Vec<Element> {
 
     while index < bytes.len() {
         match bytes[index] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
             _ => {}
         }
         if depth == 0 {
@@ -443,8 +406,8 @@ pub fn condition_spans(body: &str) -> Vec<oh_my_lint_lib_core::span::Span> {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
             _ => {}
         }
         if depth == 0 {
@@ -588,12 +551,12 @@ fn count_top_level_word(text: &str, word: &str) -> usize {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'(' => {
+            b'(' | b'[' => {
                 depth += 1;
                 index += 1;
                 continue;
             }
-            b')' => {
+            b')' | b']' => {
                 depth = depth.saturating_sub(1);
                 index += 1;
                 continue;
@@ -741,6 +704,42 @@ mod tests {
     }
 
     #[test]
+    fn keeps_array_commas_inside_a_single_element() {
+        let body = " array[['meeting', 'lunch'], ['training', 'presentation']] ";
+        let elements = crate::sql::splitter::split_elements("select", body);
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].text, "array[['meeting', 'lunch'], ['training', 'presentation']]");
+
+        let set = crate::sql::splitter::split_elements("set", " a = array[1, 2], b = 3 ");
+        assert_eq!(set.len(), 2);
+        assert_eq!(set[0].text, "a = array[1, 2]");
+        assert_eq!(set[1].text, "b = 3");
+    }
+
+    #[test]
+    fn keeps_array_connectors_inside_condition_elements() {
+        let body = " array[a and b, c or d] = flag and x = 1 ";
+        let elements = crate::sql::splitter::split_elements("where", body);
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].text, "array[a and b, c or d] = flag");
+        assert_eq!(elements[1].text, "x = 1");
+        assert_eq!(elements[1].connector, crate::sql::splitter::Connector::And);
+
+        let spans = crate::sql::splitter::condition_spans(body);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&body[spans[0].start..spans[0].end], "array[a and b, c or d] = flag");
+        assert_eq!(&body[spans[1].start..spans[1].end], "x = 1");
+    }
+
+    #[test]
+    fn merges_between_with_array_connector() {
+        let body = "x between array[a and b] and array[c]";
+        let elements = crate::sql::splitter::split_elements("where", body);
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].text, body);
+    }
+
+    #[test]
     fn merges_between_with_nested_and() {
         let body = "d_month_seq between (select x from t where a = 1 and b = 2) and (select y from u)";
         let elements = crate::sql::splitter::split_elements("where", body);
@@ -764,6 +763,7 @@ mod tests {
     fn detects_top_level_newlines() {
         assert!(crate::sql::splitter::has_top_level_newline(" a,\n b "));
         assert!(!crate::sql::splitter::has_top_level_newline(" (a,\n b) "));
+        assert!(!crate::sql::splitter::has_top_level_newline(" array[['a',\n 'b']] "));
     }
 
     #[test]
@@ -808,6 +808,49 @@ mod tests {
         let spans = crate::sql::splitter::statements(text);
         let statements: Vec<&str> = spans.iter().map(|span| &text[span.start..span.end]).collect();
         assert_eq!(statements, ["select 1", "create table t (a int)"]);
+    }
+
+    #[test]
+    fn formats_sql_before_psql_send_meta_without_adding_semicolon() {
+        let sql = "SELECT A FROM T \\gset\nSELECT B FROM U \\crosstabview\n";
+        let spans = crate::sql::splitter::statements(sql);
+        let statements: Vec<&str> = spans.iter().map(|span| &sql[span.start..span.end]).collect();
+        assert_eq!(statements, ["SELECT A FROM T", "SELECT B FROM U"]);
+
+        let formatted = crate::sql::format(sql).expect("format psql send meta");
+        assert!(formatted.contains("select"), "{formatted}");
+        assert!(formatted.contains("\\gset\n"), "{formatted}");
+        assert!(formatted.contains("\\crosstabview\n"), "{formatted}");
+        assert!(!formatted.contains("SELECT"), "{formatted}");
+        assert!(!formatted.contains(';'), "{formatted}");
+    }
+
+    #[test]
+    fn formats_sql_after_multiline_copy_meta() {
+        let meta = "\\copy (\n    SELECT A FROM T\n) TO STDOUT WITH CSV HEADER";
+        let sql = format!("{meta}\nSELECT B FROM U;");
+        let formatted = crate::sql::format(&sql).expect("format multiline psql copy");
+        assert!(formatted.starts_with(meta), "{formatted}");
+        assert!(formatted.ends_with("select b from u;"), "{formatted}");
+        assert_eq!(crate::sql::format(&formatted).expect("reformat multiline psql copy"), formatted);
+    }
+
+    #[test]
+    fn meta_documents_do_not_report_final_semicolon() {
+        let sql = "select 1 \\gset\n";
+        let findings = crate::sql::check(sql);
+        assert!(findings.iter().all(|finding| finding.code.as_deref() != Some("terminate-final-statement")), "{findings:?}");
+    }
+
+    #[test]
+    fn pure_sql_copy_data_is_preserved() {
+        let sql = "COPY t (a) FROM stdin;\n1;2\n\\.\nselect a from t where a=1;";
+        let spans = crate::sql::splitter::statements(sql);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&sql[spans[0].start..spans[0].end], "select a from t where a=1");
+        let formatted = crate::sql::format(sql).expect("format pure SQL copy");
+        assert!(formatted.contains("COPY t (a) FROM stdin;\n1;2\n\\.\n"), "{formatted}");
+        assert!(formatted.ends_with("select a from t where a = 1;"), "{formatted}");
     }
 
     #[test]

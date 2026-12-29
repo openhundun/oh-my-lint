@@ -1,9 +1,12 @@
-//! 按 feature 聚合 SQL, Shell, Python, Dockerfile, Markdown, Rust, TypeScript 与 kubectl 实现的统一入口;
+//! 按 feature 聚合 SQL, Shell, Python, Dockerfile, Java, Markdown, Rust, TypeScript 与 kubectl 实现的统一入口;
 
 pub use oh_my_lint_lib_core as core;
 
 #[cfg(feature = "dockerfile")]
 pub use oh_my_lint_lib_dockerfile::dockerfile;
+
+#[cfg(feature = "java")]
+pub use oh_my_lint_lib_java::java;
 
 #[cfg(feature = "kubectl")]
 pub use oh_my_lint_lib_kubectl::kubectl;
